@@ -140,7 +140,7 @@ pub async fn start_amqps_server(
                                 }
                             };
                             let transport = TransportStream::server_tls(tls_stream);
-                            let peer_cert_id = transport.peer_cert_subject_cn();
+                            let peer_cert_id = transport.peer_cert_fingerprint();
                             if let Err(e) = handle_amqp091_stream(
                                 transport,
                                 None,
@@ -1586,7 +1586,14 @@ fn authenticate_sasl(
         }
         "EXTERNAL" => {
             // Only permit SASL EXTERNAL when mTLS presented a verified peer certificate mapped to a broker user.
+            // Per RFC 4422 Appendix A, a non-empty authzid must match the authenticated certificate identity.
             let cert_id = peer_cert_id?;
+            if !response.is_empty() {
+                let authzid = std::str::from_utf8(response).ok()?;
+                if authzid != cert_id {
+                    return None;
+                }
+            }
             broker.get_user(cert_id)
         }
         _ => None,

@@ -52,20 +52,24 @@ impl TransportStream {
         matches!(self, Self::ServerTls(_))
     }
 
-    /// Extracts the client certificate DER bytes if mutual TLS authenticated a peer certificate.
-    pub fn peer_cert_subject_cn(&self) -> Option<String> {
+    /// Extracts a collision-resistant SHA-256 certificate fingerprint identity (`x509:sha256:<64-hex>`)
+    /// when mutual TLS authenticated a peer certificate.
+    pub fn peer_cert_fingerprint(&self) -> Option<String> {
         match self {
             Self::Plain(_) => None,
             Self::ServerTls(tls) => {
                 let (_, server_conn) = tls.get_ref();
                 let certs = server_conn.peer_certificates()?;
                 let first = certs.first()?;
-                // Return a deterministic hex fingerprint identifier when peer cert is present
-                // (used by AMQP SASL EXTERNAL when no CN parser is required).
-                Some(format!("x509:{:08x}", crate::crc32(first.as_ref())))
+                Some(cert_der_fingerprint(first.as_ref()))
             }
         }
     }
+}
+
+/// Computes the canonical `x509:sha256:<64-lowercase-hex>` authentication identity for a DER certificate.
+pub fn cert_der_fingerprint(der: &[u8]) -> String {
+    format!("x509:sha256:{}", crate::sha256_hex(der))
 }
 
 impl AsyncRead for TransportStream {
@@ -213,7 +217,13 @@ pub fn build_tls_connector(opts: &TlsClientOptions) -> Result<TlsConnector> {
                 .with_client_auth_cert(certs, key)
                 .map_err(|e| RustMqError::Config(format!("invalid client mTLS cert/key: {e}")))?
         }
-        _ => builder.with_no_client_auth(),
+        (None, None) => builder.with_no_client_auth(),
+        _ => {
+            return Err(RustMqError::Config(
+                "TLS client_cert_path and client_key_path must either both be set or both be omitted"
+                    .into(),
+            ));
+        }
     };
 
     if !opts.alpn_protocols.is_empty() {
@@ -291,6 +301,73 @@ mod tests {
         let mut reply = [0u8; 5];
         client.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"world");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mtls_uses_sha256_fingerprint_and_rejects_partial_client_auth_config() {
+        let dir = tempdir().unwrap();
+        let certified = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        fs::write(&cert_path, certified.cert.pem()).unwrap();
+        fs::write(&key_path, certified.signing_key.serialize_pem()).unwrap();
+
+        // Partial client auth config (cert without key, or key without cert) must fail fast.
+        assert!(
+            build_tls_connector(&TlsClientOptions {
+                ca_cert_path: Some(cert_path.clone()),
+                client_cert_path: Some(cert_path.clone()),
+                client_key_path: None,
+                alpn_protocols: Vec::new(),
+            })
+            .is_err()
+        );
+        assert!(
+            build_tls_connector(&TlsClientOptions {
+                ca_cert_path: Some(cert_path.clone()),
+                client_cert_path: None,
+                client_key_path: Some(key_path.clone()),
+                alpn_protocols: Vec::new(),
+            })
+            .is_err()
+        );
+
+        let acceptor = build_tls_acceptor(&TlsServerOptions {
+            cert_path: cert_path.clone(),
+            key_path: key_path.clone(),
+            client_ca_path: Some(cert_path.clone()),
+            alpn_protocols: Vec::new(),
+        })
+        .unwrap();
+        let connector = build_tls_connector(&TlsClientOptions {
+            ca_cert_path: Some(cert_path.clone()),
+            client_cert_path: Some(cert_path),
+            client_key_path: Some(key_path),
+            alpn_protocols: Vec::new(),
+        })
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let stream = TransportStream::server_tls(tls);
+            let fp = stream.peer_cert_fingerprint().expect("mTLS peer cert fingerprint");
+            assert!(
+                fp.starts_with("x509:sha256:") && fp.len() == "x509:sha256:".len() + 64,
+                "peer cert identity must use 256-bit SHA-256 fingerprint, got {fp}"
+            );
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut client = connector
+            .connect(server_name_from_host("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
         server.await.unwrap();
     }
 }

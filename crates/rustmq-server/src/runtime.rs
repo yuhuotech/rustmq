@@ -581,7 +581,7 @@ async fn start_multiplexed_amqp_listener(
                                 Some(acc) => match acc.accept(tcp).await {
                                     Ok(tls) => {
                                         let stream = TransportStream::server_tls(tls);
-                                        let peer_cert_id = stream.peer_cert_subject_cn();
+                                        let peer_cert_id = stream.peer_cert_fingerprint();
                                         dispatch_amqp_stream(
                                             stream,
                                             peer_addr,
@@ -666,7 +666,7 @@ where
     if header == AMQP_PROTOCOL_HEADER {
         handle_amqp091_stream(stream, Some(header), peer_addr, peer_cert_id, broker, shutdown).await
     } else if amqp10_enabled && is_amqp10_header(&header) {
-        handle_amqp10_stream(stream, header, peer_addr, broker, shutdown).await
+        handle_amqp10_stream(stream, header, peer_addr, peer_cert_id, broker, shutdown).await
     } else {
         let _ = stream.write_all(&AMQP_PROTOCOL_HEADER).await;
         let _ = stream.flush().await;

@@ -1530,7 +1530,7 @@ async fn live_tcp_multiplexed_stream_anonymous_relay_drain_errors_and_range_disp
         let mut first8 = [0u8; 8];
         stream.read_exact(&mut first8).await.unwrap();
         assert!(is_amqp10_header(&first8));
-        rustmq_proto_amqp10::handle_amqp10_stream(stream, first8, peer, b_ref, shutdown_rx)
+        rustmq_proto_amqp10::handle_amqp10_stream(stream, first8, peer, None, b_ref, shutdown_rx)
             .await
             .unwrap();
     });
@@ -2618,6 +2618,136 @@ async fn amqp10_rejects_unattached_transfer_and_streams_multiframe_across_small_
 
     let _ = shutdown_tx.send(true);
     let _ = server_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn amqp10_sasl_external_supports_peer_cert_and_rejects_mismatched_authzid() {
+    let dir = tempdir().unwrap();
+    let mut cfg = RustMqConfig::default();
+    cfg.node.data_dir = dir.path().to_path_buf();
+    cfg.rocketmq.enabled = false;
+    cfg.rabbitmq.management_listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.rabbitmq.heartbeat_secs = 0;
+    cfg.observability.admin_listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.validate().unwrap();
+
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+    let cert_fp = "x509:sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    broker
+        .put_user(cert_fp, Some("unused-secret"), None, vec!["management".into()])
+        .unwrap();
+    broker
+        .set_permission(rustmq_core_rmq::PermissionMeta {
+            user: cert_fp.into(),
+            vhost: "/".into(),
+            configure: ".*".into(),
+            write: ".*".into(),
+            read: ".*".into(),
+        })
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    // Spawn 2 sequential multiplexed accepts carrying peer_cert_id.
+    let srv = tokio::spawn({
+        let b = Arc::clone(&broker);
+        let rx = shutdown_rx.clone();
+        let fp = cert_fp.to_owned();
+        async move {
+            for _ in 0..2 {
+                let (mut s, peer) = listener.accept().await.unwrap();
+                let mut first8 = [0u8; 8];
+                s.read_exact(&mut first8).await.unwrap();
+                let _ = rustmq_proto_amqp10::handle_amqp10_stream(
+                    s,
+                    first8,
+                    peer,
+                    Some(fp.clone()),
+                    Arc::clone(&b),
+                    rx.clone(),
+                )
+                .await;
+            }
+        }
+    });
+
+    // 1) Mismatched authzid ("guest") must fail SASL EXTERNAL with SaslCode::Auth.
+    {
+        let mut raw = TcpStream::connect(addr).await.unwrap();
+        raw.write_all(&AMQP10_SASL_HEADER).await.unwrap();
+        let mut hdr = [0u8; 8];
+        raw.read_exact(&mut hdr).await.unwrap();
+        let mechs_f = read_frame(&mut raw, 131_072).await.unwrap().unwrap();
+        match SaslPerformative::decode(&mechs_f.body).unwrap() {
+            SaslPerformative::Mechanisms { mechanisms } => {
+                assert!(mechanisms.iter().any(|m| m == "EXTERNAL"));
+            }
+            other => panic!("expected SaslMechanisms, got {other:?}"),
+        }
+        let init = SaslPerformative::Init {
+            mechanism: "EXTERNAL".into(),
+            initial_response: Some(Bytes::from_static(b"guest")),
+            hostname: None,
+        };
+        write_frame(
+            &mut raw,
+            &Amqp10Frame {
+                frame_type: FRAME_TYPE_SASL,
+                channel: 0,
+                body: init.encode().unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        let outcome_f = read_frame(&mut raw, 131_072).await.unwrap().unwrap();
+        assert!(matches!(
+            SaslPerformative::decode(&outcome_f.body).unwrap(),
+            SaslPerformative::Outcome {
+                code: SaslCode::Auth,
+                ..
+            }
+        ));
+    }
+
+    // 2) Matching/empty authzid succeeds with SaslCode::Ok.
+    {
+        let mut raw = TcpStream::connect(addr).await.unwrap();
+        raw.write_all(&AMQP10_SASL_HEADER).await.unwrap();
+        let mut hdr = [0u8; 8];
+        raw.read_exact(&mut hdr).await.unwrap();
+        let _ = read_frame(&mut raw, 131_072).await.unwrap().unwrap();
+        let init = SaslPerformative::Init {
+            mechanism: "EXTERNAL".into(),
+            initial_response: Some(Bytes::copy_from_slice(cert_fp.as_bytes())),
+            hostname: None,
+        };
+        write_frame(
+            &mut raw,
+            &Amqp10Frame {
+                frame_type: FRAME_TYPE_SASL,
+                channel: 0,
+                body: init.encode().unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        let outcome_f = read_frame(&mut raw, 131_072).await.unwrap().unwrap();
+        assert!(matches!(
+            SaslPerformative::decode(&outcome_f.body).unwrap(),
+            SaslPerformative::Outcome {
+                code: SaslCode::Ok,
+                ..
+            }
+        ));
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv.await;
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }

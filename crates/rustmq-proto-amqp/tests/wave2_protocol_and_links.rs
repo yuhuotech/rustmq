@@ -1389,3 +1389,142 @@ async fn shovel_uses_publisher_confirms_and_federation_retries_failed_republish(
     let _ = up_stop_tx.send(true);
     let _ = up_srv.await;
 }
+
+#[tokio::test]
+async fn amqps_mtls_sasl_external_sha256_auth_and_authzid_validation() {
+    let dir = tempdir().unwrap();
+    let cfg = make_cfg(dir.path(), 1);
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_path = dir.path().join("cert.pem");
+    let key_path = dir.path().join("key.pem");
+    std::fs::write(&cert_path, certified.cert.pem()).unwrap();
+    std::fs::write(&key_path, certified.signing_key.serialize_pem()).unwrap();
+
+    let cert_fp = rustmq_common::tls::cert_der_fingerprint(certified.cert.der().as_ref());
+    assert!(cert_fp.starts_with("x509:sha256:") && cert_fp.len() == "x509:sha256:".len() + 64);
+
+    // Register broker user matching the exact SHA-256 certificate fingerprint.
+    broker
+        .put_user(
+            &cert_fp,
+            Some("unused-random-secret"),
+            None,
+            vec!["management".into()],
+        )
+        .unwrap();
+    broker
+        .set_permission(rustmq_core_rmq::PermissionMeta {
+            user: cert_fp.clone(),
+            vhost: "/".into(),
+            configure: ".*".into(),
+            write: ".*".into(),
+            read: ".*".into(),
+        })
+        .unwrap();
+
+    let acceptor = build_tls_acceptor(&TlsServerOptions {
+        cert_path: cert_path.clone(),
+        key_path: key_path.clone(),
+        client_ca_path: Some(cert_path.clone()),
+        alpn_protocols: Vec::new(),
+    })
+    .unwrap();
+    let connector = build_tls_connector(&TlsClientOptions {
+        ca_cert_path: Some(cert_path.clone()),
+        client_cert_path: Some(cert_path),
+        client_key_path: Some(key_path),
+        alpn_protocols: Vec::new(),
+    })
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let srv = tokio::spawn({
+        let b = Arc::clone(&broker);
+        async move { start_amqps_server(listener, acceptor, b, shutdown_rx).await.unwrap() }
+    });
+
+    // 1) Mismatched authzid ("guest") must be rejected even with a valid mTLS client cert.
+    {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut tls = connector
+            .connect(server_name_from_host("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        tls.write_all(&AMQP_PROTOCOL_HEADER).await.unwrap();
+        let start_f = read_frame(&mut tls, 131_072).await.unwrap();
+        match AmqpMethod::decode(&start_f.payload).unwrap() {
+            AmqpMethod::ConnectionStart { mechanisms, .. } => {
+                assert!(mechanisms.split_whitespace().any(|m| m == "EXTERNAL"));
+            }
+            other => panic!("expected ConnectionStart, got {other:?}"),
+        }
+        let mut caps = FieldTable::new();
+        caps.insert("authentication_failure_close".into(), FieldValue::Bool(true));
+        let mut props = FieldTable::new();
+        props.insert("capabilities".into(), FieldValue::FieldTable(caps));
+        write_frame(
+            &mut tls,
+            &RawFrame::method(
+                0,
+                AmqpMethod::ConnectionStartOk {
+                    client_properties: props,
+                    mechanism: "EXTERNAL".into(),
+                    response: b"guest".to_vec(),
+                    locale: "en_US".into(),
+                }
+                .encode(),
+            ),
+        )
+        .await
+        .unwrap();
+        tls.flush().await.unwrap();
+        let close_f = read_frame(&mut tls, 131_072).await.unwrap();
+        assert!(matches!(
+            AmqpMethod::decode(&close_f.payload).unwrap(),
+            AmqpMethod::ConnectionClose {
+                reply_code: rustmq_core_rmq::reply_code::ACCESS_REFUSED,
+                ..
+            }
+        ));
+    }
+
+    // 2) Empty authzid succeeds via SHA-256 fingerprint user.
+    {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut tls = connector
+            .connect(server_name_from_host("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        tls.write_all(&AMQP_PROTOCOL_HEADER).await.unwrap();
+        let _ = read_frame(&mut tls, 131_072).await.unwrap();
+        write_frame(
+            &mut tls,
+            &RawFrame::method(
+                0,
+                AmqpMethod::ConnectionStartOk {
+                    client_properties: FieldTable::new(),
+                    mechanism: "EXTERNAL".into(),
+                    response: Vec::new(),
+                    locale: "en_US".into(),
+                }
+                .encode(),
+            ),
+        )
+        .await
+        .unwrap();
+        tls.flush().await.unwrap();
+        let tune_f = read_frame(&mut tls, 131_072).await.unwrap();
+        assert!(matches!(
+            AmqpMethod::decode(&tune_f.payload).unwrap(),
+            AmqpMethod::ConnectionTune { .. }
+        ));
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv.await;
+}

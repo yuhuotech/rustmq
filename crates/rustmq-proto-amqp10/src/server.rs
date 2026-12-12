@@ -352,6 +352,7 @@ pub async fn start_amqp10_server(
                                 stream,
                                 hdr,
                                 peer_addr,
+                                None,
                                 broker_ref,
                                 conn_shutdown,
                             ).await {
@@ -391,6 +392,7 @@ pub async fn handle_amqp10_stream<S>(
     stream: S,
     first_8_bytes: [u8; 8],
     peer_addr: SocketAddr,
+    peer_cert_id: Option<String>,
     broker: Arc<RabbitMqBroker>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()>
@@ -404,12 +406,16 @@ where
     let sasl_max_frame_size = local_max_frame_size.max(65_536);
 
     // -------------------------------------------------------------------------
-    // Phase 1: Protocol header & optional SASL layer
+    // Phase 1: Protocol header & mandatory SASL layer
     // -------------------------------------------------------------------------
-    let (authenticated_user, sasl_hostname) = if first_8_bytes == AMQP10_SASL_HEADER {
+    let (user_meta, sasl_hostname) = if first_8_bytes == AMQP10_SASL_HEADER {
         writer.write_all(&AMQP10_SASL_HEADER).await?;
+        let mut advertised_mechs = vec!["PLAIN".into()];
+        if peer_cert_id.is_some() {
+            advertised_mechs.push("EXTERNAL".into());
+        }
         let mechs = SaslPerformative::Mechanisms {
-            mechanisms: vec!["PLAIN".into()],
+            mechanisms: advertised_mechs,
         };
         let mechs_frame = Amqp10Frame {
             frame_type: FRAME_TYPE_SASL,
@@ -441,7 +447,12 @@ where
             }
         };
 
-        let auth_res = authenticate_sasl(&broker, &mechanism, initial_response.as_deref());
+        let auth_res = authenticate_sasl(
+            &broker,
+            &mechanism,
+            initial_response.as_deref(),
+            peer_cert_id.as_deref(),
+        );
         let Some(user) = auth_res else {
             let outcome = SaslPerformative::Outcome {
                 code: SaslCode::Auth,
@@ -481,7 +492,7 @@ where
         }
         writer.write_all(&AMQP10_HEADER).await?;
         writer.flush().await?;
-        (Some(user), hostname)
+        (user, hostname)
     } else if first_8_bytes == AMQP10_HEADER {
         // ISO/IEC 19464 §5.3.1: when SASL is required, reply with the SASL protocol header and close.
         writer.write_all(&AMQP10_SASL_HEADER).await?;
@@ -529,25 +540,6 @@ where
     };
 
     let server_open = build_server_open(&broker, local_max_frame_size);
-
-    let Some(user_meta) = authenticated_user else {
-        send_performative(&mut writer, 0, &Performative::Open(server_open)).await?;
-        send_performative(
-            &mut writer,
-            0,
-            &Performative::Close(Close {
-                error: Some(Amqp10Error::new(
-                    error_condition::UNAUTHORIZED_ACCESS,
-                    "authentication required",
-                )),
-            }),
-        )
-        .await?;
-        writer.flush().await?;
-        return Err(RustMqError::Protocol(
-            "AMQP 1.0 connection rejected: authentication required".into(),
-        ));
-    };
 
     if let Some(sz) = open.max_frame_size
         && sz < MIN_MAX_FRAME_SIZE
@@ -840,6 +832,7 @@ fn authenticate_sasl(
     broker: &RabbitMqBroker,
     mechanism: &str,
     initial_response: Option<&[u8]>,
+    peer_cert_id: Option<&str>,
 ) -> Option<UserMeta> {
     match mechanism {
         "PLAIN" => {
@@ -855,6 +848,18 @@ fn authenticate_sasl(
                 return None;
             }
             broker.authenticate(user, pass)
+        }
+        "EXTERNAL" => {
+            let cert_id = peer_cert_id?;
+            if let Some(raw) = initial_response
+                && !raw.is_empty()
+            {
+                let authzid = std::str::from_utf8(raw).ok()?;
+                if authzid != cert_id {
+                    return None;
+                }
+            }
+            broker.get_user(cert_id)
         }
         _ => None,
     }
