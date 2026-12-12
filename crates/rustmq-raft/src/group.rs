@@ -1953,6 +1953,14 @@ impl GroupDriver {
     }
 
     async fn apply_committed_entries(&mut self) {
+        let snap_idx = self.storage.snapshot_index();
+        if snap_idx > 0
+            && !self
+                .reconcile_persisted_snapshot_membership(snap_idx, &[])
+                .await
+        {
+            return;
+        }
         let applier = self.appliers.get(self.group_id);
         if let Some(ref sm) = applier
             && !self.deliver_pending_snapshot(sm).await
@@ -2175,8 +2183,13 @@ impl GroupDriver {
             // or delivering to the state-machine applier.
             let persisted_idx = self.storage.snapshot_index();
             if persisted_idx > 0 {
+                let fallback_peers = if req.last_included_index == persisted_idx {
+                    req.peers.as_slice()
+                } else {
+                    &[]
+                };
                 if !self
-                    .reconcile_persisted_snapshot_membership(persisted_idx, &req.peers)
+                    .reconcile_persisted_snapshot_membership(persisted_idx, fallback_peers)
                     .await
                 {
                     self.publish_status();
@@ -3149,6 +3162,133 @@ mod tests {
             "Raft invariant applied_index <= commit_index violated: {} > {}",
             st_now.applied_index,
             st_now.commit_index
+        );
+
+        handle.shutdown().await.unwrap();
+        transport.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn apply_committed_reconciles_snapshot_membership_without_applier_and_ignores_stale_fallback_peers() {
+        let dir = tempdir().unwrap();
+        let meta_kv = Arc::new(RedbKvStore::open(dir.path().join("meta.redb")).unwrap());
+        let wal_dir = dir.path().join("group-0");
+        let storage_cfg = StorageConfig::default();
+
+        let p1 = PeerConfig {
+            id: 1,
+            addr: "127.0.0.1:19301".parse().unwrap(),
+        };
+        let p2 = PeerConfig {
+            id: 2,
+            addr: "127.0.0.1:19302".parse().unwrap(),
+        };
+        let p3 = PeerConfig {
+            id: 3,
+            addr: "127.0.0.1:19303".parse().unwrap(),
+        };
+
+        let st = RaftGroupStorage::open(0, &wal_dir, &storage_cfg, Arc::clone(&meta_kv)).unwrap();
+        let (transport, listener) =
+            RaftTransport::bind(2, "127.0.0.1:0".parse().unwrap(), &[])
+                .await
+                .unwrap();
+        transport.start_server(listener, Arc::new(NoopDispatcher));
+
+        // Intentionally NO StateMachineApplier registered for group 0.
+        let appliers = Arc::new(ApplierRegistry::new());
+        let mem = Arc::new(FlakyMembershipApplier {
+            peers: RwLock::new(vec![p1.clone(), p2.clone()]),
+            fail_remaining: std::sync::atomic::AtomicUsize::new(1),
+        });
+        let handle = RaftGroupHandle::spawn_with_membership(
+            0,
+            2,
+            vec![1, 2],
+            st,
+            Arc::clone(&transport),
+            Arc::clone(&appliers),
+            Some(Arc::clone(&mem) as Arc<dyn MembershipApplier>),
+            0,
+        );
+
+        // 1) Snapshot 9 persists on disk while membership apply fails once.
+        let r1 = handle
+            .handle_install_snapshot(InstallSnapshotReq {
+                group_id: 0,
+                term: 4,
+                leader_id: 1,
+                last_included_index: 9,
+                last_included_term: 4,
+                peers: vec![p1.clone(), p2.clone(), p3.clone()],
+                data: b"meta-snap-9".to_vec(),
+            })
+            .await;
+        assert!(!r1.success);
+        assert_eq!(
+            mem.current_peers().iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        // Subsequent AppendEntries committing index 10 without an applier must STILL reconcile
+        // persisted snapshot 9 membership before advancing applied_index to 10!
+        let ae = handle
+            .handle_append_entries(AppendEntriesReq {
+                group_id: 0,
+                term: 4,
+                leader_id: 1,
+                prev_log_index: 9,
+                prev_log_term: 4,
+                entries: vec![LogEntry {
+                    index: 10,
+                    term: 4,
+                    kind: LogEntryKind::NoOp,
+                    payload: Vec::new(),
+                }],
+                leader_commit: 10,
+            })
+            .await;
+        assert!(ae.success);
+        handle
+            .wait_for_applied(10, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            mem.current_peers().iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "apply_committed_entries without applier must reconcile persisted snapshot membership"
+        );
+
+        // 2) Install a newer snapshot (index 15) with empty peers, then send a stale InstallSnapshot
+        //    at index 5 carrying old peers [p1]: stale req.peers must NOT overwrite [1, 2, 3]!
+        let r_empty = handle
+            .handle_install_snapshot(InstallSnapshotReq {
+                group_id: 0,
+                term: 5,
+                leader_id: 1,
+                last_included_index: 15,
+                last_included_term: 5,
+                peers: Vec::new(),
+                data: b"meta-snap-15".to_vec(),
+            })
+            .await;
+        assert!(r_empty.success);
+        let r_stale = handle
+            .handle_install_snapshot(InstallSnapshotReq {
+                group_id: 0,
+                term: 5,
+                leader_id: 1,
+                last_included_index: 5,
+                last_included_term: 3,
+                peers: vec![p1.clone()],
+                data: b"stale-snap-5".to_vec(),
+            })
+            .await;
+        assert!(r_stale.success);
+        assert_eq!(
+            mem.current_peers().iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "stale InstallSnapshot with last_included_index < persisted_idx must not inject old peers"
         );
 
         handle.shutdown().await.unwrap();
