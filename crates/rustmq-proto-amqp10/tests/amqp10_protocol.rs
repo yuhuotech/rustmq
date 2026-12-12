@@ -2751,3 +2751,389 @@ async fn amqp10_sasl_external_supports_peer_cert_and_rejects_mismatched_authzid(
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn amqp10_fixes_timestamp_vhost_priority_deleted_queue_dynamic_detach_drain_and_window() {
+    use rustmq_core_rmq::{DeliveredMessage, PermissionMeta, VHostMeta};
+
+    // 1) Extreme BasicProperties.timestamp must clamp to i64::MAX instead of wrapping negative.
+    let extreme = DeliveredMessage {
+        consumer_tag: "c".into(),
+        delivery_tag: 1,
+        redelivered: false,
+        exchange: String::new(),
+        routing_key: "q".into(),
+        properties: BasicProperties {
+            timestamp: Some(u64::MAX),
+            ..Default::default()
+        },
+        body: Bytes::from_static(b"hi"),
+        queue_name: "q".into(),
+        message_id: 1,
+    };
+    let amqp_msg = Amqp10Message::from_delivered(&extreme);
+    assert_eq!(
+        amqp_msg.properties.as_ref().unwrap().creation_time,
+        Some(i64::MAX),
+        "extreme timestamp must clamp to i64::MAX without wrapping negative"
+    );
+
+    let dir = tempdir().unwrap();
+    let (addr, broker, storage, shutdown_tx, handle) = start_test_broker(dir.path()).await;
+
+    // 2) SaslInit hostname="vhost:team-x" must not be shadowed by non-vhost Open.hostname="broker.local".
+    broker
+        .put_vhost(VHostMeta {
+            name: "team-x".into(),
+            description: String::new(),
+            tags: Vec::new(),
+            default_queue_type: "classic".into(),
+            tracing: false,
+        })
+        .unwrap();
+    broker
+        .set_permission(PermissionMeta {
+            user: "guest".into(),
+            vhost: "team-x".into(),
+            configure: ".*".into(),
+            write: ".*".into(),
+            read: ".*".into(),
+        })
+        .unwrap();
+    {
+        let mut raw = TcpStream::connect(addr).await.unwrap();
+        raw.write_all(&AMQP10_SASL_HEADER).await.unwrap();
+        let mut hdr = [0u8; 8];
+        raw.read_exact(&mut hdr).await.unwrap();
+        let _ = read_frame(&mut raw, 131_072).await.unwrap().unwrap();
+        let init = SaslPerformative::Init {
+            mechanism: "PLAIN".into(),
+            initial_response: Some(Bytes::from_static(b"\0guest\0guest")),
+            hostname: Some("vhost:team-x".into()),
+        };
+        write_frame(
+            &mut raw,
+            &Amqp10Frame {
+                frame_type: FRAME_TYPE_SASL,
+                channel: 0,
+                body: init.encode().unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        let _ = read_frame(&mut raw, 131_072).await.unwrap().unwrap();
+        raw.write_all(&AMQP10_HEADER).await.unwrap();
+        raw.read_exact(&mut hdr).await.unwrap();
+        let open = Open {
+            container_id: "vhost-priority-client".into(),
+            hostname: Some("broker.local".into()),
+            max_frame_size: Some(65_536),
+            channel_max: Some(16),
+            idle_time_out: None,
+            offered_capabilities: Vec::new(),
+            desired_capabilities: Vec::new(),
+            properties: None,
+        };
+        write_frame(
+            &mut raw,
+            &Amqp10Frame {
+                frame_type: FRAME_TYPE_AMQP,
+                channel: 0,
+                body: Performative::Open(open).encode().unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        let _open_reply = read_frame(&mut raw, 131_072).await.unwrap().unwrap();
+        let conns = broker.list_connections();
+        assert!(
+            conns.iter().any(|c| c.vhost == "team-x"),
+            "SaslInit vhost:team-x must take precedence over non-vhost Open.hostname, got {conns:?}"
+        );
+    }
+
+    // 3) Publish to a deleted /queues/{q} must return Rejected(NOT_FOUND), not Accepted.
+    let mut client = TestAmqp10Client::connect_sasl_plain(addr, "guest", "guest", None, None).await;
+    client
+        .send_perf(
+            0,
+            &Performative::Begin(Begin {
+                remote_channel: None,
+                next_outgoing_id: 0,
+                incoming_window: 100,
+                outgoing_window: 100,
+                handle_max: Some(64),
+            }),
+        )
+        .await;
+    assert!(matches!(client.recv_perf().await.1, Performative::Begin(_)));
+    broker
+        .declare_queue(None, Some("guest"), "/", "vanish.q", QueueDeclareOptions::default())
+        .unwrap();
+    client
+        .send_perf(
+            0,
+            &Performative::Attach(Attach {
+                name: "snd-vanish".into(),
+                handle: 1,
+                role: false,
+                target: Some(Target {
+                    address: Some("/queues/vanish.q".into()),
+                    ..Default::default()
+                }),
+                initial_delivery_count: Some(0),
+                ..Default::default()
+            }),
+        )
+        .await;
+    assert!(matches!(client.recv_perf().await.1, Performative::Attach(_)));
+    assert!(matches!(client.recv_perf().await.1, Performative::Flow(_)));
+    broker
+        .delete_queue(None, Some("guest"), "/", "vanish.q", false, false, false)
+        .unwrap();
+    let msg_bytes = Amqp10Message {
+        body: MessageBody::Data(vec![Bytes::from_static(b"lost?")]),
+        ..Default::default()
+    }
+    .encode()
+    .unwrap();
+    client
+        .send_transfer(
+            0,
+            &Transfer {
+                handle: 1,
+                delivery_id: Some(0),
+                delivery_tag: Some(Bytes::from_static(b"v0")),
+                message_format: Some(0),
+                settled: Some(false),
+                more: false,
+                ..Default::default()
+            },
+            &msg_bytes,
+        )
+        .await;
+    let (_, disp, _) = client.recv_perf().await;
+    assert!(
+        matches!(
+            disp,
+            Performative::Disposition(ref d)
+                if matches!(d.state, Some(DeliveryState::Rejected { .. }))
+        ),
+        "publish to deleted queue must be Rejected, got {disp:?}"
+    );
+
+    // 4) Dynamic target queue must be deleted upon Detach(closed=true).
+    client
+        .send_perf(
+            0,
+            &Performative::Attach(Attach {
+                name: "snd-dyn".into(),
+                handle: 2,
+                role: false,
+                target: Some(Target {
+                    dynamic: true,
+                    ..Default::default()
+                }),
+                initial_delivery_count: Some(0),
+                ..Default::default()
+            }),
+        )
+        .await;
+    let dyn_q = match client.recv_perf().await.1 {
+        Performative::Attach(a) => a
+            .target
+            .and_then(|t| t.address)
+            .and_then(|s| s.strip_prefix("/queues/").map(ToOwned::to_owned))
+            .expect("dynamic target address"),
+        other => panic!("expected Attach, got {other:?}"),
+    };
+    assert!(matches!(client.recv_perf().await.1, Performative::Flow(_)));
+    assert!(broker.get_queue_stats("/", &dyn_q).is_some());
+    client
+        .send_perf(
+            0,
+            &Performative::Detach(Detach {
+                handle: 2,
+                closed: true,
+                error: None,
+            }),
+        )
+        .await;
+    assert!(matches!(client.recv_perf().await.1, Performative::Detach(_)));
+    assert!(
+        broker.get_queue_stats("/", &dyn_q).is_none(),
+        "dynamic target queue {dyn_q} must be deleted on Detach(closed=true)"
+    );
+
+    // 5) Persisted drain=true completes after session window opens and buffered message finishes.
+    broker
+        .declare_queue(None, Some("guest"), "/", "drain.persist.q", QueueDeclareOptions::default())
+        .unwrap();
+    broker
+        .management_publish(
+            "guest",
+            "/",
+            rustmq_core_rmq::PublishRequest {
+                exchange: String::new(),
+                routing_key: "drain.persist.q".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"one-item"),
+            },
+        )
+        .await
+        .unwrap();
+    // Open session 1 with incoming_window = 0 so server cannot deliver until window opens.
+    client
+        .send_perf(
+            1,
+            &Performative::Begin(Begin {
+                remote_channel: None,
+                next_outgoing_id: 0,
+                incoming_window: 0,
+                outgoing_window: 100,
+                handle_max: Some(64),
+            }),
+        )
+        .await;
+    assert!(matches!(client.recv_perf().await.1, Performative::Begin(_)));
+    client
+        .send_perf(
+            1,
+            &Performative::Attach(Attach {
+                name: "rcv-drain".into(),
+                handle: 0,
+                role: true,
+                source: Some(Source {
+                    address: Some("/queues/drain.persist.q".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+    assert!(matches!(client.recv_perf().await.1, Performative::Attach(_)));
+    // Send Flow with drain=true and credit=5 while incoming_window is still 0.
+    client
+        .send_perf(
+            1,
+            &Performative::Flow(Flow {
+                next_incoming_id: Some(0),
+                incoming_window: 0,
+                next_outgoing_id: 0,
+                outgoing_window: 100,
+                handle: Some(0),
+                delivery_count: Some(0),
+                link_credit: Some(5),
+                available: None,
+                drain: true,
+                echo: false,
+            }),
+        )
+        .await;
+    // Server may reply intermediate Flow; now open session incoming_window (without resending drain=true!).
+    client
+        .send_perf(
+            1,
+            &Performative::Flow(Flow {
+                next_incoming_id: Some(0),
+                incoming_window: 10,
+                next_outgoing_id: 0,
+                outgoing_window: 100,
+                handle: None,
+                delivery_count: None,
+                link_credit: None,
+                available: None,
+                drain: false,
+                echo: false,
+            }),
+        )
+        .await;
+    // Expect the 1 Transfer followed by completing drain Flow(link_credit=0, delivery_count=5, drain=true).
+    let mut saw_transfer = false;
+    let mut saw_drain_done = false;
+    for _ in 0..5 {
+        let (_, perf, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_perf())
+            .await
+            .expect("timed out waiting for persisted drain completion");
+        match perf {
+            Performative::Transfer(_) => saw_transfer = true,
+            Performative::Flow(f) if f.drain && f.link_credit == Some(0) && f.delivery_count == Some(5) => {
+                saw_drain_done = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_transfer, "expected queued message to be delivered");
+    assert!(saw_drain_done, "expected persisted drain Flow(credit=0, dc=5, drain=true)");
+
+    // 6) Session incoming_window must be replenished during multi-frame (more=true) transfers.
+    broker
+        .declare_queue(None, Some("guest"), "/", "win.q", QueueDeclareOptions::default())
+        .unwrap();
+    client
+        .send_perf(
+            0,
+            &Performative::Attach(Attach {
+                name: "snd-win".into(),
+                handle: 3,
+                role: false,
+                target: Some(Target {
+                    address: Some("/queues/win.q".into()),
+                    ..Default::default()
+                }),
+                initial_delivery_count: Some(0),
+                ..Default::default()
+            }),
+        )
+        .await;
+    assert!(matches!(client.recv_perf().await.1, Performative::Attach(_)));
+    assert!(matches!(client.recv_perf().await.1, Performative::Flow(_)));
+    // Send 33,000 empty continuation frames (more=true) on handle 3 (> DEFAULT_SESSION_WINDOW / 2).
+    let mut batch = BytesMut::new();
+    for i in 0..33_000u32 {
+        let tf = Transfer {
+            handle: 3,
+            delivery_id: if i == 0 { Some(1) } else { None },
+            delivery_tag: if i == 0 {
+                Some(Bytes::from_static(b"mf"))
+            } else {
+                None
+            },
+            message_format: if i == 0 { Some(0) } else { None },
+            settled: if i == 0 { Some(true) } else { None },
+            more: true,
+            ..Default::default()
+        };
+        let frame = Amqp10Frame {
+            frame_type: FRAME_TYPE_AMQP,
+            channel: 0,
+            body: Performative::Transfer(tf).encode().unwrap(),
+        };
+        batch.extend_from_slice(&frame.to_bytes().unwrap());
+        if batch.len() >= 64 * 1024 {
+            client.stream.write_all(&batch).await.unwrap();
+            batch.clear();
+        }
+    }
+    if !batch.is_empty() {
+        client.stream.write_all(&batch).await.unwrap();
+    }
+    client.stream.flush().await.unwrap();
+    // Server must emit a session Flow advancing next_incoming_id BEFORE the multi-frame transfer ends!
+    let (_, win_flow, _) = tokio::time::timeout(Duration::from_secs(3), client.recv_perf())
+        .await
+        .expect("server must replenish session incoming_window during multi-frame more=true transfer");
+    assert!(
+        matches!(win_flow, Performative::Flow(ref f) if f.incoming_window > 0 && f.next_incoming_id.is_some()),
+        "expected session Flow replenishment during more=true transfer, got {win_flow:?}"
+    );
+
+    drop(client);
+    let _ = shutdown_tx.send(true);
+    let _ = handle.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

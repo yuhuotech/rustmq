@@ -1531,7 +1531,7 @@ impl Amqp10Message {
             creation_time: msg
                 .properties
                 .timestamp
-                .map(|secs| secs.saturating_mul(1000) as i64),
+                .map(|secs| secs.saturating_mul(1000).min(i64::MAX as u64) as i64),
             group_id: None,
             group_sequence: None,
             reply_to_group_id: None,

@@ -27,6 +27,8 @@ use crate::types::{
 
 const DEFAULT_CHANNEL_MAX: u16 = 2047;
 const DEFAULT_SESSION_WINDOW: u32 = 65_535;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_PRE_OPEN_EMPTY_FRAMES: usize = 16;
 const DEFAULT_INCOMING_LINK_CREDIT: u32 = 1000;
 const INCOMING_CREDIT_REPLENISH_THRESHOLD: u32 = 500;
 const INITIAL_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -57,6 +59,7 @@ enum TargetDest {
 struct IncomingLink {
     local_handle: u32,
     dest: TargetDest,
+    dynamic_queue: Option<String>,
     delivery_count: u32,
     credit: u32,
 }
@@ -73,8 +76,10 @@ struct OutgoingLink {
     remote_handle: u32,
     broker_ch_id: u16,
     consumer_tag: String,
+    dynamic_queue: Option<String>,
     delivery_count: u32,
     credit: u32,
+    drain: bool,
     pre_settled: bool,
     unacked_count: usize,
     pending_delivery: Option<PendingOutgoingDelivery>,
@@ -104,6 +109,7 @@ struct SessionState {
     publish_broker_channel: u16,
     next_incoming_id: u32,
     incoming_window: u32,
+    incoming_window_consumed: u32,
     next_outgoing_id: u32,
     next_delivery_id: u32,
     outgoing_window: u32,
@@ -128,6 +134,7 @@ impl SessionState {
             publish_broker_channel,
             next_incoming_id: begin.next_outgoing_id,
             incoming_window: DEFAULT_SESSION_WINDOW,
+            incoming_window_consumed: 0,
             next_outgoing_id: 0,
             next_delivery_id: 0,
             outgoing_window: DEFAULT_SESSION_WINDOW,
@@ -139,6 +146,29 @@ impl SessionState {
             in_progress_transfers: HashMap::new(),
             pending_transfer_bytes: 0,
             outgoing_deliveries: BTreeMap::new(),
+        }
+    }
+
+    fn maybe_build_session_window_flow(&mut self) -> Option<(u16, Flow)> {
+        if self.incoming_window_consumed >= (self.incoming_window / 2).max(1) {
+            self.incoming_window_consumed = 0;
+            Some((
+                self.local_channel,
+                Flow {
+                    next_incoming_id: Some(self.next_incoming_id),
+                    incoming_window: self.incoming_window,
+                    next_outgoing_id: self.next_outgoing_id,
+                    outgoing_window: self.outgoing_window,
+                    handle: None,
+                    delivery_count: None,
+                    link_credit: None,
+                    available: None,
+                    drain: false,
+                    echo: false,
+                },
+            ))
+        } else {
+            None
         }
     }
 
@@ -296,18 +326,59 @@ impl ConnectionState {
         let session = self.sessions.remove(&remote_ch)?;
         self.used_local_channels.remove(&session.local_channel);
         for (_, link) in session.links {
-            if let LinkState::Outgoing(out) = link {
-                let _ = self.broker.basic_cancel(
-                    self.conn_id,
-                    out.broker_ch_id,
-                    &out.consumer_tag,
-                );
-                self.release_broker_channel(out.broker_ch_id);
+            match link {
+                LinkState::Outgoing(out) => {
+                    let _ = self.broker.basic_cancel(
+                        self.conn_id,
+                        out.broker_ch_id,
+                        &out.consumer_tag,
+                    );
+                    self.release_broker_channel(out.broker_ch_id);
+                    self.cleanup_dynamic_queue(&out.dynamic_queue);
+                }
+                LinkState::Incoming(incoming) => {
+                    self.cleanup_dynamic_queue(&incoming.dynamic_queue);
+                }
             }
         }
         self.release_broker_channel(session.publish_broker_channel);
         Some(session.local_channel)
     }
+}
+
+async fn await_handshake<F, T>(
+    deadline: tokio::time::Instant,
+    shutdown: &mut watch::Receiver<bool>,
+    fut: F,
+) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    if *shutdown.borrow() {
+        return None;
+    }
+    tokio::select! {
+        res = tokio::time::timeout_at(deadline, fut) => res.ok(),
+        _ = shutdown.changed() => None,
+    }
+}
+
+fn select_amqp10_vhost(
+    open_hostname: Option<&str>,
+    sasl_hostname: Option<&str>,
+    default_vhost: &str,
+) -> String {
+    if let Some(h) = open_hostname
+        && h.starts_with("vhost:")
+    {
+        return parse_vhost_hostname(Some(h), default_vhost);
+    }
+    if let Some(h) = sasl_hostname
+        && h.starts_with("vhost:")
+    {
+        return parse_vhost_hostname(Some(h), default_vhost);
+    }
+    default_vhost.to_owned()
 }
 
 /// Start a standalone AMQP 1.0 TCP server accepting connections until `shutdown` signals `true`.
@@ -399,6 +470,11 @@ pub async fn handle_amqp10_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    if *shutdown.borrow() {
+        return Ok(());
+    }
+    let handshake_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+
     let (mut reader, raw_writer) = tokio::io::split(stream);
     let mut writer = BufWriter::new(raw_writer);
 
@@ -409,7 +485,17 @@ where
     // Phase 1: Protocol header & mandatory SASL layer
     // -------------------------------------------------------------------------
     let (user_meta, sasl_hostname) = if first_8_bytes == AMQP10_SASL_HEADER {
-        writer.write_all(&AMQP10_SASL_HEADER).await?;
+        match await_handshake(
+            handshake_deadline,
+            &mut shutdown,
+            writer.write_all(&AMQP10_SASL_HEADER),
+        )
+        .await
+        {
+            Some(Ok(())) => {}
+            Some(Err(e)) => return Err(e.into()),
+            None => return Ok(()),
+        }
         let mut advertised_mechs = vec!["PLAIN".into()];
         if peer_cert_id.is_some() {
             advertised_mechs.push("EXTERNAL".into());
@@ -422,9 +508,29 @@ where
             channel: 0,
             body: mechs.encode()?,
         };
-        write_frame(&mut writer, &mechs_frame).await?;
+        match await_handshake(
+            handshake_deadline,
+            &mut shutdown,
+            write_frame(&mut writer, &mechs_frame),
+        )
+        .await
+        {
+            Some(Ok(())) => {}
+            Some(Err(e)) => return Err(e),
+            None => return Ok(()),
+        }
 
-        let Some(sasl_frame) = read_frame(&mut reader, sasl_max_frame_size).await? else {
+        let Some(sasl_frame) = (match await_handshake(
+            handshake_deadline,
+            &mut shutdown,
+            read_frame(&mut reader, sasl_max_frame_size),
+        )
+        .await
+        {
+            Some(Ok(f)) => f,
+            Some(Err(e)) => return Err(e),
+            None => return Ok(()),
+        }) else {
             return Ok(());
         };
         if sasl_frame.frame_type != FRAME_TYPE_SASL {
@@ -463,7 +569,12 @@ where
                 channel: 0,
                 body: outcome.encode()?,
             };
-            write_frame(&mut writer, &outcome_frame).await?;
+            let _ = await_handshake(
+                handshake_deadline,
+                &mut shutdown,
+                write_frame(&mut writer, &outcome_frame),
+            )
+            .await;
             return Err(RustMqError::Protocol(format!(
                 "AMQP 1.0 SASL {mechanism} authentication failed"
             )));
@@ -478,31 +589,68 @@ where
             channel: 0,
             body: outcome.encode()?,
         };
-        write_frame(&mut writer, &outcome_frame).await?;
+        match await_handshake(
+            handshake_deadline,
+            &mut shutdown,
+            write_frame(&mut writer, &outcome_frame),
+        )
+        .await
+        {
+            Some(Ok(())) => {}
+            Some(Err(e)) => return Err(e),
+            None => return Ok(()),
+        }
 
         // Transition to AMQP 1.0 transport header
         let mut transport_hdr = [0u8; 8];
-        reader.read_exact(&mut transport_hdr).await?;
+        match await_handshake(
+            handshake_deadline,
+            &mut shutdown,
+            reader.read_exact(&mut transport_hdr),
+        )
+        .await
+        {
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(e.into()),
+            None => return Ok(()),
+        }
         if transport_hdr != AMQP10_HEADER {
-            writer.write_all(&AMQP10_HEADER).await?;
-            writer.flush().await?;
+            let _ = await_handshake(handshake_deadline, &mut shutdown, async {
+                let _ = writer.write_all(&AMQP10_HEADER).await;
+                let _ = writer.flush().await;
+            })
+            .await;
             return Err(RustMqError::Protocol(format!(
                 "AMQP 1.0 expected transport header after SASL, got {transport_hdr:?}"
             )));
         }
-        writer.write_all(&AMQP10_HEADER).await?;
-        writer.flush().await?;
+        match await_handshake(handshake_deadline, &mut shutdown, async {
+            writer.write_all(&AMQP10_HEADER).await?;
+            writer.flush().await
+        })
+        .await
+        {
+            Some(Ok(())) => {}
+            Some(Err(e)) => return Err(e.into()),
+            None => return Ok(()),
+        }
         (user, hostname)
     } else if first_8_bytes == AMQP10_HEADER {
         // ISO/IEC 19464 §5.3.1: when SASL is required, reply with the SASL protocol header and close.
-        writer.write_all(&AMQP10_SASL_HEADER).await?;
-        writer.flush().await?;
+        let _ = await_handshake(handshake_deadline, &mut shutdown, async {
+            let _ = writer.write_all(&AMQP10_SASL_HEADER).await;
+            let _ = writer.flush().await;
+        })
+        .await;
         return Err(RustMqError::Protocol(
             "AMQP 1.0 connection rejected: SASL authentication required".into(),
         ));
     } else {
-        writer.write_all(&AMQP10_HEADER).await?;
-        writer.flush().await?;
+        let _ = await_handshake(handshake_deadline, &mut shutdown, async {
+            let _ = writer.write_all(&AMQP10_HEADER).await;
+            let _ = writer.flush().await;
+        })
+        .await;
         return Err(RustMqError::Protocol(format!(
             "unsupported AMQP 1.0 protocol header: {first_8_bytes:?}"
         )));
@@ -511,11 +659,28 @@ where
     // -------------------------------------------------------------------------
     // Phase 2: Expect AMQP 1.0 Open performative on channel 0
     // -------------------------------------------------------------------------
+    let mut pre_open_empty_frames = 0usize;
     let open = loop {
-        let Some(frame) = read_frame(&mut reader, local_max_frame_size).await? else {
+        let Some(frame) = (match await_handshake(
+            handshake_deadline,
+            &mut shutdown,
+            read_frame(&mut reader, local_max_frame_size),
+        )
+        .await
+        {
+            Some(Ok(f)) => f,
+            Some(Err(e)) => return Err(e),
+            None => return Ok(()),
+        }) else {
             return Ok(());
         };
         if frame.is_empty_heartbeat() {
+            pre_open_empty_frames += 1;
+            if pre_open_empty_frames > MAX_PRE_OPEN_EMPTY_FRAMES {
+                return Err(RustMqError::Protocol(
+                    "AMQP 1.0 excessive empty frames received before Open".into(),
+                ));
+            }
             continue;
         }
         if frame.frame_type != FRAME_TYPE_AMQP || frame.channel != 0 {
@@ -527,8 +692,11 @@ where
         match perf {
             Performative::Open(open) => break open,
             Performative::Close(_) => {
-                send_performative(&mut writer, 0, &Performative::Close(Close::default())).await?;
-                writer.flush().await?;
+                let _ = await_handshake(handshake_deadline, &mut shutdown, async {
+                    let _ = send_performative(&mut writer, 0, &Performative::Close(Close::default())).await;
+                    let _ = writer.flush().await;
+                })
+                .await;
                 return Ok(());
             }
             other => {
@@ -544,39 +712,46 @@ where
     if let Some(sz) = open.max_frame_size
         && sz < MIN_MAX_FRAME_SIZE
     {
-        send_performative(&mut writer, 0, &Performative::Open(server_open)).await?;
-        send_performative(
-            &mut writer,
-            0,
-            &Performative::Close(Close {
-                error: Some(Amqp10Error::new(
-                    error_condition::FRAME_SIZE_TOO_SMALL,
-                    format!("max-frame-size {sz} is below minimum {MIN_MAX_FRAME_SIZE}"),
-                )),
-            }),
-        )
-        .await?;
-        writer.flush().await?;
+        let _ = await_handshake(handshake_deadline, &mut shutdown, async {
+            let _ = send_performative(&mut writer, 0, &Performative::Open(server_open)).await;
+            let _ = send_performative(
+                &mut writer,
+                0,
+                &Performative::Close(Close {
+                    error: Some(Amqp10Error::new(
+                        error_condition::FRAME_SIZE_TOO_SMALL,
+                        format!("max-frame-size {sz} is below minimum {MIN_MAX_FRAME_SIZE}"),
+                    )),
+                }),
+            )
+            .await;
+            let _ = writer.flush().await;
+        })
+        .await;
         return Err(RustMqError::Protocol(
             "AMQP 1.0 client max-frame-size too small".into(),
         ));
     }
 
-    let vhost = parse_vhost_hostname(
-        open.hostname.as_deref().or(sasl_hostname.as_deref()),
+    let vhost = select_amqp10_vhost(
+        open.hostname.as_deref(),
+        sasl_hostname.as_deref(),
         &broker.config().default_vhost,
     );
     if let Err(err) = broker.user_meta_has_vhost_access(&user_meta, &vhost) {
-        send_performative(&mut writer, 0, &Performative::Open(server_open)).await?;
-        send_performative(
-            &mut writer,
-            0,
-            &Performative::Close(Close {
-                error: Some(Amqp10Error::from_rmq_error(&err)),
-            }),
-        )
-        .await?;
-        writer.flush().await?;
+        let _ = await_handshake(handshake_deadline, &mut shutdown, async {
+            let _ = send_performative(&mut writer, 0, &Performative::Open(server_open)).await;
+            let _ = send_performative(
+                &mut writer,
+                0,
+                &Performative::Close(Close {
+                    error: Some(Amqp10Error::from_rmq_error(&err)),
+                }),
+            )
+            .await;
+            let _ = writer.flush().await;
+        })
+        .await;
         return Err(err.into_rustmq_error());
     }
 
@@ -674,8 +849,8 @@ where
         None
     };
     let tick_period = match (heartbeat_send_interval, inbound_idle_limit) {
-        (Some(a), Some(b)) => a.min(b / 2).max(Duration::from_millis(100)),
-        (Some(a), None) => a,
+        (Some(a), Some(b)) => (a / 2).min(b / 2).max(Duration::from_millis(50)),
+        (Some(a), None) => (a / 2).max(Duration::from_millis(50)),
         (None, Some(b)) => (b / 2).max(Duration::from_millis(250)),
         (None, None) => Duration::from_secs(30),
     };
@@ -1125,11 +1300,13 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
                     LinkState::Incoming(IncomingLink {
                         local_handle,
                         dest,
+                        dynamic_queue: created_dynamic_queue,
                         delivery_count: init_dc,
                         credit: DEFAULT_INCOMING_LINK_CREDIT,
                     }),
                 );
 
+                session.incoming_window_consumed = 0;
                 let flow = Flow {
                     next_incoming_id: Some(session.next_incoming_id),
                     incoming_window: session.incoming_window,
@@ -1317,8 +1494,10 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
                         remote_handle: attach.handle,
                         broker_ch_id,
                         consumer_tag,
+                        dynamic_queue: created_dynamic_queue,
                         delivery_count: 0,
                         credit: 0,
+                        drain: false,
                         pre_settled,
                         unacked_count: 0,
                         pending_delivery: None,
@@ -1524,6 +1703,7 @@ async fn handle_flow<W: AsyncWrite + Unpin>(
             && let Some(LinkState::Outgoing(out_link)) = session.links.get_mut(&local_handle)
         {
             is_target_outgoing = true;
+            out_link.drain = flow.drain;
             if let Some(lc) = flow.link_credit {
                 let dc = flow.delivery_count.unwrap_or(0);
                 let delta = i64::from(dc.wrapping_sub(out_link.delivery_count) as i32);
@@ -1594,8 +1774,14 @@ async fn handle_flow<W: AsyncWrite + Unpin>(
     }
 
     if is_target_outgoing || !other_outgoing_handles.is_empty() {
+        let any_draining = flow.drain
+            || conn.sessions.get(&remote_channel).is_some_and(|s| {
+                other_outgoing_handles.iter().any(|lh| {
+                    matches!(s.links.get(lh), Some(LinkState::Outgoing(o)) if o.drain)
+                })
+            });
         // Flush any messages the broker just pushed into `event_rx` without starving inbound control.
-        let max_drain = if flow.drain {
+        let max_drain = if any_draining {
             usize::from(u16::MAX)
         } else {
             MAX_EVENTS_PER_TICK
@@ -1610,6 +1796,56 @@ async fn handle_flow<W: AsyncWrite + Unpin>(
         }
     }
 
+    // Complete persisted drain=true on any other woken outgoing links once session window is open.
+    for lh in &other_outgoing_handles {
+        let drain_reply = conn.sessions.get_mut(&remote_channel).and_then(|session| {
+            if session.remote_incoming_window == 0 {
+                return None;
+            }
+            let local_ch = session.local_channel;
+            let (next_in, in_win, next_out, out_win) = (
+                session.next_incoming_id,
+                session.incoming_window,
+                session.next_outgoing_id,
+                session.outgoing_window,
+            );
+            let LinkState::Outgoing(out_link) = session.links.get_mut(lh)? else {
+                return None;
+            };
+            let available_count =
+                (out_link.buffered.len() + usize::from(out_link.pending_delivery.is_some())) as u32;
+            if out_link.drain && out_link.credit > 0 && available_count == 0 {
+                out_link.delivery_count = out_link.delivery_count.wrapping_add(out_link.credit);
+                out_link.credit = 0;
+                let broker_ch = out_link.broker_ch_id;
+                let dc = out_link.delivery_count;
+                session.incoming_window_consumed = 0;
+                Some((
+                    local_ch,
+                    broker_ch,
+                    Flow {
+                        next_incoming_id: Some(next_in),
+                        incoming_window: in_win,
+                        next_outgoing_id: next_out,
+                        outgoing_window: out_win,
+                        handle: Some(*lh),
+                        delivery_count: Some(dc),
+                        link_credit: Some(0),
+                        available: Some(0),
+                        drain: true,
+                        echo: false,
+                    },
+                ))
+            } else {
+                None
+            }
+        });
+        if let Some((local_ch, broker_ch, reply)) = drain_reply {
+            let _ = conn.broker.set_channel_flow(conn.conn_id, broker_ch, false);
+            send_performative(writer, local_ch, &Performative::Flow(reply)).await?;
+        }
+    }
+
     if let Some(local_handle) = local_handle_opt {
         if is_target_outgoing {
             // Handle AMQP 1.0 drain / echo on outgoing link.
@@ -1619,6 +1855,7 @@ async fn handle_flow<W: AsyncWrite + Unpin>(
                     .get_mut(&remote_channel)
                     .expect("session exists");
                 let local_ch = session.local_channel;
+                let remote_in_win = session.remote_incoming_window;
                 let (next_in, in_win, next_out, out_win) = (
                     session.next_incoming_id,
                     session.incoming_window,
@@ -1629,18 +1866,24 @@ async fn handle_flow<W: AsyncWrite + Unpin>(
                     let available_count =
                         (out_link.buffered.len() + usize::from(out_link.pending_delivery.is_some()))
                             as u32;
-                    if flow.drain && out_link.credit > 0 && available_count == 0 {
+                    if out_link.drain
+                        && remote_in_win > 0
+                        && out_link.credit > 0
+                        && available_count == 0
+                    {
                         out_link.delivery_count =
                             out_link.delivery_count.wrapping_add(out_link.credit);
                         out_link.credit = 0;
                         let broker_ch = out_link.broker_ch_id;
+                        let dc = out_link.delivery_count;
+                        session.incoming_window_consumed = 0;
                         let reply = Flow {
                             next_incoming_id: Some(next_in),
                             incoming_window: in_win,
                             next_outgoing_id: next_out,
                             outgoing_window: out_win,
                             handle: Some(local_handle),
-                            delivery_count: Some(out_link.delivery_count),
+                            delivery_count: Some(dc),
                             link_credit: Some(0),
                             available: Some(0),
                             drain: true,
@@ -1648,16 +1891,20 @@ async fn handle_flow<W: AsyncWrite + Unpin>(
                         };
                         Some((local_ch, Some(broker_ch), reply))
                     } else if flow.echo || flow.drain {
+                        let dc = out_link.delivery_count;
+                        let credit = out_link.credit;
+                        let drain_flag = out_link.drain;
+                        session.incoming_window_consumed = 0;
                         let reply = Flow {
                             next_incoming_id: Some(next_in),
                             incoming_window: in_win,
                             next_outgoing_id: next_out,
                             outgoing_window: out_win,
                             handle: Some(local_handle),
-                            delivery_count: Some(out_link.delivery_count),
-                            link_credit: Some(out_link.credit),
+                            delivery_count: Some(dc),
+                            link_credit: Some(credit),
                             available: Some(available_count),
-                            drain: flow.drain,
+                            drain: drain_flag,
                             echo: false,
                         };
                         Some((local_ch, None, reply))
@@ -1749,12 +1996,17 @@ async fn handle_transfer<W: AsyncWrite + Unpin>(
         }
 
         session.next_incoming_id = session.next_incoming_id.wrapping_add(1);
+        session.incoming_window_consumed = session.incoming_window_consumed.saturating_add(1);
 
         if transfer.aborted {
             if let Some(removed) = session.in_progress_transfers.remove(&transfer.handle) {
                 session.pending_transfer_bytes = session
                     .pending_transfer_bytes
                     .saturating_sub(removed.payload.len());
+            }
+            let win_flow = session.maybe_build_session_window_flow();
+            if let Some((local_ch, flow)) = win_flow {
+                send_performative(writer, local_ch, &Performative::Flow(flow)).await?;
             }
             return Ok(());
         }
@@ -1784,6 +2036,10 @@ async fn handle_transfer<W: AsyncWrite + Unpin>(
             if transfer.more {
                 session.pending_transfer_bytes = new_total;
                 session.in_progress_transfers.insert(transfer.handle, pending);
+                let win_flow = session.maybe_build_session_window_flow();
+                if let Some((local_ch, flow)) = win_flow {
+                    send_performative(writer, local_ch, &Performative::Flow(flow)).await?;
+                }
                 return Ok(());
             }
             (
@@ -1818,6 +2074,10 @@ async fn handle_transfer<W: AsyncWrite + Unpin>(
                         payload: BytesMut::from(payload.as_ref()),
                     },
                 );
+                let win_flow = session.maybe_build_session_window_flow();
+                if let Some((local_ch, flow)) = win_flow {
+                    send_performative(writer, local_ch, &Performative::Flow(flow)).await?;
+                }
                 return Ok(());
             }
             (transfer.handle, delivery_id, settled, payload)
@@ -1848,20 +2108,24 @@ async fn handle_transfer<W: AsyncWrite + Unpin>(
         let dest = in_link.dest.clone();
         let replenish = if in_link.credit <= INCOMING_CREDIT_REPLENISH_THRESHOLD {
             in_link.credit = DEFAULT_INCOMING_LINK_CREDIT;
+            let lh = in_link.local_handle;
+            let dc = in_link.delivery_count;
+            let credit = in_link.credit;
+            session.incoming_window_consumed = 0;
             Some(Flow {
                 next_incoming_id: Some(session.next_incoming_id),
                 incoming_window: session.incoming_window,
                 next_outgoing_id: session.next_outgoing_id,
                 outgoing_window: session.outgoing_window,
-                handle: Some(in_link.local_handle),
-                delivery_count: Some(in_link.delivery_count),
-                link_credit: Some(in_link.credit),
+                handle: Some(lh),
+                delivery_count: Some(dc),
+                link_credit: Some(credit),
                 available: None,
                 drain: false,
                 echo: false,
             })
         } else {
-            None
+            session.maybe_build_session_window_flow().map(|(_, f)| f)
         };
         (local_ch, pub_ch, dest, replenish)
     };
@@ -1900,8 +2164,8 @@ async fn publish_amqp10_message(
     let msg = Amqp10Message::decode(raw_payload)
         .map_err(|e| Amqp10Error::new(error_condition::DECODE_ERROR, e.to_string()))?;
 
-    let (exchange, routing_key) = match dest {
-        TargetDest::Queue(q) => (String::new(), q.clone()),
+    let (exchange, routing_key, queue_target) = match dest {
+        TargetDest::Queue(q) => (String::new(), q.clone(), Some(q.clone())),
         TargetDest::Exchange {
             exchange,
             routing_key,
@@ -1910,7 +2174,7 @@ async fn publish_amqp10_message(
                 .clone()
                 .or_else(|| msg.properties.as_ref().and_then(|p| p.subject.clone()))
                 .unwrap_or_default();
-            (exchange.clone(), rk)
+            (exchange.clone(), rk, None)
         }
         TargetDest::Anonymous => {
             let to = msg
@@ -1928,7 +2192,7 @@ async fn publish_amqp10_message(
             {
                 Amqp10Address::Queue(q) => {
                     conn.ensure_queue(&q, false)?;
-                    (String::new(), q)
+                    (String::new(), q.clone(), Some(q))
                 }
                 Amqp10Address::Exchange {
                     exchange,
@@ -1937,7 +2201,7 @@ async fn publish_amqp10_message(
                     let rk = routing_key
                         .or_else(|| msg.properties.as_ref().and_then(|p| p.subject.clone()))
                         .unwrap_or_default();
-                    (exchange, rk)
+                    (exchange, rk, None)
                 }
             }
         }
@@ -1965,6 +2229,14 @@ async fn publish_amqp10_message(
         return Err(Amqp10Error::new(
             error_condition::RESOURCE_LIMIT_EXCEEDED,
             "message rejected by queue overflow policy",
+        ));
+    }
+    if let Some(qname) = queue_target
+        && !outcome.routed
+    {
+        return Err(Amqp10Error::new(
+            error_condition::NOT_FOUND,
+            format!("queue '{qname}' not found in vhost '{}'", conn.vhost),
         ));
     }
     Ok(())
@@ -2411,13 +2683,22 @@ async fn handle_detach<W: AsyncWrite + Unpin>(
     };
 
     if let Some((local_channel, local_handle, link)) = detached {
-        if let Some(LinkState::Outgoing(out_link)) = link {
-            let _ = conn.broker.basic_cancel(
-                conn.conn_id,
-                out_link.broker_ch_id,
-                &out_link.consumer_tag,
-            );
-            conn.release_broker_channel(out_link.broker_ch_id);
+        match link {
+            Some(LinkState::Outgoing(out_link)) => {
+                let _ = conn.broker.basic_cancel(
+                    conn.conn_id,
+                    out_link.broker_ch_id,
+                    &out_link.consumer_tag,
+                );
+                conn.release_broker_channel(out_link.broker_ch_id);
+                if detach.closed {
+                    conn.cleanup_dynamic_queue(&out_link.dynamic_queue);
+                }
+            }
+            Some(LinkState::Incoming(in_link)) if detach.closed => {
+                conn.cleanup_dynamic_queue(&in_link.dynamic_queue);
+            }
+            Some(LinkState::Incoming(_)) | None => {}
         }
         send_performative(
             writer,
