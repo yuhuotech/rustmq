@@ -451,9 +451,30 @@ impl MessagingService for RocketMqGrpcService {
             }
 
             let mut sys_flag = 0i32;
-            if sys.body_encoding == Encoding::Gzip as i32 {
-                sys_flag |= SYS_FLAG_COMPRESSED;
-            }
+            let body_bytes = if sys.body_encoding == Encoding::Gzip as i32 {
+                match rustmq_core_rocket::message::gzip_to_zlib(&msg.body) {
+                    Ok(zlib_bytes) => {
+                        sys_flag |= SYS_FLAG_COMPRESSED;
+                        Bytes::from(zlib_bytes)
+                    }
+                    Err(e) => {
+                        let st = status(
+                            Code::BadRequest,
+                            format!("invalid GZIP message body: {e}"),
+                        );
+                        first_err.get_or_insert_with(|| st.clone());
+                        entries.push(SendResultEntry {
+                            status: Some(st),
+                            message_id: String::new(),
+                            transaction_id: String::new(),
+                            offset: 0,
+                        });
+                        continue;
+                    }
+                }
+            } else {
+                Bytes::from(msg.body)
+            };
             if sys.message_type == MessageType::Transaction as i32 {
                 sys_flag |= SYS_FLAG_TRANSACTION_PREPARED_TYPE;
                 props.insert(PROPERTY_TRANSACTION_PREPARED.to_string(), "true".to_string());
@@ -466,7 +487,7 @@ impl MessagingService for RocketMqGrpcService {
             }
             if let Some(deliver_ts) = sys.delivery_timestamp {
                 let ms = proto_timestamp_to_millis(&deliver_ts);
-                if ms > 0 {
+                if ms > now_millis() as i64 {
                     props.insert(PROPERTY_TIMER_DELIVER_MS.to_string(), ms.to_string());
                 }
             }
@@ -510,7 +531,7 @@ impl MessagingService for RocketMqGrpcService {
                 born_timestamp: born_ts,
                 born_host: peer_addr,
                 reconsume_times: 0,
-                body: Bytes::from(msg.body),
+                body: body_bytes,
                 properties: props,
             };
 
@@ -658,53 +679,66 @@ impl MessagingService for RocketMqGrpcService {
                     .await;
                 return;
             }
+            if tx.is_closed() {
+                return;
+            }
 
-            let pop_res = if queue_id >= 0 {
-                let first = broker
-                    .pop_message(PopMessageRequest {
-                        consumer_group: group.clone(),
-                        topic: topic.clone(),
-                        queue_id,
-                        max_msg_nums: batch_size,
-                        invisible_time_ms: invisible_ms,
-                        poll_time_ms: 0,
-                        filter: filter.clone(),
-                        order,
-                    })
-                    .await;
-                match first {
-                    Ok(res) if !res.items.is_empty() => Ok(res),
-                    Ok(_) => {
-                        // RocketMQ 5.x Proxy falls back to broker-wide Pop (`queue_id = -1`)
-                        // when SimpleConsumer's round-robin queue choice has no ready messages.
-                        broker
-                            .pop_message(PopMessageRequest {
-                                consumer_group: group,
-                                topic,
-                                queue_id: -1,
-                                max_msg_nums: batch_size,
-                                invisible_time_ms: invisible_ms,
-                                poll_time_ms,
-                                filter,
-                                order,
-                            })
-                            .await
+            let pop_fut = async {
+                if queue_id >= 0 {
+                    let first = broker
+                        .pop_message(PopMessageRequest {
+                            consumer_group: group.clone(),
+                            topic: topic.clone(),
+                            queue_id,
+                            max_msg_nums: batch_size,
+                            invisible_time_ms: invisible_ms,
+                            poll_time_ms: 0,
+                            filter: filter.clone(),
+                            order,
+                        })
+                        .await;
+                    match first {
+                        Ok(res) if !res.items.is_empty() => Ok(res),
+                        Ok(_) => {
+                            // RocketMQ 5.x Proxy falls back to broker-wide Pop (`queue_id = -1`)
+                            // when SimpleConsumer's round-robin queue choice has no ready messages.
+                            broker
+                                .pop_message(PopMessageRequest {
+                                    consumer_group: group.clone(),
+                                    topic: topic.clone(),
+                                    queue_id: -1,
+                                    max_msg_nums: batch_size,
+                                    invisible_time_ms: invisible_ms,
+                                    poll_time_ms,
+                                    filter,
+                                    order,
+                                })
+                                .await
+                        }
+                        Err(e) => Err(e),
                     }
-                    Err(e) => Err(e),
+                } else {
+                    broker
+                        .pop_message(PopMessageRequest {
+                            consumer_group: group.clone(),
+                            topic: topic.clone(),
+                            queue_id,
+                            max_msg_nums: batch_size,
+                            invisible_time_ms: invisible_ms,
+                            poll_time_ms,
+                            filter,
+                            order,
+                        })
+                        .await
                 }
-            } else {
-                broker
-                    .pop_message(PopMessageRequest {
-                        consumer_group: group,
-                        topic,
-                        queue_id,
-                        max_msg_nums: batch_size,
-                        invisible_time_ms: invisible_ms,
-                        poll_time_ms,
-                        filter,
-                        order,
-                    })
-                    .await
+            };
+
+            // Abort long-polling immediately if the gRPC stream is cancelled by the client,
+            // preventing a disconnected receiver from popping & stranding messages.
+            let pop_res = tokio::select! {
+                biased;
+                () = tx.closed() => return,
+                res = pop_fut => res,
             };
 
             match pop_res {
@@ -726,12 +760,20 @@ impl MessagingService for RocketMqGrpcService {
                         .await
                         .is_err()
                     {
+                        for item in &res.items {
+                            let _ = broker.change_invisible_duration(
+                                &group,
+                                &topic,
+                                &item.receipt_handle,
+                                50,
+                            );
+                        }
                         return;
                     }
-                    for item in res.items {
+                    for (idx, item) in res.items.iter().enumerate() {
                         let proto_msg = message_ext_to_proto(
                             &item.message,
-                            Some(item.receipt_handle),
+                            Some(item.receipt_handle.clone()),
                             Some(item.invisible_time_ms),
                             ns_isolated,
                         );
@@ -744,6 +786,14 @@ impl MessagingService for RocketMqGrpcService {
                             .await
                             .is_err()
                         {
+                            for undelivered in &res.items[idx..] {
+                                let _ = broker.change_invisible_duration(
+                                    &group,
+                                    &topic,
+                                    &undelivered.receipt_handle,
+                                    50,
+                                );
+                            }
                             return;
                         }
                     }
@@ -1195,19 +1245,41 @@ fn message_ext_to_proto(
         .map(|s| s.split_whitespace().map(ToOwned::to_owned).collect())
         .unwrap_or_default();
     let message_group = msg.properties.get(PROPERTY_SHARDING_KEY).cloned();
-    let body_crc = if msg.body_crc != 0 {
-        msg.body_crc as u32
-    } else if msg.body.is_empty() {
-        0
+
+    let (body_encoding, wire_body) = if (msg.sys_flag & SYS_FLAG_COMPRESSED) != 0 {
+        match rustmq_core_rocket::message::zlib_to_gzip(&msg.body) {
+            Ok(gzip_bytes) => (Encoding::Gzip, gzip_bytes),
+            Err(e) => {
+                tracing::warn!(
+                    topic = %msg.topic,
+                    error = %e,
+                    "failed to transcode ZLIB body to GZIP for gRPC delivery; sending raw body as Identity"
+                );
+                (Encoding::Identity, msg.body.to_vec())
+            }
+        }
     } else {
-        crc32(&msg.body)
+        (Encoding::Identity, msg.body.to_vec())
+    };
+
+    let body_crc = if wire_body.is_empty() {
+        0
+    } else if body_encoding == Encoding::Gzip {
+        crc32(&wire_body)
+    } else if msg.body_crc != 0 {
+        msg.body_crc as u32
+    } else {
+        crc32(&wire_body)
     };
     let checksum = format!("{body_crc:08X}");
 
     let tx_type = msg.sys_flag & SYS_FLAG_TRANSACTION_TYPE_MASK;
     let msg_type = if msg.properties.contains_key(PROPERTY_SHARDING_KEY) {
         MessageType::Fifo
-    } else if msg.properties.contains_key(PROPERTY_TIMER_DELIVER_MS) {
+    } else if msg.properties.contains_key(PROPERTY_TIMER_DELIVER_MS)
+        || msg.properties.contains_key(PROPERTY_TIMER_DEQUEUE_MS)
+        || msg.properties.contains_key(PROPERTY_DELAY_TIME_LEVEL)
+    {
         MessageType::Delay
     } else if tx_type == SYS_FLAG_TRANSACTION_COMMIT_TYPE
         || tx_type == SYS_FLAG_TRANSACTION_PREPARED_TYPE
@@ -1215,12 +1287,6 @@ fn message_ext_to_proto(
         MessageType::Transaction
     } else {
         MessageType::Normal
-    };
-
-    let body_encoding = if (msg.sys_flag & SYS_FLAG_COMPRESSED) != 0 {
-        Encoding::Gzip
-    } else {
-        Encoding::Identity
     };
 
     let (resource_namespace, topic_name) = if namespace_isolation {
@@ -1261,7 +1327,7 @@ fn message_ext_to_proto(
             orphaned_transaction_recovery_duration: None,
             dead_letter_queue: None,
         }),
-        body: msg.body.to_vec(),
+        body: wire_body,
     }
 }
 

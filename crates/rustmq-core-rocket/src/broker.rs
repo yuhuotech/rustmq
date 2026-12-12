@@ -32,7 +32,7 @@ use crate::client_registry::{ClientRegistry, ConsumerGroupState};
 use crate::constants::{
     AUTO_CREATE_TOPIC_KEY_TOPIC, DEFAULT_CLIENT_EXPIRE_MS, DEFAULT_MQ_LOCK_TTL_MS,
     DEFAULT_TRANSACTION_CHECK_INTERVAL_MS, DEFAULT_TRANSACTION_CHECK_MAX,
-    DEFAULT_TRANSACTION_TIMEOUT_MS, PERM_INHERIT, PERM_READ, PERM_WRITE,
+    DEFAULT_TRANSACTION_TIMEOUT_MS, DLQ_GROUP_TOPIC_PREFIX, PERM_INHERIT, PERM_READ, PERM_WRITE,
     PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS, PROPERTY_CORRELATION_ID, PROPERTY_DELAY_TIME_LEVEL,
     PROPERTY_DLQ_ORIGIN_MESSAGE_ID, PROPERTY_DLQ_ORIGIN_TOPIC, PROPERTY_INNER_MULTI_DISPATCH,
     PROPERTY_KEYS, PROPERTY_MESSAGE_REPLY_TO_CLIENT, PROPERTY_MESSAGE_TYPE,
@@ -42,8 +42,8 @@ use crate::constants::{
     PROPERTY_TIMER_DELIVER_MS, PROPERTY_TIMER_DEQUEUE_MS, PROPERTY_TIMER_ENQUEUE_MS,
     PROPERTY_TRANSACTION_ID, PROPERTY_TRANSACTION_PREPARED,
     PROPERTY_TRANSACTION_PREPARED_QUEUE_OFFSET, PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX,
-    PULL_SYS_FLAG_COMMIT_OFFSET, PULL_SYS_FLAG_SUSPEND, RMQ_SYS_TIMER_TOPIC,
-    RMQ_SYS_TRANS_HALF_TOPIC, RMQ_SYS_TRANS_OP_HALF_TOPIC, SCHEDULE_TOPIC,
+    PULL_SYS_FLAG_COMMIT_OFFSET, PULL_SYS_FLAG_SUSPEND, RETRY_GROUP_TOPIC_PREFIX,
+    RMQ_SYS_TIMER_TOPIC, RMQ_SYS_TRANS_HALF_TOPIC, RMQ_SYS_TRANS_OP_HALF_TOPIC, SCHEDULE_TOPIC,
     SYS_FLAG_TRANSACTION_COMMIT_TYPE, SYS_FLAG_TRANSACTION_PREPARED_TYPE,
     SYS_FLAG_TRANSACTION_TYPE_MASK, dlq_topic, is_lmq, is_system_topic, qualify_with_namespace,
     retry_topic,
@@ -138,27 +138,48 @@ impl PopCheckpointStore {
         inner.by_handle.insert(ck.receipt_handle.clone(), ck);
     }
 
-    fn remove(&self, receipt_handle: &str) -> Option<PopCheckPoint> {
+    /// Atomically validates group/topic ownership under the lock before removing the checkpoint,
+    /// preventing concurrent callers from transiently losing a valid checkpoint on bad requests.
+    fn remove_matching(
+        &self,
+        receipt_handle: &str,
+        group: &str,
+        topic: &str,
+    ) -> BrokerResult<PopCheckPoint> {
         let mut inner = self.inner.lock();
-        let ck = inner.by_handle.remove(receipt_handle)?;
+        let Some(existing) = inner.by_handle.get(receipt_handle) else {
+            return Err(BrokerError::InvalidReceiptHandle(format!(
+                "receipt handle not found or already expired/acked: '{receipt_handle}'"
+            )));
+        };
+        if existing.group != group {
+            return Err(BrokerError::InvalidReceiptHandle(
+                "receipt handle group mismatch".into(),
+            ));
+        }
+        if existing.topic != topic && existing.source_topic != topic {
+            return Err(BrokerError::InvalidReceiptHandle(
+                "receipt handle topic mismatch".into(),
+            ));
+        }
+        let ck = inner.by_handle.remove(receipt_handle).expect("checked present");
         Self::remove_indices(&mut inner, &ck);
-        Some(ck)
+        Ok(ck)
     }
 
-    fn has_older_inflight(
+    fn min_inflight_offset(
         &self,
         group: &str,
         source_topic: &str,
         queue_id: i32,
-        queue_offset: i64,
-    ) -> bool {
+    ) -> Option<i64> {
         let inner = self.inner.lock();
         let key = (group.to_string(), source_topic.to_string(), queue_id);
         inner
             .by_queue
             .get(&key)
             .and_then(|set| set.first())
-            .is_some_and(|&(min_off, _)| min_off < queue_offset)
+            .map(|&(min_off, _)| min_off)
     }
 
     fn take_expired(&self, now_ms: u64) -> Vec<PopCheckPoint> {
@@ -1514,13 +1535,19 @@ impl RocketMqBroker {
         cq.last_update_ms
             .store(store_timestamp as u64, Ordering::Release);
 
-        // Index UNIQ_KEY and space-separated KEYS into segmented HashIndexLog.
-        self.index_message_keys(topic, &msg.properties, physical_offset, store_timestamp)?;
+        let staging_topic = is_internal_staging_topic(topic);
+
+        // Index UNIQ_KEY and space-separated KEYS into segmented HashIndexLog only for
+        // user-visible topics (never half-tx, timer/schedule staging, retry, or DLQ copies).
+        if !staging_topic {
+            self.index_message_keys(topic, &msg.properties, physical_offset, store_timestamp)?;
+        }
 
         drop(_guard);
 
         // Lightweight Message Queue (LMQ) multi-dispatch: single CommitLog append -> multiple %LMQ% queue 0 entries.
-        if self.enable_lmq()
+        if !staging_topic
+            && self.enable_lmq()
             && let Some(raw_targets) = msg.properties.get(PROPERTY_INNER_MULTI_DISPATCH)
         {
             self.dispatch_lmq_entries(topic, raw_targets, cq_entry, store_timestamp as u64)
@@ -1531,7 +1558,9 @@ impl RocketMqBroker {
         cq.notify.notify_waiters();
 
         // Request-Reply push-back: immediately push reply message to waiting client socket if registered.
-        self.dispatch_reply_message(&msg);
+        if !staging_topic {
+            self.dispatch_reply_message(&msg);
+        }
 
         let offset_msg_id = msg.offset_msg_id();
         let msg_id = msg.msg_id();
@@ -1897,6 +1926,7 @@ impl RocketMqBroker {
         let retry_t = retry_topic(&req.consumer_group);
         let retry_notifier = self.get_or_create_notifier(&retry_t, 0);
         let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let mut progress_rounds = 0usize;
 
         loop {
             let topic_cfg = self.get_topic(&req.topic);
@@ -1911,11 +1941,19 @@ impl RocketMqBroker {
             n_primary.as_mut().enable();
             n_retry.as_mut().enable();
 
-            let result = self
+            let (result, made_progress) = self
                 .try_pop_once(&req, &compiled_filter, read_q_nums, invisible_ms)
                 .await?;
             if !result.items.is_empty() || *shutdown_rx.borrow() {
                 return Ok(result);
+            }
+
+            if made_progress && result.rest_num > 0 && progress_rounds < 64 {
+                progress_rounds += 1;
+                if deadline.is_none_or(|dl| tokio::time::Instant::now() < dl) {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
             }
 
             let Some(dl) = deadline else {
@@ -1938,7 +1976,10 @@ impl RocketMqBroker {
                 () = n_retry => continue,
                 () = tokio::time::sleep_until(step_deadline) => {
                     if tokio::time::Instant::now() >= dl {
-                        return self.try_pop_once(&req, &compiled_filter, read_q_nums, invisible_ms).await;
+                        return self
+                            .try_pop_once(&req, &compiled_filter, read_q_nums, invisible_ms)
+                            .await
+                            .map(|(res, _)| res);
                     }
                     continue;
                 }
@@ -1957,7 +1998,7 @@ impl RocketMqBroker {
         filter: &CompiledFilter,
         read_q_nums: u32,
         invisible_ms: u64,
-    ) -> BrokerResult<PopMessageResult> {
+    ) -> BrokerResult<(PopMessageResult, bool)> {
         let lock_key = (req.consumer_group.clone(), req.topic.clone());
         let group_lock = self
             .pop_locks
@@ -1970,11 +2011,12 @@ impl RocketMqBroker {
         let pop_time_ms = now_millis();
         let mut items = Vec::new();
         let mut total_rest: i64 = 0;
+        let mut any_progress = false;
 
         // 1. Check %RETRY%{group} first for revived messages belonging to req.topic.
         let retry_t = retry_topic(&req.consumer_group);
         if self.get_existing_consume_queue(&retry_t, 0).is_some() {
-            let (mut retry_items, rest) = self.pop_from_single_queue(
+            let (mut retry_items, rest, progressed) = self.pop_from_single_queue(
                 &req.consumer_group,
                 &req.topic,
                 &retry_t,
@@ -1988,6 +2030,7 @@ impl RocketMqBroker {
             )?;
             items.append(&mut retry_items);
             total_rest += rest;
+            any_progress |= progressed;
         }
 
         // 2. Pop from target topic queue(s).
@@ -2010,7 +2053,7 @@ impl RocketMqBroker {
                 }
                 continue;
             }
-            let (mut q_items, rest) = self.pop_from_single_queue(
+            let (mut q_items, rest, progressed) = self.pop_from_single_queue(
                 &req.consumer_group,
                 &req.topic,
                 &req.topic,
@@ -2024,6 +2067,7 @@ impl RocketMqBroker {
             )?;
             items.append(&mut q_items);
             total_rest += rest;
+            any_progress |= progressed;
         }
 
         if !items.is_empty() {
@@ -2031,12 +2075,15 @@ impl RocketMqBroker {
                 .fetch_add(items.len() as u64, Ordering::Relaxed);
         }
 
-        Ok(PopMessageResult {
-            items,
-            rest_num: total_rest,
-            pop_time_ms,
-            invisible_time_ms: invisible_ms,
-        })
+        Ok((
+            PopMessageResult {
+                items,
+                rest_num: total_rest,
+                pop_time_ms,
+                invisible_time_ms: invisible_ms,
+            },
+            any_progress,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2052,12 +2099,15 @@ impl RocketMqBroker {
         filter: &CompiledFilter,
         is_retry_queue: bool,
         order: bool,
-    ) -> BrokerResult<(Vec<PopMessageItem>, i64)> {
+    ) -> BrokerResult<(Vec<PopMessageItem>, i64, bool)> {
+        const CHUNK_SIZE: usize = 256;
+        const MAX_POP_SCAN_PER_PASS: usize = 4096;
+
         if limit == 0 {
-            return Ok((Vec::new(), 0));
+            return Ok((Vec::new(), 0, false));
         }
         let Some(cq) = self.get_existing_consume_queue(source_topic, queue_id) else {
-            return Ok((Vec::new(), 0));
+            return Ok((Vec::new(), 0, false));
         };
         let min_offset = cq.log.min_index() as i64;
         let max_offset = cq.log.next_index() as i64;
@@ -2073,129 +2123,146 @@ impl RocketMqBroker {
             .max(min_offset);
         let mut cursor = initial_cursor;
         if cursor >= max_offset {
-            return Ok((Vec::new(), 0));
+            return Ok((Vec::new(), 0, false));
         }
 
-        let scan_count = ((max_offset - cursor) as usize).min(limit * 8);
-        let raw_entries = cq.log.read_batch(cursor as u64, scan_count)?;
         let mut items = Vec::new();
         let mut batch_ops = Vec::new();
         let mut new_checkpoints = Vec::new();
         let mut acquired_fifo_locks: Vec<(String, String)> = Vec::new();
+        let mut scanned = 0usize;
+        let mut fifo_blocked = false;
 
-        for raw in raw_entries {
-            let entry = ConsumeQueueEntry::from_bytes(&raw);
-            let q_offset = cursor;
-
-            // Fast-path: skip CommitLog read for non-matching tag hashes on primary queues.
-            if !is_retry_queue && !filter.fast_tag_hash_might_match(entry.tags_code) {
-                cursor += 1;
-                continue;
+        while items.len() < limit
+            && cursor < max_offset
+            && scanned < MAX_POP_SCAN_PER_PASS
+            && !fifo_blocked
+        {
+            let chunk_len = ((max_offset - cursor) as usize)
+                .min(MAX_POP_SCAN_PER_PASS - scanned)
+                .min(CHUNK_SIZE);
+            let raw_entries = cq.log.read_batch(cursor as u64, chunk_len)?;
+            if raw_entries.is_empty() {
+                break;
             }
+            scanned += raw_entries.len();
 
-            let mut msg = match self.read_message_at(entry.commit_log_offset, Some(q_offset)) {
-                Ok(m) => m,
-                Err(_) => {
+            for raw in raw_entries {
+                let entry = ConsumeQueueEntry::from_bytes(&raw);
+                let q_offset = cursor;
+
+                // Fast-path: skip CommitLog read for non-matching tag hashes on primary queues.
+                if !is_retry_queue && !filter.fast_tag_hash_might_match(entry.tags_code) {
                     cursor += 1;
                     continue;
                 }
-            };
 
-            if is_retry_queue {
-                // Only pop retry messages belonging to the requested logical topic.
-                if msg
+                let mut msg = match self.read_message_at(entry.commit_log_offset, Some(q_offset)) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        cursor += 1;
+                        continue;
+                    }
+                };
+
+                if is_retry_queue {
+                    // Only pop retry messages belonging to the requested logical topic.
+                    if msg
+                        .properties
+                        .get(PROPERTY_RETRY_TOPIC)
+                        .map(String::as_str)
+                        != Some(logical_topic)
+                    {
+                        cursor += 1;
+                        continue;
+                    }
+                    msg.topic = logical_topic.to_string();
+                }
+
+                if !filter.matches(&msg) {
+                    cursor += 1;
+                    continue;
+                }
+
+                // Enforce strict single-in-flight FIFO ordering per (group, topic, message_group)
+                // when the message carries SHARDING_KEY (MessageGroup) or `order == true`.
+                let origin_qid = if is_retry_queue {
+                    msg.properties
+                        .get(PROPERTY_REAL_QUEUE_ID)
+                        .and_then(|v| v.parse::<i32>().ok())
+                        .unwrap_or(queue_id)
+                } else {
+                    queue_id
+                };
+                let fifo_group = msg
                     .properties
-                    .get(PROPERTY_RETRY_TOPIC)
-                    .map(String::as_str)
-                    != Some(logical_topic)
-                {
-                    cursor += 1;
-                    continue;
+                    .get(PROPERTY_SHARDING_KEY)
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .or_else(|| order.then(|| format!("__queue_{origin_qid}")));
+
+                if let Some(ref mg) = fifo_group {
+                    let lock_key = (group.to_string(), logical_topic.to_string(), mg.clone());
+                    let already_locked = self.pop_fifo_locks.contains_key(&lock_key)
+                        || acquired_fifo_locks.iter().any(|(m, _)| m == mg);
+                    if already_locked {
+                        // Stop before advancing cursor so this message stays pending until
+                        // the in-flight predecessor is acked or revived.
+                        fifo_blocked = true;
+                        break;
+                    }
                 }
-                msg.topic = logical_topic.to_string();
-            }
 
-            if !filter.matches(&msg) {
                 cursor += 1;
-                continue;
-            }
 
-            // Enforce strict single-in-flight FIFO ordering per (group, topic, message_group)
-            // when the message carries SHARDING_KEY (MessageGroup) or `order == true`.
-            let origin_qid = if is_retry_queue {
+                let nonce = Uuid::new_v4().simple().to_string();
+                let receipt_handle = format!(
+                    "{pop_time_ms} {invisible_ms} 0 {} {queue_id} {q_offset} {nonce}",
+                    self.broker_name
+                );
                 msg.properties
-                    .get(PROPERTY_REAL_QUEUE_ID)
-                    .and_then(|v| v.parse::<i32>().ok())
-                    .unwrap_or(queue_id)
-            } else {
-                queue_id
-            };
-            let fifo_group = msg
-                .properties
-                .get(PROPERTY_SHARDING_KEY)
-                .filter(|s| !s.is_empty())
-                .cloned()
-                .or_else(|| order.then(|| format!("__queue_{origin_qid}")));
+                    .insert(PROPERTY_POP_CK.to_string(), receipt_handle.clone());
 
-            if let Some(ref mg) = fifo_group {
-                let lock_key = (group.to_string(), logical_topic.to_string(), mg.clone());
-                let already_locked = self.pop_fifo_locks.contains_key(&lock_key)
-                    || acquired_fifo_locks.iter().any(|(m, _)| m == mg);
-                if already_locked {
-                    // Stop before advancing cursor so this message stays pending until
-                    // the in-flight predecessor is acked or revived.
+                if let Some(ref mg) = fifo_group {
+                    acquired_fifo_locks.push((mg.clone(), receipt_handle.clone()));
+                }
+
+                let ck = PopCheckPoint {
+                    receipt_handle: receipt_handle.clone(),
+                    group: group.to_string(),
+                    topic: logical_topic.to_string(),
+                    source_topic: source_topic.to_string(),
+                    queue_id,
+                    queue_offset: q_offset,
+                    commit_log_offset: entry.commit_log_offset,
+                    pop_time_ms,
+                    invisible_time_ms: invisible_ms,
+                    expire_at_ms: pop_time_ms.saturating_add(invisible_ms),
+                    reconsume_times: msg.reconsume_times,
+                    msg_id: msg.msg_id(),
+                    message_group: fifo_group,
+                    origin_queue_id: Some(origin_qid),
+                };
+                let ck_key = format!("{KV_PREFIX_POP_CK}{receipt_handle}");
+                let ck_val =
+                    serde_json::to_vec(&ck).map_err(|e| BrokerError::Internal(e.to_string()))?;
+                batch_ops.push(KvBatchOp::Put {
+                    namespace: KvNamespace::RocketMqMeta,
+                    key: ck_key.into_bytes(),
+                    value: ck_val,
+                });
+                new_checkpoints.push(ck);
+
+                items.push(PopMessageItem {
+                    message: msg,
+                    receipt_handle,
+                    pop_time_ms,
+                    invisible_time_ms: invisible_ms,
+                });
+
+                if items.len() >= limit {
                     break;
                 }
-            }
-
-            cursor += 1;
-
-            let nonce = Uuid::new_v4().simple().to_string();
-            let receipt_handle = format!(
-                "{pop_time_ms} {invisible_ms} 0 {} {queue_id} {q_offset} {nonce}",
-                self.broker_name
-            );
-            msg.properties
-                .insert(PROPERTY_POP_CK.to_string(), receipt_handle.clone());
-
-            if let Some(ref mg) = fifo_group {
-                acquired_fifo_locks.push((mg.clone(), receipt_handle.clone()));
-            }
-
-            let ck = PopCheckPoint {
-                receipt_handle: receipt_handle.clone(),
-                group: group.to_string(),
-                topic: logical_topic.to_string(),
-                source_topic: source_topic.to_string(),
-                queue_id,
-                queue_offset: q_offset,
-                commit_log_offset: entry.commit_log_offset,
-                pop_time_ms,
-                invisible_time_ms: invisible_ms,
-                expire_at_ms: pop_time_ms.saturating_add(invisible_ms),
-                reconsume_times: msg.reconsume_times,
-                msg_id: msg.msg_id(),
-                message_group: fifo_group,
-                origin_queue_id: Some(origin_qid),
-            };
-            let ck_key = format!("{KV_PREFIX_POP_CK}{receipt_handle}");
-            let ck_val = serde_json::to_vec(&ck).map_err(|e| BrokerError::Internal(e.to_string()))?;
-            batch_ops.push(KvBatchOp::Put {
-                namespace: KvNamespace::RocketMqMeta,
-                key: ck_key.into_bytes(),
-                value: ck_val,
-            });
-            new_checkpoints.push(ck);
-
-            items.push(PopMessageItem {
-                message: msg,
-                receipt_handle,
-                pop_time_ms,
-                invisible_time_ms: invisible_ms,
-            });
-
-            if items.len() >= limit {
-                break;
             }
         }
 
@@ -2209,8 +2276,8 @@ impl RocketMqBroker {
             });
             self.meta_kv.write_batch(&batch_ops)?;
 
-            self.pop_offsets
-                .insert((group.to_string(), pop_offset_topic, queue_id), cursor);
+            // Publish FIFO locks & in-flight checkpoints BEFORE advancing pop_offsets in memory
+            // so concurrent ack watermark convergence never observes the new cursor without its checkpoints.
             for (mg, handle) in acquired_fifo_locks {
                 self.pop_fifo_locks.insert(
                     (group.to_string(), logical_topic.to_string(), mg),
@@ -2220,10 +2287,12 @@ impl RocketMqBroker {
             for ck in new_checkpoints {
                 self.pop_checkpoints.insert(ck);
             }
+            self.pop_offsets
+                .insert((group.to_string(), pop_offset_topic, queue_id), cursor);
         }
 
         let rest = (max_offset - cursor).max(0);
-        Ok((items, rest))
+        Ok((items, rest, cursor > initial_cursor))
     }
 
     fn release_fifo_lock(&self, ck: &PopCheckPoint) {
@@ -2271,6 +2340,68 @@ impl RocketMqBroker {
         cq.log.min_index() as i64
     }
 
+    /// Computes the next committed consumer offset watermark after removing `ck` from
+    /// `pop_checkpoints` (for primary topic queues only), returning `Some(target)` when it
+    /// advances strictly beyond the currently recorded consumer offset.
+    fn compute_pop_offset_watermark(&self, ck: &PopCheckPoint) -> Option<i64> {
+        if ck.source_topic != ck.topic {
+            return None;
+        }
+        let target = match self.pop_checkpoints.min_inflight_offset(
+            &ck.group,
+            &ck.source_topic,
+            ck.queue_id,
+        ) {
+            Some(oldest_inflight) => oldest_inflight,
+            None => self
+                .pop_offsets
+                .get(&(ck.group.clone(), ck.source_topic.clone(), ck.queue_id))
+                .map(|v| *v)
+                .unwrap_or(0)
+                .max(ck.queue_offset + 1),
+        };
+        let cur = self
+            .query_consumer_offset(&ck.group, &ck.source_topic, ck.queue_id)
+            .unwrap_or(0);
+        (target > cur).then_some(target)
+    }
+
+    fn delete_checkpoint_and_converge_watermark(&self, ck: &PopCheckPoint) -> BrokerResult<()> {
+        let ck_key = format!("{KV_PREFIX_POP_CK}{}", ck.receipt_handle);
+        let new_watermark = self.compute_pop_offset_watermark(ck);
+        let mut ops = Vec::with_capacity(2);
+        ops.push(KvBatchOp::Delete {
+            namespace: KvNamespace::RocketMqMeta,
+            key: ck_key.into_bytes(),
+        });
+        if let Some(next_off) = new_watermark {
+            let off_key = format!(
+                "{KV_PREFIX_OFFSET}{}/{}/{}",
+                ck.group, ck.source_topic, ck.queue_id
+            );
+            ops.push(KvBatchOp::Put {
+                namespace: KvNamespace::RocketMqOffsets,
+                key: off_key.into_bytes(),
+                value: next_off.to_be_bytes().to_vec(),
+            });
+        }
+        self.meta_kv.write_batch(&ops)?;
+
+        if let Some(next_off) = new_watermark {
+            self.offsets
+                .entry((ck.group.clone(), ck.source_topic.clone(), ck.queue_id))
+                .and_modify(|v| *v = (*v).max(next_off))
+                .or_insert(next_off);
+            self.emit_meta_replication(RocketReplicatedCommand::UpdateOffset {
+                group: ck.group.clone(),
+                topic: ck.source_topic.clone(),
+                queue_id: ck.queue_id,
+                offset: next_off,
+            });
+        }
+        Ok(())
+    }
+
     /// Acknowledges a popped message by receipt handle, removing it from Revive tracking
     /// and releasing any strict FIFO `MessageGroup` lock.
     pub fn ack_message(
@@ -2284,54 +2415,16 @@ impl RocketMqBroker {
                 "ack_message requires non-empty group and topic".into(),
             ));
         }
-        let Some(ck) = self.pop_checkpoints.remove(receipt_handle) else {
-            return Err(BrokerError::InvalidReceiptHandle(format!(
-                "receipt handle not found or already expired/acked: '{receipt_handle}'"
-            )));
-        };
-        if ck.group != group {
-            self.pop_checkpoints.insert(ck);
-            return Err(BrokerError::InvalidReceiptHandle(
-                "receipt handle group mismatch".into(),
-            ));
-        }
-        if ck.topic != topic && ck.source_topic != topic {
-            self.pop_checkpoints.insert(ck);
-            return Err(BrokerError::InvalidReceiptHandle(
-                "receipt handle topic mismatch".into(),
-            ));
-        }
+        let ck = self
+            .pop_checkpoints
+            .remove_matching(receipt_handle, group, topic)?;
 
-        let ck_key = format!("{KV_PREFIX_POP_CK}{receipt_handle}");
-        if let Err(e) = self
-            .meta_kv
-            .delete(KvNamespace::RocketMqMeta, ck_key.as_bytes())
-        {
+        if let Err(e) = self.delete_checkpoint_and_converge_watermark(&ck) {
             self.pop_checkpoints.insert(ck);
-            return Err(e.into());
+            return Err(e);
         }
 
         self.release_fifo_lock(&ck);
-
-        // Advance committed consumer offset watermark for primary topics if no older checkpoint remains.
-        if ck.source_topic == ck.topic {
-            let has_older_inflight = self.pop_checkpoints.has_older_inflight(
-                &ck.group,
-                &ck.source_topic,
-                ck.queue_id,
-                ck.queue_offset,
-            );
-            if !has_older_inflight {
-                let next = ck.queue_offset + 1;
-                let cur = self
-                    .query_consumer_offset(&ck.group, &ck.source_topic, ck.queue_id)
-                    .unwrap_or(0);
-                if next > cur {
-                    let _ =
-                        self.update_consumer_offset(&ck.group, &ck.source_topic, ck.queue_id, next);
-                }
-            }
-        }
         Ok(())
     }
 
@@ -2348,17 +2441,9 @@ impl RocketMqBroker {
                 "change_invisible_duration requires non-empty group and topic".into(),
             ));
         }
-        let Some(orig_ck) = self.pop_checkpoints.remove(receipt_handle) else {
-            return Err(BrokerError::InvalidReceiptHandle(format!(
-                "receipt handle not found or expired: '{receipt_handle}'"
-            )));
-        };
-        if orig_ck.group != group || (orig_ck.topic != topic && orig_ck.source_topic != topic) {
-            self.pop_checkpoints.insert(orig_ck);
-            return Err(BrokerError::InvalidReceiptHandle(
-                "receipt handle group/topic mismatch".into(),
-            ));
-        }
+        let orig_ck = self
+            .pop_checkpoints
+            .remove_matching(receipt_handle, group, topic)?;
 
         let now = now_millis();
         let bounded = new_invisible_ms.clamp(50, 43_200_000);
@@ -2419,20 +2504,13 @@ impl RocketMqBroker {
                 "forward_to_dlq requires non-empty group and topic".into(),
             ));
         }
-        let Some(ck) = self.pop_checkpoints.remove(receipt_handle) else {
-            return Err(BrokerError::InvalidReceiptHandle(format!(
-                "receipt handle not found: '{receipt_handle}'"
-            )));
-        };
-        if ck.group != group || (ck.topic != topic && ck.source_topic != topic) {
-            self.pop_checkpoints.insert(ck);
-            return Err(BrokerError::InvalidReceiptHandle(
-                "receipt handle group/topic mismatch".into(),
-            ));
-        }
+        let ck = self
+            .pop_checkpoints
+            .remove_matching(receipt_handle, group, topic)?;
 
         // Write DLQ message BEFORE deleting the checkpoint from meta_kv so a failure cannot
-        // lose the message or deadlock its FIFO lock.
+        // lose the message or deadlock its FIFO lock. Record the logical topic (`ck.topic`),
+        // not a `%RETRY%` source_topic passed by the caller.
         let orig = match self.read_message_at(ck.commit_log_offset, Some(ck.queue_offset)) {
             Ok(m) => m,
             Err(e) => {
@@ -2441,7 +2519,7 @@ impl RocketMqBroker {
             }
         };
         let dlq_res = match self
-            .write_to_dlq(group, topic, orig, ck.reconsume_times.saturating_add(1))
+            .write_to_dlq(group, &ck.topic, orig, ck.reconsume_times.saturating_add(1))
             .await
         {
             Ok(r) => r,
@@ -2451,11 +2529,7 @@ impl RocketMqBroker {
             }
         };
 
-        let ck_key = format!("{KV_PREFIX_POP_CK}{receipt_handle}");
-        if let Err(e) = self
-            .meta_kv
-            .delete(KvNamespace::RocketMqMeta, ck_key.as_bytes())
-        {
+        if let Err(e) = self.delete_checkpoint_and_converge_watermark(&ck) {
             warn!(error = %e, receipt_handle, "failed to delete checkpoint after DLQ write");
         }
         self.release_fifo_lock(&ck);
@@ -3656,7 +3730,9 @@ impl RocketMqBroker {
                     rebuilt_count += 1;
                 }
 
-                if lmq_enabled
+                let staging_topic = is_internal_staging_topic(&msg.topic);
+                if !staging_topic
+                    && lmq_enabled
                     && let Some(raw_targets) = msg.properties.get(PROPERTY_INNER_MULTI_DISPATCH)
                 {
                     let mut seen = HashSet::new();
@@ -3681,12 +3757,14 @@ impl RocketMqBroker {
                     }
                 }
 
-                let _ = self.index_message_keys(
-                    &msg.topic,
-                    &msg.properties,
-                    phys_off,
-                    msg.store_timestamp,
-                );
+                if !staging_topic {
+                    let _ = self.index_message_keys(
+                        &msg.topic,
+                        &msg.properties,
+                        phys_off,
+                        msg.store_timestamp,
+                    );
+                }
             }
         }
 
@@ -3963,14 +4041,20 @@ impl RocketMqBroker {
             let now = now_millis();
             let expired_checkpoints = self.pop_checkpoints.take_expired(now);
 
-            for ck in expired_checkpoints {
-                let ck_key = format!("{KV_PREFIX_POP_CK}{}", ck.receipt_handle);
-                let _ = self
-                    .meta_kv
-                    .delete(KvNamespace::RocketMqMeta, ck_key.as_bytes());
+            for mut ck in expired_checkpoints {
+                // Serialize against concurrent pop_message for the same (group, topic) so
+                // a revived FIFO predecessor is durably in %RETRY% before the FIFO lock opens.
+                let lock_key = (ck.group.clone(), ck.topic.clone());
+                let group_lock = self
+                    .pop_locks
+                    .entry(lock_key)
+                    .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+                    .clone();
+                let _guard = group_lock.lock().await;
 
                 let Ok(orig) = self.read_message_at(ck.commit_log_offset, Some(ck.queue_offset))
                 else {
+                    let _ = self.delete_checkpoint_and_converge_watermark(&ck);
                     self.release_fifo_lock(&ck);
                     continue;
                 };
@@ -3980,10 +4064,12 @@ impl RocketMqBroker {
                     .map_or(crate::constants::DEFAULT_MAX_RECONSUME_TIMES, |g| g.retry_max_times);
                 let next_reconsume = ck.reconsume_times.saturating_add(1);
 
-                if ck.reconsume_times >= max_retries {
-                    let _ = self
-                        .write_to_dlq(&ck.group, &ck.topic, orig, next_reconsume)
-                        .await;
+                // Write %DLQ% or %RETRY% BEFORE deleting the checkpoint from meta_kv so a
+                // transient failure or crash cannot drop the message or unlock FIFO prematurely.
+                let write_res = if ck.reconsume_times >= max_retries {
+                    self.write_to_dlq(&ck.group, &ck.topic, orig, next_reconsume)
+                        .await
+                        .map(|_| ())
                 } else {
                     let retry_t = retry_topic(&ck.group);
                     if self.get_topic(&retry_t).is_none() {
@@ -3998,33 +4084,45 @@ impl RocketMqBroker {
                     props.insert(PROPERTY_ORIGIN_MESSAGE_ID.to_string(), ck.msg_id.clone());
                     props.remove(PROPERTY_POP_CK);
 
-                    if let Err(e) = self
-                        .put_direct_message(
-                            &retry_t,
-                            0,
-                            orig.sys_flag & !SYS_FLAG_TRANSACTION_TYPE_MASK,
-                            orig.flag,
-                            orig.born_timestamp,
-                            orig.born_host,
-                            next_reconsume,
-                            0,
-                            orig.body,
-                            props,
-                        )
-                        .await
-                    {
-                        warn!(
-                            group = %ck.group,
-                            topic = %ck.topic,
-                            error = %e,
-                            "failed to revive expired pop message"
-                        );
-                    }
+                    self.put_direct_message(
+                        &retry_t,
+                        0,
+                        orig.sys_flag & !SYS_FLAG_TRANSACTION_TYPE_MASK,
+                        orig.flag,
+                        orig.born_timestamp,
+                        orig.born_host,
+                        next_reconsume,
+                        0,
+                        orig.body,
+                        props,
+                    )
+                    .await
+                    .map(|_| ())
+                };
+
+                if let Err(e) = write_res {
+                    warn!(
+                        group = %ck.group,
+                        topic = %ck.topic,
+                        error = %e,
+                        "failed to revive expired pop message; retaining checkpoint for retry"
+                    );
+                    ck.expire_at_ms = now_millis().saturating_add(1_000);
+                    self.pop_checkpoints.insert(ck);
+                    continue;
+                }
+
+                if let Err(e) = self.delete_checkpoint_and_converge_watermark(&ck) {
+                    warn!(
+                        group = %ck.group,
+                        topic = %ck.topic,
+                        error = %e,
+                        "failed to delete pop checkpoint after revive write"
+                    );
                 }
 
                 // Release FIFO lock ONLY AFTER the revived message is durably appended to
-                // %RETRY% (or %DLQ%) so subsequent messages in the same MessageGroup cannot
-                // overtake the revived predecessor.
+                // %RETRY% (or %DLQ%) while still holding `group_lock`.
                 self.release_fifo_lock(&ck);
             }
         }
@@ -4251,6 +4349,19 @@ impl RocketMqBroker {
     }
 }
 
+/// Internal staging, retry, and dead-letter topics whose CommitLog writes must never
+/// trigger user-facing LMQ fanout, request-reply client push-back, or `#UNIQ#`/KEYS indexing.
+fn is_internal_staging_topic(topic: &str) -> bool {
+    matches!(
+        topic,
+        RMQ_SYS_TRANS_HALF_TOPIC
+            | RMQ_SYS_TRANS_OP_HALF_TOPIC
+            | SCHEDULE_TOPIC
+            | RMQ_SYS_TIMER_TOPIC
+    ) || topic.starts_with(RETRY_GROUP_TOPIC_PREFIX)
+        || topic.starts_with(DLQ_GROUP_TOPIC_PREFIX)
+}
+
 enum CompiledFilter {
     All,
     SingleTag { tag: String, hash: i64 },
@@ -4458,9 +4569,12 @@ mod tests {
         store.insert(sample_ck("h2", 8, 100));
         store.insert(sample_ck("h3", 12, 300));
 
-        assert!(!store.has_older_inflight("g1", "t1", 0, 5));
-        assert!(store.has_older_inflight("g1", "t1", 0, 8));
-        assert!(store.has_older_inflight("g1", "t1", 0, 12));
+        assert_eq!(store.min_inflight_offset("g1", "t1", 0), Some(5));
+
+        // Wrong group/topic must fail without removing h1.
+        assert!(store.remove_matching("h1", "wrong-g", "t1").is_err());
+        assert!(store.remove_matching("h1", "g1", "wrong-t").is_err());
+        assert_eq!(store.min_inflight_offset("g1", "t1", 0), Some(5));
 
         // Nothing due before 100.
         assert!(store.take_expired(99).is_empty());
@@ -4469,16 +4583,17 @@ mod tests {
         let exp1 = store.take_expired(100);
         assert_eq!(exp1.len(), 1);
         assert_eq!(exp1[0].receipt_handle, "h2");
-        assert!(store.has_older_inflight("g1", "t1", 0, 12));
+        assert_eq!(store.min_inflight_offset("g1", "t1", 0), Some(5));
 
-        // Remove h1 (offset 5) -> no older inflight for offset 12.
-        assert!(store.remove("h1").is_some());
-        assert!(!store.has_older_inflight("g1", "t1", 0, 12));
+        // Remove h1 (offset 5) -> oldest inflight advances to 12.
+        assert!(store.remove_matching("h1", "g1", "t1").is_ok());
+        assert_eq!(store.min_inflight_offset("g1", "t1", 0), Some(12));
 
         // Expire remaining h3.
         let exp2 = store.take_expired(300);
         assert_eq!(exp2.len(), 1);
         assert_eq!(exp2[0].receipt_handle, "h3");
+        assert_eq!(store.min_inflight_offset("g1", "t1", 0), None);
         assert!(store.take_expired(u64::MAX).is_empty());
     }
 

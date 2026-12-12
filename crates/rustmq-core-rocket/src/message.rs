@@ -7,8 +7,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use flate2::Compression;
-use flate2::read::ZlibDecoder;
-use flate2::write::ZlibEncoder;
+use flate2::read::{GzDecoder, ZlibDecoder};
+use flate2::write::{GzEncoder, ZlibEncoder};
 use rustmq_common::{Result, RustMqError, crc32};
 
 use crate::constants::{
@@ -471,6 +471,44 @@ pub fn decompress_zlib(data: &[u8]) -> Result<Vec<u8>> {
         });
     }
     Ok(out)
+}
+
+/// Compresses bytes using RFC 1952 GZIP (used by RocketMQ 5.x gRPC `Encoding::Gzip`).
+pub fn compress_gzip(data: &[u8]) -> Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(data)?;
+    Ok(encoder.finish()?)
+}
+
+/// Decompresses RFC 1952 GZIP bytes with a hard output cap against decompression bombs.
+pub fn decompress_gzip(data: &[u8]) -> Result<Vec<u8>> {
+    let decoder = GzDecoder::new(data);
+    let mut limited = decoder.take((MAX_ZLIB_DECOMPRESS_BYTES + 1) as u64);
+    let mut out = Vec::new();
+    limited.read_to_end(&mut out)?;
+    if out.len() > MAX_ZLIB_DECOMPRESS_BYTES {
+        return Err(RustMqError::RecordTooLarge {
+            size: out.len(),
+            max_size: MAX_ZLIB_DECOMPRESS_BYTES,
+        });
+    }
+    Ok(out)
+}
+
+/// Transcodes RocketMQ 5.x gRPC GZIP payload to 4.x/CommitLog ZLIB format.
+pub fn gzip_to_zlib(data: &[u8]) -> Result<Vec<u8>> {
+    let raw = decompress_gzip(data)?;
+    compress_zlib(&raw)
+}
+
+/// Transcodes CommitLog ZLIB payload to RocketMQ 5.x gRPC GZIP format.
+pub fn zlib_to_gzip(data: &[u8]) -> Result<Vec<u8>> {
+    // Pass through legacy records already stored in GZIP format.
+    if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
+        return Ok(data.to_vec());
+    }
+    let raw = decompress_zlib(data)?;
+    compress_gzip(&raw)
 }
 
 /// Encodes messages into RocketMQ's `SEND_BATCH_MESSAGE` wire body format (`MessageDecoder.encodeMessages`).

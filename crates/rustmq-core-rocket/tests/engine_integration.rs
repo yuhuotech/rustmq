@@ -1883,3 +1883,310 @@ async fn delete_retry_topic_releases_fifo_locks_and_clears_retry_pop_offsets() {
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn rocket_core_fixes_staging_lmq_reply_uniq_pop_filter_stall_ack_watermark_and_dlq_origin() {
+    use rustmq_core_rocket::constants::{
+        PROPERTY_DLQ_ORIGIN_TOPIC, PROPERTY_INNER_MULTI_DISPATCH, PROPERTY_MESSAGE_REPLY_TO_CLIENT,
+        PROPERTY_TIMER_DELAY_MS, PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX,
+        SYS_FLAG_TRANSACTION_PREPARED_TYPE, dlq_topic, retry_topic,
+    };
+
+    let dir = tempdir().unwrap();
+    let mut cfg = make_test_config(dir.path());
+    cfg.rocketmq.enable_lmq = true;
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    broker
+        .upsert_topic(TopicConfig::new("stage.topic", 1, 1))
+        .unwrap();
+
+    // 1) Half-tx and delayed writes must NOT dispatch to LMQ, fire reply push, or index #UNIQ# before commit/due!
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
+    broker.register_client_push_channel("waiter-client".into(), reply_tx);
+
+    let mut half_props = BTreeMap::new();
+    half_props.insert(
+        PROPERTY_INNER_MULTI_DISPATCH.into(),
+        "%LMQ%staging-leak".into(),
+    );
+    half_props.insert(PROPERTY_MESSAGE_REPLY_TO_CLIENT.into(), "waiter-client".into());
+    half_props.insert(
+        PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX.into(),
+        "UNIQ-HALF-1".into(),
+    );
+    broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-stage".into(),
+            topic: "stage.topic".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: SYS_FLAG_TRANSACTION_PREPARED_TYPE,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"uncommitted-half"),
+            properties: half_props,
+        })
+        .await
+        .unwrap();
+
+    let mut delay_props = BTreeMap::new();
+    delay_props.insert(
+        PROPERTY_INNER_MULTI_DISPATCH.into(),
+        "%LMQ%staging-leak".into(),
+    );
+    delay_props.insert(PROPERTY_MESSAGE_REPLY_TO_CLIENT.into(), "waiter-client".into());
+    delay_props.insert(
+        PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX.into(),
+        "UNIQ-DELAY-1".into(),
+    );
+    delay_props.insert(PROPERTY_TIMER_DELAY_MS.into(), "60000".into());
+    broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-stage".into(),
+            topic: "stage.topic".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"future-delay"),
+            properties: delay_props,
+        })
+        .await
+        .unwrap();
+
+    assert!(
+        reply_rx.try_recv().is_err(),
+        "half-tx/delayed staging writes must NOT fire request-reply pushback prematurely"
+    );
+    let lmq_pull = broker
+        .pull_message(PullMessageRequest {
+            consumer_group: "cg-lmq".into(),
+            topic: "%LMQ%staging-leak".into(),
+            queue_id: 0,
+            queue_offset: 0,
+            max_msg_nums: 10,
+            sys_flag: 0,
+            commit_offset: -1,
+            filter: SubscriptionFilter::Tag("*".into()),
+            suspend_timeout_ms: 0,
+        })
+        .await
+        .unwrap();
+    assert!(
+        lmq_pull.messages.is_empty(),
+        "half-tx/delayed staging writes must NOT dispatch to LMQ prematurely"
+    );
+    assert!(
+        broker.view_message_by_id(None, "UNIQ-HALF-1").is_err(),
+        "uncommitted half-tx must NOT be indexed under #UNIQ#"
+    );
+
+    // 2) pop_message with limit=1 & poll_time_ms=2000 must scan past >8 filtered-out messages immediately.
+    broker
+        .upsert_topic(TopicConfig::new("filter.stall.topic", 1, 1))
+        .unwrap();
+    for i in 0..15 {
+        let mut props = BTreeMap::new();
+        props.insert(PROPERTY_TAGS.into(), "SKIP".into());
+        broker
+            .put_message(PutMessageRequest {
+                producer_group: "pg-f".into(),
+                topic: "filter.stall.topic".into(),
+                default_topic: None,
+                default_topic_queue_nums: None,
+                queue_id: Some(0),
+                sys_flag: 0,
+                flag: 0,
+                born_timestamp: now_millis() as i64,
+                born_host: born_addr(),
+                reconsume_times: 0,
+                body: Bytes::from(format!("skip-{i}")),
+                properties: props,
+            })
+            .await
+            .unwrap();
+    }
+    let mut match_props = BTreeMap::new();
+    match_props.insert(PROPERTY_TAGS.into(), "MATCH".into());
+    broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-f".into(),
+            topic: "filter.stall.topic".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"found-me"),
+            properties: match_props,
+        })
+        .await
+        .unwrap();
+
+    let start = std::time::Instant::now();
+    let popped = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-filter".into(),
+            topic: "filter.stall.topic".into(),
+            queue_id: 0,
+            max_msg_nums: 1,
+            invisible_time_ms: 5_000,
+            poll_time_ms: 2_000,
+            filter: SubscriptionFilter::Tag("MATCH".into()),
+            order: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(popped.items.len(), 1);
+    assert_eq!(popped.items[0].message.body, Bytes::from_static(b"found-me"));
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "pop_message must not stall in long-poll when matching message lies beyond limit*8 filtered entries"
+    );
+
+    // 3) Out-of-order ack_message (ack offset 1, then ack offset 0) must converge consumer offset to 2!
+    broker
+        .upsert_topic(TopicConfig::new("ooo.ack.topic", 1, 1))
+        .unwrap();
+    for b in [b"m0", b"m1"] {
+        broker
+            .put_message(PutMessageRequest {
+                producer_group: "pg-ooo".into(),
+                topic: "ooo.ack.topic".into(),
+                default_topic: None,
+                default_topic_queue_nums: None,
+                queue_id: Some(0),
+                sys_flag: 0,
+                flag: 0,
+                born_timestamp: now_millis() as i64,
+                born_host: born_addr(),
+                reconsume_times: 0,
+                body: Bytes::from_static(b),
+                properties: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+    }
+    let pop2 = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-ooo".into(),
+            topic: "ooo.ack.topic".into(),
+            queue_id: 0,
+            max_msg_nums: 2,
+            invisible_time_ms: 5_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pop2.items.len(), 2);
+    // Ack offset 1 FIRST, then offset 0 SECOND.
+    broker
+        .ack_message("cg-ooo", "ooo.ack.topic", &pop2.items[1].receipt_handle)
+        .unwrap();
+    broker
+        .ack_message("cg-ooo", "ooo.ack.topic", &pop2.items[0].receipt_handle)
+        .unwrap();
+    assert_eq!(
+        broker.query_consumer_offset("cg-ooo", "ooo.ack.topic", 0),
+        Some(2),
+        "out-of-order acks must converge committed consumer offset to 2"
+    );
+
+    // 4) forward_to_dlq on a revived message invoked with %RETRY% as topic must record real logical topic
+    //    in DLQ_ORIGIN_TOPIC.
+    broker
+        .upsert_topic(TopicConfig::new("dlq.origin.topic", 1, 1))
+        .unwrap();
+    broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-dlq".into(),
+            topic: "dlq.origin.topic".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"revive-then-dlq"),
+            properties: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    let p_init = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-dlq-orig".into(),
+            topic: "dlq.origin.topic".into(),
+            queue_id: 0,
+            max_msg_nums: 1,
+            invisible_time_ms: 120,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(p_init.items.len(), 1);
+    // Wait for revive worker to move it into %RETRY%cg-dlq-orig.
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    let p_revived = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-dlq-orig".into(),
+            topic: "dlq.origin.topic".into(),
+            queue_id: 0,
+            max_msg_nums: 1,
+            invisible_time_ms: 5_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(p_revived.items.len(), 1);
+    let rt = retry_topic("cg-dlq-orig");
+    broker
+        .forward_to_dlq("cg-dlq-orig", &rt, &p_revived.items[0].receipt_handle)
+        .await
+        .unwrap();
+    let dlq_msgs = broker
+        .pull_message(PullMessageRequest {
+            consumer_group: "admin-dlq".into(),
+            topic: dlq_topic("cg-dlq-orig"),
+            queue_id: 0,
+            queue_offset: 0,
+            max_msg_nums: 4,
+            sys_flag: 0,
+            commit_offset: -1,
+            filter: SubscriptionFilter::Tag("*".into()),
+            suspend_timeout_ms: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(dlq_msgs.messages.len(), 1);
+    assert_eq!(
+        dlq_msgs.messages[0]
+            .properties
+            .get(PROPERTY_DLQ_ORIGIN_TOPIC)
+            .map(String::as_str),
+        Some("dlq.origin.topic"),
+        "forward_to_dlq must record logical ck.topic, not %RETRY% source_topic"
+    );
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

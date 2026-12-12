@@ -1633,3 +1633,362 @@ async fn grpc_telemetry_enforces_acl_when_dynamically_enabled() {
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn grpc_fixes_cancelled_receive_delay_message_type_and_zlib_gzip_transcoding() {
+    use std::collections::BTreeMap;
+
+    use rustmq_core_rocket::constants::SYS_FLAG_COMPRESSED;
+    use rustmq_core_rocket::message::{compress_zlib, decompress_zlib};
+    use rustmq_core_rocket::{PutMessageRequest, SubscriptionFilter, TopicConfig};
+    use rustmq_proto_rocket::proto::{Encoding, MessageQueue};
+
+    let dir = tempdir().unwrap();
+    let cfg = make_cfg(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    broker.update_cluster_brokers(vec![ClusterBrokerEndpoint {
+        broker_name: broker.broker_name().to_string(),
+        broker_id: 0,
+        broker_addr: "127.0.0.1:10911".to_string(),
+        grpc_addr: addr.to_string(),
+    }]);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(start_grpc_proxy(listener, Arc::clone(&broker), shutdown_rx));
+
+    let endpoint = format!("http://{addr}");
+    let mut client = MessagingServiceClient::connect(endpoint).await.unwrap();
+
+    broker
+        .upsert_topic(TopicConfig::new("grpc.delay.t", 1, 1))
+        .unwrap();
+    broker
+        .upsert_topic(TopicConfig::new("grpc.cancel.t", 1, 1))
+        .unwrap();
+    broker
+        .upsert_topic(TopicConfig::new("grpc.comp.t", 1, 1))
+        .unwrap();
+
+    // 1) Delivered delayed message must report MessageType::Delay; past-timestamp normal message reports Normal.
+    let future_ms = rustmq_common::now_millis() as i64 + 150;
+    let past_ms = rustmq_common::now_millis() as i64 - 5_000;
+    let send_resp = client
+        .send_message(with_client_id(
+            SendMessageRequest {
+                messages: vec![
+                    Message {
+                        topic: Some(Resource {
+                            resource_namespace: String::new(),
+                            name: "grpc.delay.t".into(),
+                        }),
+                        user_properties: HashMap::new(),
+                        system_properties: Some(SystemProperties {
+                            message_id: "delay-msg-1".into(),
+                            message_type: MessageType::Delay as i32,
+                            delivery_timestamp: Some(prost_types::Timestamp {
+                                seconds: future_ms / 1000,
+                                nanos: ((future_ms % 1000) * 1_000_000) as i32,
+                            }),
+                            ..Default::default()
+                        }),
+                        body: b"delayed-payload".to_vec(),
+                    },
+                    Message {
+                        topic: Some(Resource {
+                            resource_namespace: String::new(),
+                            name: "grpc.delay.t".into(),
+                        }),
+                        user_properties: HashMap::new(),
+                        system_properties: Some(SystemProperties {
+                            message_id: "past-msg-1".into(),
+                            message_type: MessageType::Normal as i32,
+                            delivery_timestamp: Some(prost_types::Timestamp {
+                                seconds: past_ms / 1000,
+                                nanos: ((past_ms % 1000) * 1_000_000) as i32,
+                            }),
+                            ..Default::default()
+                        }),
+                        body: b"past-payload".to_vec(),
+                    },
+                ],
+            },
+            "grpc-delay-client",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(send_resp.status.unwrap().code, Code::Ok as i32);
+
+    tokio::time::sleep(Duration::from_millis(280)).await;
+    let mut recv_stream = client
+        .receive_message(ReceiveMessageRequest {
+            group: Some(Resource {
+                resource_namespace: String::new(),
+                name: "cg-delay".into(),
+            }),
+            message_queue: Some(MessageQueue {
+                topic: Some(Resource {
+                    resource_namespace: String::new(),
+                    name: "grpc.delay.t".into(),
+                }),
+                id: 0,
+                ..Default::default()
+            }),
+            filter_expression: None,
+            batch_size: 4,
+            invisible_duration: Some(prost_types::Duration {
+                seconds: 30,
+                nanos: 0,
+            }),
+            auto_renew: false,
+            long_polling_timeout: Some(prost_types::Duration {
+                seconds: 1,
+                nanos: 0,
+            }),
+            attempt_id: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    let mut received = Vec::new();
+    while let Some(item) = recv_stream.next().await {
+        if let Some(receive_message_response::Content::Message(m)) = item.unwrap().content {
+            received.push(m);
+        }
+    }
+    assert_eq!(received.len(), 2);
+    let delayed_msg = received
+        .iter()
+        .find(|m| m.body == b"delayed-payload")
+        .expect("delayed message delivered");
+    assert_eq!(
+        delayed_msg.system_properties.as_ref().unwrap().message_type,
+        MessageType::Delay as i32,
+        "delivered delayed message must report MessageType::Delay"
+    );
+    let past_msg = received
+        .iter()
+        .find(|m| m.body == b"past-payload")
+        .expect("past-timestamp message delivered");
+    assert_eq!(
+        past_msg.system_properties.as_ref().unwrap().message_type,
+        MessageType::Normal as i32,
+        "past-timestamp message delivered immediately must report MessageType::Normal"
+    );
+
+    // 2) 4.x ZLIB <-> 5.x GZIP transcoding:
+    //    a) Broker ZLIB message delivered via gRPC must arrive as valid GZIP (1f 8b magic) with matching CRC!
+    let raw_4x = b"hello from rocketmq 4.x zlib producer!!";
+    let zlib_4x = compress_zlib(raw_4x).unwrap();
+    broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-4x".into(),
+            topic: "grpc.comp.t".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: SYS_FLAG_COMPRESSED,
+            flag: 0,
+            born_timestamp: rustmq_common::now_millis() as i64,
+            born_host: "127.0.0.1:9999".parse().unwrap(),
+            reconsume_times: 0,
+            body: bytes::Bytes::from(zlib_4x),
+            properties: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    let mut comp_stream = client
+        .receive_message(ReceiveMessageRequest {
+            group: Some(Resource {
+                resource_namespace: String::new(),
+                name: "cg-comp".into(),
+            }),
+            message_queue: Some(MessageQueue {
+                topic: Some(Resource {
+                    resource_namespace: String::new(),
+                    name: "grpc.comp.t".into(),
+                }),
+                id: 0,
+                ..Default::default()
+            }),
+            filter_expression: None,
+            batch_size: 2,
+            invisible_duration: Some(prost_types::Duration {
+                seconds: 30,
+                nanos: 0,
+            }),
+            auto_renew: false,
+            long_polling_timeout: None,
+            attempt_id: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let mut got_comp = None;
+    while let Some(item) = comp_stream.next().await {
+        if let Some(receive_message_response::Content::Message(m)) = item.unwrap().content {
+            got_comp = Some(m);
+        }
+    }
+    let got_comp = got_comp.expect("received compressed message over gRPC");
+    assert_eq!(
+        got_comp.system_properties.as_ref().unwrap().body_encoding,
+        Encoding::Gzip as i32
+    );
+    assert!(
+        got_comp.body.starts_with(&[0x1f, 0x8b]),
+        "gRPC Encoding::Gzip body must start with GZIP magic 1f 8b, got {:?}",
+        &got_comp.body[..got_comp.body.len().min(4)]
+    );
+
+    //    b) gRPC GZIP send_message must be transcoded to ZLIB in CommitLog so 4.x consumers decode it!
+    let gzip_5x = got_comp.body.clone(); // valid GZIP of raw_4x
+    let send_gzip = client
+        .send_message(with_client_id(
+            SendMessageRequest {
+                messages: vec![Message {
+                    topic: Some(Resource {
+                        resource_namespace: String::new(),
+                        name: "grpc.comp.t".into(),
+                    }),
+                    user_properties: HashMap::new(),
+                    system_properties: Some(SystemProperties {
+                        message_id: "gzip-5x-1".into(),
+                        body_encoding: Encoding::Gzip as i32,
+                        ..Default::default()
+                    }),
+                    body: gzip_5x,
+                }],
+            },
+            "grpc-comp-client",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(send_gzip.status.unwrap().code, Code::Ok as i32);
+    let pull_4x = broker
+        .pull_message(rustmq_core_rocket::PullMessageRequest {
+            consumer_group: "cg-4x-pull".into(),
+            topic: "grpc.comp.t".into(),
+            queue_id: 0,
+            queue_offset: 1,
+            max_msg_nums: 1,
+            sys_flag: 0,
+            commit_offset: -1,
+            filter: SubscriptionFilter::Tag("*".into()),
+            suspend_timeout_ms: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pull_4x.messages.len(), 1);
+    assert_eq!(
+        decompress_zlib(&pull_4x.messages[0].body).expect("broker must store valid ZLIB"),
+        raw_4x
+    );
+
+    // 3) Cancelled long-poll ReceiveMessage must NOT pop and strand a message published afterwards.
+    {
+        let dead_stream = client
+            .receive_message(ReceiveMessageRequest {
+                group: Some(Resource {
+                    resource_namespace: String::new(),
+                    name: "cg-cancel".into(),
+                }),
+                message_queue: Some(MessageQueue {
+                    topic: Some(Resource {
+                        resource_namespace: String::new(),
+                        name: "grpc.cancel.t".into(),
+                    }),
+                    id: 0,
+                    ..Default::default()
+                }),
+                filter_expression: None,
+                batch_size: 1,
+                invisible_duration: Some(prost_types::Duration {
+                    seconds: 30,
+                    nanos: 0,
+                }),
+                auto_renew: false,
+                long_polling_timeout: Some(prost_types::Duration {
+                    seconds: 5,
+                    nanos: 0,
+                }),
+                attempt_id: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        drop(dead_stream);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-cancel".into(),
+            topic: "grpc.cancel.t".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: rustmq_common::now_millis() as i64,
+            born_host: "127.0.0.1:9999".parse().unwrap(),
+            reconsume_times: 0,
+            body: bytes::Bytes::from_static(b"must-not-be-stolen"),
+            properties: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let mut live_stream = client
+        .receive_message(ReceiveMessageRequest {
+            group: Some(Resource {
+                resource_namespace: String::new(),
+                name: "cg-cancel".into(),
+            }),
+            message_queue: Some(MessageQueue {
+                topic: Some(Resource {
+                    resource_namespace: String::new(),
+                    name: "grpc.cancel.t".into(),
+                }),
+                id: 0,
+                ..Default::default()
+            }),
+            filter_expression: None,
+            batch_size: 1,
+            invisible_duration: Some(prost_types::Duration {
+                seconds: 30,
+                nanos: 0,
+            }),
+            auto_renew: false,
+            long_polling_timeout: None,
+            attempt_id: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let mut stolen_check = Vec::new();
+    while let Some(item) = live_stream.next().await {
+        if let Some(receive_message_response::Content::Message(m)) = item.unwrap().content {
+            stolen_check.push(m);
+        }
+    }
+    assert_eq!(
+        stolen_check.len(),
+        1,
+        "cancelled long-poll ReceiveMessage must not pop and strand messages published later"
+    );
+    assert_eq!(stolen_check[0].body, b"must-not-be-stolen");
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
