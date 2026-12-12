@@ -92,6 +92,7 @@ struct ConnectionRuntime {
     name: String,
     vhost: String,
     user: String,
+    jwt: Option<VerifiedJwt>,
     peer_host: String,
     peer_port: u16,
     client_properties: FieldTable,
@@ -247,48 +248,54 @@ impl BrokerState {
             .map(ToOwned::to_owned)
     }
 
-    fn check_permission(
-        &self,
-        user: Option<&str>,
+    fn check_jwt_permission(
+        jwt: &VerifiedJwt,
+        username: &str,
         vhost: &str,
         resource: &str,
         kind: PermissionKind,
         class_id: u16,
         method_id: u16,
     ) -> RmqResult<()> {
-        let Some(username) = user else {
-            return Ok(());
-        };
-        if let Some(jwt) = self.jwt_grants.get(username) {
-            let now_secs = now_millis() / 1000;
-            if now_secs >= jwt.exp {
-                return Err(AmqpError::access_refused(
-                    class_id,
-                    method_id,
-                    format!("ACCESS_REFUSED - JWT token expired for user '{username}'"),
-                ));
-            }
-            let action = match kind {
-                PermissionKind::Configure => JwtPermAction::Configure,
-                PermissionKind::Write => JwtPermAction::Write,
-                PermissionKind::Read => JwtPermAction::Read,
-            };
-            if jwt_has_permission(jwt, vhost, resource, action) {
-                return Ok(());
-            }
-            let op_name = match kind {
-                PermissionKind::Configure => "configure",
-                PermissionKind::Write => "write",
-                PermissionKind::Read => "read",
-            };
+        let now_secs = now_millis() / 1000;
+        if now_secs >= jwt.exp {
             return Err(AmqpError::access_refused(
                 class_id,
                 method_id,
-                format!(
-                    "ACCESS_REFUSED - JWT {op_name} access to '{resource}' in vhost '{vhost}' refused for user '{username}'"
-                ),
+                format!("ACCESS_REFUSED - JWT token expired for user '{username}'"),
             ));
         }
+        let action = match kind {
+            PermissionKind::Configure => JwtPermAction::Configure,
+            PermissionKind::Write => JwtPermAction::Write,
+            PermissionKind::Read => JwtPermAction::Read,
+        };
+        if jwt_has_permission(jwt, vhost, resource, action) {
+            return Ok(());
+        }
+        let op_name = match kind {
+            PermissionKind::Configure => "configure",
+            PermissionKind::Write => "write",
+            PermissionKind::Read => "read",
+        };
+        Err(AmqpError::access_refused(
+            class_id,
+            method_id,
+            format!(
+                "ACCESS_REFUSED - JWT {op_name} access to '{resource}' in vhost '{vhost}' refused for user '{username}'"
+            ),
+        ))
+    }
+
+    fn check_local_permission(
+        &self,
+        username: &str,
+        vhost: &str,
+        resource: &str,
+        kind: PermissionKind,
+        class_id: u16,
+        method_id: u16,
+    ) -> RmqResult<()> {
         let Some(perm) = self
             .permissions
             .get(&(vhost.to_owned(), username.to_owned()))
@@ -319,6 +326,69 @@ impl BrokerState {
                     "ACCESS_REFUSED - {op_name} access to '{resource}' in vhost '{vhost}' refused for user '{username}'"
                 ),
             ))
+        }
+    }
+
+    fn check_permission(
+        &self,
+        user: Option<&str>,
+        vhost: &str,
+        resource: &str,
+        kind: PermissionKind,
+        class_id: u16,
+        method_id: u16,
+    ) -> RmqResult<()> {
+        let Some(username) = user else {
+            return Ok(());
+        };
+        if let Some(jwt) = self.jwt_grants.get(username) {
+            return Self::check_jwt_permission(
+                jwt, username, vhost, resource, kind, class_id, method_id,
+            );
+        }
+        self.check_local_permission(username, vhost, resource, kind, class_id, method_id)
+    }
+
+    fn check_conn_permission(
+        &self,
+        conn_id: Option<u64>,
+        user: Option<&str>,
+        vhost: &str,
+        resource: &str,
+        kind: PermissionKind,
+        reply: (u16, u16),
+    ) -> RmqResult<()> {
+        let Some(username) = user else {
+            return Ok(());
+        };
+        let (class_id, method_id) = reply;
+        if let Some(cid) = conn_id
+            && let Some(conn) = self.connections.get(&cid)
+        {
+            return if let Some(jwt) = &conn.jwt {
+                Self::check_jwt_permission(
+                    jwt, username, vhost, resource, kind, class_id, method_id,
+                )
+            } else {
+                self.check_local_permission(username, vhost, resource, kind, class_id, method_id)
+            };
+        }
+        self.check_permission(user, vhost, resource, kind, class_id, method_id)
+    }
+
+    fn check_user_meta_permission(
+        &self,
+        user: &UserMeta,
+        vhost: &str,
+        resource: &str,
+        kind: PermissionKind,
+        class_id: u16,
+        method_id: u16,
+    ) -> RmqResult<()> {
+        if let Some(jwt) = &user.jwt {
+            Self::check_jwt_permission(jwt, &user.name, vhost, resource, kind, class_id, method_id)
+        } else {
+            self.check_local_permission(&user.name, vhost, resource, kind, class_id, method_id)
         }
     }
 
@@ -767,6 +837,7 @@ impl RabbitMqBroker {
                 password_hash: hash_password(&cfg.rabbitmq.default_pass),
                 hashing_algorithm: RABBIT_HASH_ALGO.into(),
                 tags: vec!["administrator".into()],
+                jwt: None,
             };
             init_ops.push(put_meta_op(key_user(&user.name), &user)?);
             state.users.insert(user.name.clone(), user);
@@ -952,6 +1023,7 @@ impl RabbitMqBroker {
             RmqCommand::DeclareExchange(meta) => {
                 self.declare_exchange_inner(
                     None,
+                    None,
                     &meta.vhost,
                     &meta.name,
                     ExchangeDeclareOptions {
@@ -967,7 +1039,7 @@ impl RabbitMqBroker {
                 .map_err(AmqpError::into_rustmq_error)?;
             }
             RmqCommand::DeleteExchange { vhost, name } => {
-                self.delete_exchange_inner(None, &vhost, &name, false, false)
+                self.delete_exchange_inner(None, None, &vhost, &name, false, false)
                     .map_err(AmqpError::into_rustmq_error)?;
             }
             RmqCommand::DeclareQueue(meta) => {
@@ -1013,6 +1085,7 @@ impl RabbitMqBroker {
                     BindingDestinationType::Exchange => {
                         self.bind_exchange_inner(
                             None,
+                            None,
                             &meta.vhost,
                             &meta.destination,
                             &meta.source,
@@ -1047,6 +1120,7 @@ impl RabbitMqBroker {
                 }
                 BindingDestinationType::Exchange => {
                     self.unbind_exchange_inner(
+                        None,
                         None,
                         &vhost,
                         &destination,
@@ -1140,12 +1214,19 @@ impl RabbitMqBroker {
                     "jwt-user".into()
                 };
                 let tags = verified.tags.clone();
-                state.jwt_grants.insert(effective_name.clone(), verified);
+                // Never overwrite or shadow a local user in the fallback map: per-connection
+                // and per-request UserMeta carry their own VerifiedJwt for full session isolation.
+                if !state.users.contains_key(&effective_name) {
+                    state
+                        .jwt_grants
+                        .insert(effective_name.clone(), verified.clone());
+                }
                 return Some(UserMeta {
                     name: effective_name,
                     password_hash: String::new(),
                     hashing_algorithm: "oauth2_jwt_hs256".into(),
                     tags,
+                    jwt: Some(verified),
                 });
             }
             // Reject invalid/expired JWT unless an explicit local user has a matching salted hash.
@@ -1158,6 +1239,56 @@ impl RabbitMqBroker {
         } else {
             None
         }
+    }
+
+    pub fn user_meta_has_vhost_access(&self, user: &UserMeta, vhost: &str) -> RmqResult<()> {
+        let state = self.state.lock();
+        if !state.vhosts.contains_key(vhost) {
+            return Err(AmqpError::invalid_path(format!(
+                "NOT_ALLOWED - vhost '{vhost}' not found"
+            )));
+        }
+        if let Some(jwt) = &user.jwt {
+            let now_secs = now_millis() / 1000;
+            if now_secs < jwt.exp && jwt_has_vhost_access(jwt, vhost) {
+                return Ok(());
+            }
+            return Err(AmqpError::not_allowed(
+                10,
+                40,
+                format!(
+                    "NOT_ALLOWED - JWT access to vhost '{vhost}' refused for user '{}'",
+                    user.name
+                ),
+            ));
+        }
+        if !state
+            .permissions
+            .contains_key(&(vhost.to_owned(), user.name.clone()))
+        {
+            return Err(AmqpError::not_allowed(
+                10,
+                40,
+                format!(
+                    "NOT_ALLOWED - access to vhost '{vhost}' refused for user '{}'",
+                    user.name
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn check_user_permission(
+        &self,
+        user: &UserMeta,
+        vhost: &str,
+        resource: &str,
+        kind: PermissionKind,
+        class_id: u16,
+        method_id: u16,
+    ) -> RmqResult<()> {
+        let state = self.state.lock();
+        state.check_user_meta_permission(user, vhost, resource, kind, class_id, method_id)
     }
 
     pub fn user_has_vhost_access(&self, username: &str, vhost: &str) -> RmqResult<()> {
@@ -1204,6 +1335,7 @@ impl RabbitMqBroker {
     }
 
     fn put_vhost_inner(&self, meta: VHostMeta, replicate: bool) -> RmqResult<()> {
+        validate_no_nul("vhost name", &meta.name, 0, 0)?;
         let mut kv_ops = Vec::new();
         {
             let mut state = self.state.lock();
@@ -1376,6 +1508,7 @@ impl RabbitMqBroker {
         password_hash: Option<&str>,
         tags: Vec<String>,
     ) -> RmqResult<UserMeta> {
+        validate_no_nul("user name", name, 0, 0)?;
         let existing_hash = self
             .state
             .lock()
@@ -1396,16 +1529,19 @@ impl RabbitMqBroker {
             password_hash: final_hash,
             hashing_algorithm: RABBIT_HASH_ALGO.into(),
             tags,
+            jwt: None,
         };
         self.put_user_meta_inner(meta.clone(), true)?;
         Ok(meta)
     }
 
     fn put_user_meta_inner(&self, meta: UserMeta, replicate: bool) -> RmqResult<()> {
+        validate_no_nul("user name", &meta.name, 0, 0)?;
         {
             let mut state = self.state.lock();
             let op = put_meta_op(key_user(&meta.name), &meta)?;
             self.kv.write_batch(&[op])?;
+            state.jwt_grants.remove(&meta.name);
             state.users.insert(meta.name.clone(), meta.clone());
         }
         if replicate {
@@ -1421,6 +1557,7 @@ impl RabbitMqBroker {
     fn delete_user_inner(&self, name: &str, replicate: bool) -> RmqResult<bool> {
         let existed = {
             let mut state = self.state.lock();
+            state.jwt_grants.remove(name);
             if state.users.remove(name).is_none() {
                 return Ok(false);
             }
@@ -1463,6 +1600,8 @@ impl RabbitMqBroker {
     }
 
     fn set_permission_inner(&self, perm: PermissionMeta, replicate: bool) -> RmqResult<()> {
+        validate_no_nul("vhost name", &perm.vhost, 0, 0)?;
+        validate_no_nul("user name", &perm.user, 0, 0)?;
         {
             let mut state = self.state.lock();
             if !state.vhosts.contains_key(&perm.vhost) {
@@ -1541,6 +1680,8 @@ impl RabbitMqBroker {
     }
 
     fn put_policy_inner(&self, policy: PolicyMeta, replicate: bool) -> RmqResult<()> {
+        validate_no_nul("vhost name", &policy.vhost, 0, 0)?;
+        validate_no_nul("policy name", &policy.name, 0, 0)?;
         {
             let mut state = self.state.lock();
             if !state.vhosts.contains_key(&policy.vhost) {
@@ -1623,6 +1764,9 @@ impl RabbitMqBroker {
     }
 
     pub fn put_parameter(&self, param: RuntimeParameter) -> RmqResult<()> {
+        validate_no_nul("parameter component", &param.component, 0, 0)?;
+        validate_no_nul("vhost name", &param.vhost, 0, 0)?;
+        validate_no_nul("parameter name", &param.name, 0, 0)?;
         {
             let mut state = self.state.lock();
             if !state.vhosts.contains_key(&param.vhost) {
@@ -1681,6 +1825,14 @@ impl RabbitMqBroker {
     // =========================================================================
 
     pub fn register_connection(&self, reg: ConnectionRegistration) -> u64 {
+        self.register_connection_with_jwt(reg, None)
+    }
+
+    pub fn register_connection_with_jwt(
+        &self,
+        reg: ConnectionRegistration,
+        jwt: Option<VerifiedJwt>,
+    ) -> u64 {
         let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let name = format!(
             "{}:{} -> :{}",
@@ -1694,6 +1846,7 @@ impl RabbitMqBroker {
             name,
             vhost: reg.vhost,
             user: reg.user,
+            jwt,
             peer_host: reg.peer_host,
             peer_port: reg.peer_port,
             client_properties: reg.client_properties,
@@ -2004,17 +2157,31 @@ impl RabbitMqBroker {
         name: &str,
         opts: ExchangeDeclareOptions,
     ) -> RmqResult<()> {
-        self.declare_exchange_inner(user, vhost, name, opts, true)
+        self.declare_exchange_inner(None, user, vhost, name, opts, true)
+    }
+
+    pub fn declare_exchange_for_conn(
+        &self,
+        conn_id: Option<u64>,
+        user: Option<&str>,
+        vhost: &str,
+        name: &str,
+        opts: ExchangeDeclareOptions,
+    ) -> RmqResult<()> {
+        self.declare_exchange_inner(conn_id, user, vhost, name, opts, true)
     }
 
     fn declare_exchange_inner(
         &self,
+        conn_id: Option<u64>,
         user: Option<&str>,
         vhost: &str,
         name: &str,
         opts: ExchangeDeclareOptions,
         replicate: bool,
     ) -> RmqResult<()> {
+        validate_no_nul("vhost name", vhost, 40, 10)?;
+        validate_no_nul("exchange name", name, 40, 10)?;
         let created_meta = {
             let mut state = self.state.lock();
             if !state.vhosts.contains_key(vhost) {
@@ -2123,7 +2290,14 @@ impl RabbitMqBroker {
                 ));
             }
 
-            state.check_permission(user, vhost, name, PermissionKind::Configure, 40, 10)?;
+            state.check_conn_permission(
+                conn_id,
+                user,
+                vhost,
+                name,
+                PermissionKind::Configure,
+                (40, 10),
+            )?;
 
             let meta = ExchangeMeta {
                 vhost: vhost.to_owned(),
@@ -2163,11 +2337,23 @@ impl RabbitMqBroker {
         name: &str,
         if_unused: bool,
     ) -> RmqResult<bool> {
-        self.delete_exchange_inner(user, vhost, name, if_unused, true)
+        self.delete_exchange_inner(None, user, vhost, name, if_unused, true)
+    }
+
+    pub fn delete_exchange_for_conn(
+        &self,
+        conn_id: Option<u64>,
+        user: Option<&str>,
+        vhost: &str,
+        name: &str,
+        if_unused: bool,
+    ) -> RmqResult<bool> {
+        self.delete_exchange_inner(conn_id, user, vhost, name, if_unused, true)
     }
 
     fn delete_exchange_inner(
         &self,
+        conn_id: Option<u64>,
         user: Option<&str>,
         vhost: &str,
         name: &str,
@@ -2183,7 +2369,14 @@ impl RabbitMqBroker {
                     format!("ACCESS_REFUSED - cannot delete built-in exchange '{name}'"),
                 ));
             }
-            state.check_permission(user, vhost, name, PermissionKind::Configure, 40, 20)?;
+            state.check_conn_permission(
+                conn_id,
+                user,
+                vhost,
+                name,
+                PermissionKind::Configure,
+                (40, 20),
+            )?;
 
             if !state
                 .exchanges
@@ -2311,6 +2504,8 @@ impl RabbitMqBroker {
         opts: QueueDeclareOptions,
         replicate: bool,
     ) -> RmqResult<QueueDeclareResult> {
+        validate_no_nul("vhost name", vhost, 50, 10)?;
+        validate_no_nul("queue name", name, 50, 10)?;
         let (result, created_meta) = {
             let mut state = self.state.lock();
             if !state.vhosts.contains_key(vhost) {
@@ -2488,7 +2683,14 @@ impl RabbitMqBroker {
                 ));
             }
 
-            state.check_permission(user, vhost, &queue_name, PermissionKind::Configure, 50, 10)?;
+            state.check_conn_permission(
+                conn_id,
+                user,
+                vhost,
+                &queue_name,
+                PermissionKind::Configure,
+                (50, 10),
+            )?;
 
             let meta = QueueMeta {
                 vhost: vhost.to_owned(),
@@ -2585,7 +2787,14 @@ impl RabbitMqBroker {
         let mut events = Vec::new();
         let (purged, deleted) = {
             let mut state = self.state.lock();
-            state.check_permission(user, vhost, name, PermissionKind::Configure, 50, 40)?;
+            state.check_conn_permission(
+                conn_id,
+                user,
+                vhost,
+                name,
+                PermissionKind::Configure,
+                (50, 40),
+            )?;
             if let Some(q) = state.queues.get(&(vhost.to_owned(), name.to_owned())) {
                 if q.meta.exclusive && q.meta.owner_connection_id != conn_id {
                     return Err(AmqpError::resource_locked(
@@ -2757,7 +2966,14 @@ impl RabbitMqBroker {
     ) -> RmqResult<u32> {
         let count = {
             let mut state = self.state.lock();
-            state.check_permission(user, vhost, name, PermissionKind::Read, 50, 30)?;
+            state.check_conn_permission(
+                conn_id,
+                user,
+                vhost,
+                name,
+                PermissionKind::Read,
+                (50, 30),
+            )?;
             let Some(q) = state.queues.get_mut(&(vhost.to_owned(), name.to_owned())) else {
                 return Err(AmqpError::not_found(
                     50,
@@ -2881,6 +3097,8 @@ impl RabbitMqBroker {
         reference: &str,
         offset: u64,
     ) -> RmqResult<()> {
+        validate_no_nul("vhost name", vhost, 60, 80)?;
+        validate_no_nul("stream name", queue, 60, 80)?;
         let _ = self.get_stream_log(vhost, queue, 60, 80)?;
         let key = key_stream_offset(vhost, queue, reference);
         self.kv
@@ -2894,6 +3112,8 @@ impl RabbitMqBroker {
         queue: &str,
         reference: &str,
     ) -> RmqResult<Option<u64>> {
+        validate_no_nul("vhost name", vhost, 60, 80)?;
+        validate_no_nul("stream name", queue, 60, 80)?;
         let _ = self.get_stream_log(vhost, queue, 60, 80)?;
         let key = key_stream_offset(vhost, queue, reference);
         let Some(raw) = self.kv.get(KvNamespace::RabbitMqQueueState, &key)? else {
@@ -3066,8 +3286,22 @@ impl RabbitMqBroker {
 
         let binding = {
             let mut state = self.state.lock();
-            state.check_permission(user, vhost, queue, PermissionKind::Write, 50, 20)?;
-            state.check_permission(user, vhost, exchange, PermissionKind::Read, 50, 20)?;
+            state.check_conn_permission(
+                conn_id,
+                user,
+                vhost,
+                queue,
+                PermissionKind::Write,
+                (50, 20),
+            )?;
+            state.check_conn_permission(
+                conn_id,
+                user,
+                vhost,
+                exchange,
+                PermissionKind::Read,
+                (50, 20),
+            )?;
 
             let ex_durable = {
                 let Some(ex) = state
@@ -3182,8 +3416,22 @@ impl RabbitMqBroker {
         }
         {
             let mut state = self.state.lock();
-            state.check_permission(user, vhost, queue, PermissionKind::Write, 50, 50)?;
-            state.check_permission(user, vhost, exchange, PermissionKind::Read, 50, 50)?;
+            state.check_conn_permission(
+                conn_id,
+                user,
+                vhost,
+                queue,
+                PermissionKind::Write,
+                (50, 50),
+            )?;
+            state.check_conn_permission(
+                conn_id,
+                user,
+                vhost,
+                exchange,
+                PermissionKind::Read,
+                (50, 50),
+            )?;
 
             if let Some(q) = state.queues.get(&(vhost.to_owned(), queue.to_owned()))
                 && q.meta.exclusive
@@ -3245,12 +3493,45 @@ impl RabbitMqBroker {
         routing_key: &str,
         arguments: FieldTable,
     ) -> RmqResult<()> {
-        self.bind_exchange_inner(user, vhost, destination, source, routing_key, arguments, true)
+        self.bind_exchange_inner(
+            None,
+            user,
+            vhost,
+            destination,
+            source,
+            routing_key,
+            arguments,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_exchange_for_conn(
+        &self,
+        conn_id: Option<u64>,
+        user: Option<&str>,
+        vhost: &str,
+        destination: &str,
+        source: &str,
+        routing_key: &str,
+        arguments: FieldTable,
+    ) -> RmqResult<()> {
+        self.bind_exchange_inner(
+            conn_id,
+            user,
+            vhost,
+            destination,
+            source,
+            routing_key,
+            arguments,
+            true,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn bind_exchange_inner(
         &self,
+        conn_id: Option<u64>,
         user: Option<&str>,
         vhost: &str,
         destination: &str,
@@ -3269,8 +3550,22 @@ impl RabbitMqBroker {
 
         let binding = {
             let mut state = self.state.lock();
-            state.check_permission(user, vhost, destination, PermissionKind::Write, 40, 30)?;
-            state.check_permission(user, vhost, source, PermissionKind::Read, 40, 30)?;
+            state.check_conn_permission(
+                conn_id,
+                user,
+                vhost,
+                destination,
+                PermissionKind::Write,
+                (40, 30),
+            )?;
+            state.check_conn_permission(
+                conn_id,
+                user,
+                vhost,
+                source,
+                PermissionKind::Read,
+                (40, 30),
+            )?;
 
             let src_durable = {
                 let Some(ex) = state
@@ -3355,12 +3650,45 @@ impl RabbitMqBroker {
         routing_key: &str,
         arguments: &FieldTable,
     ) -> RmqResult<()> {
-        self.unbind_exchange_inner(user, vhost, destination, source, routing_key, arguments, true)
+        self.unbind_exchange_inner(
+            None,
+            user,
+            vhost,
+            destination,
+            source,
+            routing_key,
+            arguments,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn unbind_exchange_for_conn(
+        &self,
+        conn_id: Option<u64>,
+        user: Option<&str>,
+        vhost: &str,
+        destination: &str,
+        source: &str,
+        routing_key: &str,
+        arguments: &FieldTable,
+    ) -> RmqResult<()> {
+        self.unbind_exchange_inner(
+            conn_id,
+            user,
+            vhost,
+            destination,
+            source,
+            routing_key,
+            arguments,
+            true,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn unbind_exchange_inner(
         &self,
+        conn_id: Option<u64>,
         user: Option<&str>,
         vhost: &str,
         destination: &str,
@@ -3378,8 +3706,22 @@ impl RabbitMqBroker {
         }
         {
             let mut state = self.state.lock();
-            state.check_permission(user, vhost, destination, PermissionKind::Write, 40, 40)?;
-            state.check_permission(user, vhost, source, PermissionKind::Read, 40, 40)?;
+            state.check_conn_permission(
+                conn_id,
+                user,
+                vhost,
+                destination,
+                PermissionKind::Write,
+                (40, 40),
+            )?;
+            state.check_conn_permission(
+                conn_id,
+                user,
+                vhost,
+                source,
+                PermissionKind::Read,
+                (40, 40),
+            )?;
 
             let props_key = compute_properties_key(routing_key, arguments);
             let mut kv_ops = Vec::new();
@@ -3622,13 +3964,13 @@ impl RabbitMqBroker {
                     .insert((vhost.clone(), reply_q.clone()), QueueRuntime::new(meta));
                 reply_q
             } else {
-                state.check_permission(
+                state.check_conn_permission(
+                    Some(conn_id),
                     Some(&user),
                     &vhost,
                     &opts.queue,
                     PermissionKind::Read,
-                    60,
-                    20,
+                    (60, 20),
                 )?;
                 opts.queue.clone()
             };
@@ -3837,25 +4179,25 @@ impl RabbitMqBroker {
                 ));
             }
             if !req.exchange.is_empty() {
-                state.check_permission(
+                state.check_conn_permission(
+                    Some(conn_id),
                     Some(&user),
                     &vhost,
                     &req.exchange,
                     PermissionKind::Write,
-                    60,
-                    40,
+                    (60, 40),
                 )?;
             } else {
-                state.check_permission(
+                state.check_conn_permission(
+                    Some(conn_id),
                     Some(&user),
                     &vhost,
                     &req.routing_key,
                     PermissionKind::Write,
-                    60,
-                    40,
+                    (60, 40),
                 )?;
             }
-            validate_published_user_id(&state, &user, &req.properties)?;
+            validate_published_user_id(&state, Some(conn_id), None, &user, &req.properties)?;
 
             // Re-borrow channel mutably after validation.
             let ch = state
@@ -3945,9 +4287,37 @@ impl RabbitMqBroker {
                     40,
                 )?;
             }
-            validate_published_user_id(&state, user, &req.properties)?;
+            validate_published_user_id(&state, None, None, user, &req.properties)?;
         }
         self.publish_internal(Some(user), vhost, req, false, true, None)
+            .await
+    }
+
+    /// Management API publish entry point authenticated with a full `UserMeta` (session-isolated JWT).
+    pub async fn management_publish_as(
+        &self,
+        user: &UserMeta,
+        vhost: &str,
+        req: PublishRequest,
+    ) -> RmqResult<PublishOutcome> {
+        {
+            let state = self.state.lock();
+            if !state.vhosts.contains_key(vhost) {
+                return Err(AmqpError::not_found(
+                    60,
+                    40,
+                    format!("NOT_FOUND - vhost '{vhost}' not found"),
+                ));
+            }
+            let target = if !req.exchange.is_empty() {
+                req.exchange.as_str()
+            } else {
+                req.routing_key.as_str()
+            };
+            state.check_user_meta_permission(user, vhost, target, PermissionKind::Write, 60, 40)?;
+            validate_published_user_id(&state, None, Some(user), &user.name, &req.properties)?;
+        }
+        self.publish_internal(Some(&user.name), vhost, req, false, true, None)
             .await
     }
 
@@ -4562,7 +4932,14 @@ impl RabbitMqBroker {
                 };
                 (ch.vhost.clone(), ch.user.clone())
             };
-            state.check_permission(Some(&user), &vhost, queue, PermissionKind::Read, 60, 70)?;
+            state.check_conn_permission(
+                Some(conn_id),
+                Some(&user),
+                &vhost,
+                queue,
+                PermissionKind::Read,
+                (60, 70),
+            )?;
 
             let Some(limits) = state.effective_queue_limits(&vhost, queue) else {
                 return Err(AmqpError::not_found(
@@ -4690,11 +5067,52 @@ impl RabbitMqBroker {
         requeue: bool,
         reject: bool,
     ) -> RmqResult<Vec<GetMessageResult>> {
+        self.management_get_messages_inner(Some(user), None, vhost, queue, count, requeue, reject)
+            .await
+    }
+
+    /// Management API queue get authenticated with a full `UserMeta` (session-isolated JWT).
+    pub async fn management_get_messages_as(
+        &self,
+        user: &UserMeta,
+        vhost: &str,
+        queue: &str,
+        count: usize,
+        requeue: bool,
+        reject: bool,
+    ) -> RmqResult<Vec<GetMessageResult>> {
+        self.management_get_messages_inner(
+            None,
+            Some(user),
+            vhost,
+            queue,
+            count,
+            requeue,
+            reject,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn management_get_messages_inner(
+        &self,
+        user: Option<&str>,
+        user_meta: Option<&UserMeta>,
+        vhost: &str,
+        queue: &str,
+        count: usize,
+        requeue: bool,
+        reject: bool,
+    ) -> RmqResult<Vec<GetMessageResult>> {
         let mut dead_letters = Vec::new();
         let mut results = Vec::new();
         {
             let mut state = self.state.lock();
-            state.check_permission(Some(user), vhost, queue, PermissionKind::Read, 60, 70)?;
+            if let Some(um) = user_meta {
+                state.check_user_meta_permission(um, vhost, queue, PermissionKind::Read, 60, 70)?;
+            } else {
+                state.check_permission(user, vhost, queue, PermissionKind::Read, 60, 70)?;
+            }
             let Some(limits) = state.effective_queue_limits(vhost, queue) else {
                 return Err(AmqpError::not_found(
                     60,
@@ -5626,6 +6044,8 @@ impl RabbitMqBroker {
 
         {
             let mut state = self.state.lock();
+            let now_secs = now_ms / 1000;
+            state.jwt_grants.retain(|_, jwt| now_secs < jwt.exp);
             dead_letters.append(&mut state.pending_dead_letters);
 
             let due_keys: Vec<(u64, u64)> = state
@@ -5965,6 +6385,53 @@ impl RabbitMqBroker {
         Ok(())
     }
 
+    pub async fn aliveness_test_as(&self, user: &UserMeta, vhost: &str) -> RmqResult<()> {
+        let queue_name = "aliveness-test";
+        self.check_user_permission(user, vhost, queue_name, PermissionKind::Configure, 50, 10)?;
+        self.declare_queue(
+            None,
+            None,
+            vhost,
+            queue_name,
+            QueueDeclareOptions {
+                passive: false,
+                durable: false,
+                exclusive: false,
+                auto_delete: false,
+                arguments: FieldTable::new(),
+            },
+        )?;
+
+        let payload = Bytes::from_static(b"aliveness-test");
+        let outcome = self
+            .management_publish_as(
+                user,
+                vhost,
+                PublishRequest {
+                    exchange: String::new(),
+                    routing_key: queue_name.into(),
+                    mandatory: false,
+                    immediate: false,
+                    properties: BasicProperties::default(),
+                    body: payload,
+                },
+            )
+            .await?;
+        if !outcome.routed {
+            return Err(AmqpError::internal("aliveness-test publish was not routed"));
+        }
+
+        let msgs = self
+            .management_get_messages_as(user, vhost, queue_name, 1, false, false)
+            .await?;
+        if msgs.is_empty() {
+            return Err(AmqpError::internal(
+                "aliveness-test failed to consume test message",
+            ));
+        }
+        Ok(())
+    }
+
     fn load_storage_payload(&self, storage: &MessageStorage) -> RmqResult<(BasicProperties, Bytes)> {
         match storage {
             MessageStorage::Disk { log_offset, .. } => {
@@ -6196,8 +6663,21 @@ fn queue_stats_snapshot(q: &QueueRuntime, stream_info: Option<&StreamInfo>) -> Q
     }
 }
 
+fn validate_no_nul(field: &str, value: &str, class_id: u16, method_id: u16) -> RmqResult<()> {
+    if value.contains('\0') {
+        return Err(AmqpError::precondition_failed(
+            class_id,
+            method_id,
+            format!("PRECONDITION_FAILED - {field} must not contain NUL byte"),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_published_user_id(
     state: &BrokerState,
+    conn_id: Option<u64>,
+    user_meta: Option<&UserMeta>,
     user: &str,
     props: &BasicProperties,
 ) -> RmqResult<()> {
@@ -6205,10 +6685,19 @@ fn validate_published_user_id(
         && !uid.is_empty()
         && uid != user
     {
-        let is_impersonator = state
-            .users
-            .get(user)
-            .is_some_and(|u| u.tags.iter().any(|t| t == "impersonator"));
+        let is_impersonator = if let Some(um) = user_meta {
+            um.tags.iter().any(|t| t == "impersonator")
+        } else if let Some(cid) = conn_id
+            && let Some(conn) = state.connections.get(&cid)
+            && let Some(jwt) = &conn.jwt
+        {
+            jwt.tags.iter().any(|t| t == "impersonator")
+        } else {
+            state
+                .users
+                .get(user)
+                .is_some_and(|u| u.tags.iter().any(|t| t == "impersonator"))
+        };
         if !is_impersonator {
             return Err(AmqpError::precondition_failed(
                 60,

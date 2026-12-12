@@ -9,7 +9,7 @@ use rustmq_common::{Result, RustMqError};
 use rustmq_core_rmq::{
     AmqpError, BasicProperties, ChannelEvent, ConnectionRegistration, ConsumeOptions,
     ExchangeDeclareOptions, FieldTable, FieldValue, PublishRequest, QueueDeclareOptions,
-    RabbitMqBroker, RmqResult, reply_code,
+    RabbitMqBroker, RmqResult, UserMeta, reply_code,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::net::TcpListener;
@@ -266,7 +266,7 @@ where
     };
 
     let client_caps = extract_client_capabilities(&client_properties);
-    let username = match authenticate_sasl(
+    let user_meta = match authenticate_sasl(
         &broker,
         &mechanism,
         &response,
@@ -288,6 +288,7 @@ where
             return Ok(());
         }
     };
+    let username = user_meta.name.clone();
 
     // 4. Send Connection.Tune and read Connection.TuneOk.
     let tune = AmqpMethod::ConnectionTune {
@@ -354,20 +355,23 @@ where
         }
     };
 
-    if let Err(err) = broker.user_has_vhost_access(&username, &vhost) {
+    if let Err(err) = broker.user_meta_has_vhost_access(&user_meta, &vhost) {
         send_connection_close(&mut stream, &err).await;
         return Ok(());
     }
 
-    let conn_id = broker.register_connection(ConnectionRegistration {
-        vhost: vhost.clone(),
-        user: username.clone(),
-        peer_host: peer_addr.ip().to_string(),
-        peer_port: peer_addr.port(),
-        client_properties,
-        frame_max,
-        heartbeat,
-    });
+    let conn_id = broker.register_connection_with_jwt(
+        ConnectionRegistration {
+            vhost: vhost.clone(),
+            user: username.clone(),
+            peer_host: peer_addr.ip().to_string(),
+            peer_port: peer_addr.port(),
+            client_properties,
+            frame_max,
+            heartbeat,
+        },
+        user_meta.jwt,
+    );
 
     send_method_and_flush(
         &mut stream,
@@ -877,7 +881,8 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
             arguments,
             ..
         } => {
-            ctx.broker.declare_exchange(
+            ctx.broker.declare_exchange_for_conn(
+                Some(ctx.conn_id),
                 Some(&ctx.user),
                 &ctx.vhost,
                 &exchange,
@@ -902,8 +907,13 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
             nowait,
             ..
         } => {
-            ctx.broker
-                .delete_exchange(Some(&ctx.user), &ctx.vhost, &exchange, if_unused)?;
+            ctx.broker.delete_exchange_for_conn(
+                Some(ctx.conn_id),
+                Some(&ctx.user),
+                &ctx.vhost,
+                &exchange,
+                if_unused,
+            )?;
             if !nowait {
                 send_method_and_flush(writer, channel, &AmqpMethod::ExchangeDeleteOk)
                     .await
@@ -918,7 +928,8 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
             arguments,
             ..
         } => {
-            ctx.broker.bind_exchange(
+            ctx.broker.bind_exchange_for_conn(
+                Some(ctx.conn_id),
                 Some(&ctx.user),
                 &ctx.vhost,
                 &destination,
@@ -940,7 +951,8 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
             arguments,
             ..
         } => {
-            ctx.broker.unbind_exchange(
+            ctx.broker.unbind_exchange_for_conn(
+                Some(ctx.conn_id),
                 Some(&ctx.user),
                 &ctx.vhost,
                 &destination,
@@ -1517,7 +1529,7 @@ fn authenticate_sasl(
     mechanism: &str,
     response: &[u8],
     peer_cert_id: Option<&str>,
-) -> Option<String> {
+) -> Option<UserMeta> {
     match mechanism {
         "PLAIN" => {
             // SASL PLAIN format (RFC 4616): [authzid]\0authcid\0passwd
@@ -1533,7 +1545,7 @@ fn authenticate_sasl(
             if !authzid.is_empty() && authzid != user {
                 return None;
             }
-            broker.authenticate(user, pass).map(|u| u.name)
+            broker.authenticate(user, pass)
         }
         "AMQPLAIN" => {
             let table = decode_field_table_entries(response).ok().or_else(|| {
@@ -1545,12 +1557,12 @@ fn authenticate_sasl(
             })?;
             let user = table.get("LOGIN")?.as_str()?;
             let pass = table.get("PASSWORD")?.as_str()?;
-            broker.authenticate(user, pass).map(|u| u.name)
+            broker.authenticate(user, pass)
         }
         "EXTERNAL" => {
             // Only permit SASL EXTERNAL when mTLS presented a verified peer certificate mapped to a broker user.
             let cert_id = peer_cert_id?;
-            broker.get_user(cert_id).map(|u| u.name)
+            broker.get_user(cert_id)
         }
         _ => None,
     }

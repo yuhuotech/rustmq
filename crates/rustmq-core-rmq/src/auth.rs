@@ -205,6 +205,26 @@ pub fn regex_is_match(pattern: &str, text: &str) -> bool {
     false
 }
 
+/// Anchored full-string regex matcher used for OAuth2/JWT vhost and resource scope patterns.
+pub fn regex_is_full_match(pattern: &str, text: &str) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
+    if pattern == ".*" {
+        return true;
+    }
+    if pattern == "^$" {
+        return text.is_empty();
+    }
+
+    let Ok(expr) = parse_regex(pattern) else {
+        return false;
+    };
+    let chars: Vec<char> = text.chars().collect();
+    let mut memo = std::collections::HashSet::new();
+    match_expr(&expr, &chars, 0, &mut memo).contains(&chars.len())
+}
+
 #[derive(Debug, Clone)]
 enum RegexExpr {
     Alt(Vec<RegexExpr>),
@@ -584,15 +604,16 @@ pub fn verify_hs256_jwt(token: &str, cfg: &JwtAuthConfig, now_secs: u64) -> Opti
     let payload_raw = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
     let payload_json: JsonValue = serde_json::from_slice(&payload_raw).ok()?;
 
-    // Enforce exp (required) and optional nbf.
-    let exp = payload_json.get("exp").and_then(JsonValue::as_u64)?;
+    // Enforce exp (required) and optional nbf per RFC 7519 NumericDate (integer or finite float).
+    let exp = parse_jwt_numeric_date_floor(payload_json.get("exp")?)?;
     if now_secs >= exp {
         return None;
     }
-    if let Some(nbf) = payload_json.get("nbf").and_then(JsonValue::as_u64)
-        && now_secs < nbf
-    {
-        return None;
+    if let Some(nbf_val) = payload_json.get("nbf") {
+        let nbf = parse_jwt_numeric_date_ceil(nbf_val)?;
+        if now_secs < nbf {
+            return None;
+        }
     }
 
     let issuer = payload_json
@@ -650,14 +671,46 @@ fn vhost_matches(pattern: &str, vhost: &str) -> bool {
     if pattern == "*" {
         return true;
     }
-    pattern == vhost || regex_is_match(pattern, vhost)
+    pattern == vhost || regex_is_full_match(pattern, vhost)
 }
 
 fn resource_matches(pattern: &str, resource: &str) -> bool {
     if pattern == "*" {
         return true;
     }
-    regex_is_match(pattern, resource)
+    pattern == resource || regex_is_full_match(pattern, resource)
+}
+
+fn parse_jwt_numeric_date_floor(val: &JsonValue) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        return Some(u);
+    }
+    if let Some(f) = val.as_f64()
+        && f.is_finite()
+        && f >= 0.0
+    {
+        let floored = f.floor();
+        if floored <= (u64::MAX as f64) {
+            return Some(floored as u64);
+        }
+    }
+    None
+}
+
+fn parse_jwt_numeric_date_ceil(val: &JsonValue) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        return Some(u);
+    }
+    if let Some(f) = val.as_f64()
+        && f.is_finite()
+        && f >= 0.0
+    {
+        let ceiled = f.ceil();
+        if ceiled <= (u64::MAX as f64) {
+            return Some(ceiled as u64);
+        }
+    }
+    None
 }
 
 fn extract_scope_tokens(payload: &JsonValue) -> Vec<String> {
@@ -692,8 +745,6 @@ fn parse_rabbitmq_scopes(
             let prefix = format!("{resource_server_id}.");
             if let Some(stripped) = raw.strip_prefix(&prefix) {
                 stripped
-            } else if raw == "*" {
-                raw.as_str()
             } else {
                 continue;
             }

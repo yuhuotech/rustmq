@@ -8,7 +8,7 @@ use bytes::Bytes;
 use rustmq_common::{Result, RustMqError};
 use rustmq_core_rmq::{
     AmqpError, BasicProperties, BindingDestinationType, ExchangeDeclareOptions, FieldTable,
-    FieldValue, QueueDeclareOptions, QueueType, RabbitMqBroker, StreamEntry, reply_code,
+    FieldValue, QueueDeclareOptions, QueueType, RabbitMqBroker, StreamEntry, UserMeta, reply_code,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::net::TcpListener;
@@ -231,7 +231,7 @@ struct ConnectionState {
     broker: Arc<RabbitMqBroker>,
     config: StreamServerConfig,
     outbound_tx: mpsc::Sender<Bytes>,
-    authenticated_user: Option<String>,
+    authenticated_user: Option<UserMeta>,
     vhost: Option<String>,
     negotiated_frame_max: u32,
     negotiated_heartbeat_secs: u32,
@@ -501,7 +501,7 @@ async fn dispatch_command(conn: &mut ConnectionState, cmd: StreamCommand) -> Res
             };
 
             if let Some(user_meta) = conn.broker.authenticate(username, password) {
-                conn.authenticated_user = Some(user_meta.name);
+                conn.authenticated_user = Some(user_meta);
                 conn.send(&StreamCommand::SaslAuthenticateResponse {
                     correlation_id,
                     code: ResponseCode::Ok,
@@ -537,7 +537,7 @@ async fn dispatch_command(conn: &mut ConnectionState, cmd: StreamCommand) -> Res
             correlation_id,
             virtual_host,
         } => {
-            let Some(user) = conn.authenticated_user.as_deref() else {
+            let Some(user) = conn.authenticated_user.as_ref() else {
                 conn.send(&StreamCommand::OpenResponse {
                     correlation_id,
                     code: ResponseCode::AuthenticationFailure,
@@ -547,7 +547,7 @@ async fn dispatch_command(conn: &mut ConnectionState, cmd: StreamCommand) -> Res
                 return Ok(ContinueAction::Continue);
             };
 
-            match conn.broker.user_has_vhost_access(user, &virtual_host) {
+            match conn.broker.user_meta_has_vhost_access(user, &virtual_host) {
                 Ok(()) => {
                     conn.vhost = Some(virtual_host);
                     conn.send(&StreamCommand::OpenResponse {
@@ -918,7 +918,13 @@ fn handle_create_stream(
 
     match conn
         .broker
-        .declare_queue(None, conn.authenticated_user.as_deref(), vhost, stream, opts)
+        .declare_queue(
+            None,
+            conn.authenticated_user.as_ref().map(|u| u.name.as_str()),
+            vhost,
+            stream,
+            opts,
+        )
     {
         Ok(_) => ResponseCode::Ok,
         Err(e) => map_amqp_error(&e),
@@ -936,7 +942,7 @@ fn handle_delete_stream(conn: &ConnectionState, stream: &str) -> ResponseCode {
 
     match conn.broker.delete_queue(
         None,
-        conn.authenticated_user.as_deref(),
+        conn.authenticated_user.as_ref().map(|u| u.name.as_str()),
         vhost,
         stream,
         false,
@@ -1515,7 +1521,7 @@ fn handle_create_super_stream(
 
     let already_exists = conn.broker.get_exchange(vhost, name).is_some();
     if let Err(e) = conn.broker.declare_exchange(
-        conn.authenticated_user.as_deref(),
+        conn.authenticated_user.as_ref().map(|u| u.name.as_str()),
         vhost,
         name,
         ExchangeDeclareOptions {
@@ -1545,7 +1551,7 @@ fn handle_create_super_stream(
         };
         if let Err(e) = conn.broker.declare_queue(
             None,
-            conn.authenticated_user.as_deref(),
+            conn.authenticated_user.as_ref().map(|u| u.name.as_str()),
             vhost,
             part,
             q_opts,
@@ -1559,7 +1565,7 @@ fn handle_create_super_stream(
         );
         if let Err(e) = conn.broker.bind_queue(
             None,
-            conn.authenticated_user.as_deref(),
+            conn.authenticated_user.as_ref().map(|u| u.name.as_str()),
             vhost,
             part,
             name,
@@ -1595,7 +1601,7 @@ fn handle_delete_super_stream(conn: &ConnectionState, name: &str) -> ResponseCod
     for part in parts {
         let _ = conn.broker.delete_queue(
             None,
-            conn.authenticated_user.as_deref(),
+            conn.authenticated_user.as_ref().map(|u| u.name.as_str()),
             vhost,
             &part,
             false,
@@ -1606,7 +1612,12 @@ fn handle_delete_super_stream(conn: &ConnectionState, name: &str) -> ResponseCod
 
     match conn
         .broker
-        .delete_exchange(conn.authenticated_user.as_deref(), vhost, name, false)
+        .delete_exchange(
+            conn.authenticated_user.as_ref().map(|u| u.name.as_str()),
+            vhost,
+            name,
+            false,
+        )
     {
         Ok(true) => ResponseCode::Ok,
         Ok(false) => ResponseCode::StreamDoesNotExist,

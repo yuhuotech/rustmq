@@ -7,7 +7,7 @@ use bytes::{Bytes, BytesMut};
 use rustmq_common::{Result, RustMqError};
 use rustmq_core_rmq::{
     ChannelEvent, ConnectionRegistration, ConsumeOptions, DeliveredMessage, FieldTable, FieldValue,
-    PublishRequest, QueueDeclareOptions, RabbitMqBroker,
+    PublishRequest, QueueDeclareOptions, RabbitMqBroker, UserMeta,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::net::TcpListener;
@@ -500,7 +500,7 @@ where
 
     let server_open = build_server_open(&broker, local_max_frame_size);
 
-    let Some(user) = authenticated_user else {
+    let Some(user_meta) = authenticated_user else {
         send_performative(&mut writer, 0, &Performative::Open(server_open)).await?;
         send_performative(
             &mut writer,
@@ -544,7 +544,7 @@ where
         open.hostname.as_deref().or(sasl_hostname.as_deref()),
         &broker.config().default_vhost,
     );
-    if let Err(err) = broker.user_has_vhost_access(&user, &vhost) {
+    if let Err(err) = broker.user_meta_has_vhost_access(&user_meta, &vhost) {
         send_performative(&mut writer, 0, &Performative::Open(server_open)).await?;
         send_performative(
             &mut writer,
@@ -583,15 +583,19 @@ where
         }
     }
 
-    let conn_id = broker.register_connection(ConnectionRegistration {
-        vhost: vhost.clone(),
-        user: user.clone(),
-        peer_host: peer_addr.ip().to_string(),
-        peer_port: peer_addr.port(),
-        client_properties,
-        frame_max: local_max_frame_size,
-        heartbeat: broker.config().heartbeat_secs,
-    });
+    let user = user_meta.name;
+    let conn_id = broker.register_connection_with_jwt(
+        ConnectionRegistration {
+            vhost: vhost.clone(),
+            user: user.clone(),
+            peer_host: peer_addr.ip().to_string(),
+            peer_port: peer_addr.port(),
+            client_properties,
+            frame_max: local_max_frame_size,
+            heartbeat: broker.config().heartbeat_secs,
+        },
+        user_meta.jwt,
+    );
     let _cleanup_guard = ConnCleanupGuard {
         broker: Arc::clone(&broker),
         conn_id,
@@ -801,7 +805,7 @@ fn authenticate_sasl(
     broker: &RabbitMqBroker,
     mechanism: &str,
     initial_response: Option<&[u8]>,
-) -> Option<String> {
+) -> Option<UserMeta> {
     match mechanism {
         "PLAIN" => {
             let raw = initial_response?;
@@ -815,7 +819,7 @@ fn authenticate_sasl(
             if !authzid.is_empty() && authzid != user {
                 return None;
             }
-            broker.authenticate(user, pass).map(|u| u.name)
+            broker.authenticate(user, pass)
         }
         _ => None,
     }

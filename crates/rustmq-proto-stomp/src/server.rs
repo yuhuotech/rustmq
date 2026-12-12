@@ -1503,7 +1503,7 @@ where
         return Ok(());
     };
 
-    if let Err(amqp_err) = broker.user_has_vhost_access(&user_meta.name, &vhost) {
+    if let Err(amqp_err) = broker.user_meta_has_vhost_access(&user_meta, &vhost) {
         let err = StompCommandError::new("Access refused", amqp_err.text, None);
         let _ = write_frame(&mut writer, &err.into_frame(), version).await;
         let _ = writer.shutdown().await;
@@ -1525,15 +1525,18 @@ where
         FieldValue::LongString(session_id.clone()),
     );
 
-    let conn_id = broker.register_connection(ConnectionRegistration {
-        vhost: vhost.clone(),
-        user: user_meta.name.clone(),
-        peer_host: peer_addr.ip().to_string(),
-        peer_port: peer_addr.port(),
-        client_properties: client_props,
-        frame_max: 0,
-        heartbeat: u16::try_from(client_recv_ms / 1000).unwrap_or(u16::MAX),
-    });
+    let conn_id = broker.register_connection_with_jwt(
+        ConnectionRegistration {
+            vhost: vhost.clone(),
+            user: user_meta.name.clone(),
+            peer_host: peer_addr.ip().to_string(),
+            peer_port: peer_addr.port(),
+            client_properties: client_props,
+            frame_max: 0,
+            heartbeat: u16::try_from(client_recv_ms / 1000).unwrap_or(u16::MAX),
+        },
+        user_meta.jwt,
+    );
     let _guard = ConnectionGuard {
         broker: Arc::clone(&broker),
         conn_id,

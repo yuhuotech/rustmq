@@ -7,6 +7,8 @@ use rustmq_common::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 
+use crate::auth::VerifiedJwt;
+
 /// Deterministic AMQP 0-9-1 FieldTable mapping short string keys to typed `FieldValue`s.
 pub type FieldTable = BTreeMap<String, FieldValue>;
 
@@ -426,6 +428,10 @@ pub struct UserMeta {
     pub hashing_algorithm: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Populated only for runtime OAuth2/JWT sessions so each connection/request carries its own
+    /// isolated grants without colliding with local users or sibling JWT sessions.
+    #[serde(skip)]
+    pub jwt: Option<VerifiedJwt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

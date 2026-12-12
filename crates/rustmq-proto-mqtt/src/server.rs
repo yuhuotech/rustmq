@@ -368,8 +368,7 @@ where
         return Ok(());
     };
 
-    let username = user_meta.name;
-    if broker.user_has_vhost_access(&username, &vhost).is_err() {
+    if broker.user_meta_has_vhost_access(&user_meta, &vhost).is_err() {
         let code = if version.is_v5() {
             reason_v5::NOT_AUTHORIZED
         } else {
@@ -378,6 +377,8 @@ where
         let _ = send_connack(&mut stream, version, false, code, MqttProperties::default()).await;
         return Ok(());
     }
+    let username = user_meta.name;
+    let user_jwt = user_meta.jwt;
 
     // 4. Register active client (triggers takeover kick if same client_id is already connected).
     let (session_token, mut kick_rx) = state.register_active_client(&vhost, &client_id);
@@ -392,15 +393,18 @@ where
         "client_id".into(),
         FieldValue::LongString(client_id.clone()),
     );
-    let conn_id = broker.register_connection(ConnectionRegistration {
-        vhost: vhost.clone(),
-        user: username.clone(),
-        peer_host: peer_addr.ip().to_string(),
-        peer_port: peer_addr.port(),
-        client_properties: client_props,
-        frame_max: 131_072,
-        heartbeat: connect.keep_alive,
-    });
+    let conn_id = broker.register_connection_with_jwt(
+        ConnectionRegistration {
+            vhost: vhost.clone(),
+            user: username.clone(),
+            peer_host: peer_addr.ip().to_string(),
+            peer_port: peer_addr.port(),
+            client_properties: client_props,
+            frame_max: 131_072,
+            heartbeat: connect.keep_alive,
+        },
+        user_jwt,
+    );
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     if let Err(e) = broker.open_channel(conn_id, CHANNEL_ID, event_tx) {

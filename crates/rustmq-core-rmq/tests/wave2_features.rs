@@ -1355,3 +1355,270 @@ async fn automatic_background_segment_gc_reclaims_acked_sealed_segments() {
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn jwt_isolation_anchored_scopes_nbf_and_nul_name_rejection() {
+    let dir = tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.rabbitmq.jwt_auth.enabled = true;
+    cfg.rabbitmq.jwt_auth.hs256_secret = "isolation-secret".into();
+    cfg.rabbitmq.jwt_auth.resource_server_id = "rabbitmq".into();
+    cfg.validate().unwrap();
+
+    let (storage, broker) = open_broker(&cfg);
+    for vh in ["/admin", "tenant/secret"] {
+        broker
+            .put_vhost(VHostMeta {
+                name: vh.into(),
+                description: String::new(),
+                tags: Vec::new(),
+                default_queue_type: "classic".into(),
+                tracing: false,
+            })
+            .unwrap();
+    }
+
+    let now_secs = now_millis() / 1000;
+
+    // 1) Anchored vhost and resource matching: "/" must NOT match "/admin" or "tenant/secret",
+    //    and "orders" must NOT match "admin.orders.secret".
+    let slash_only_token = sign_hs256_jwt(
+        "isolation-secret",
+        &json!({
+            "sub": "slash-svc",
+            "exp": now_secs + 3600,
+            "scope": "rabbitmq.configure:%2F/orders rabbitmq.read:%2F/orders"
+        }),
+    );
+    let slash_user = broker.authenticate("ignored", &slash_only_token).unwrap();
+    assert!(broker.user_has_vhost_access(&slash_user.name, "/").is_ok());
+    assert!(
+        broker.user_has_vhost_access(&slash_user.name, "/admin").is_err(),
+        "vhost '/' must not match '/admin'"
+    );
+    assert!(
+        broker.user_has_vhost_access(&slash_user.name, "tenant/secret").is_err(),
+        "vhost '/' must not match 'tenant/secret'"
+    );
+    assert!(
+        broker
+            .declare_queue(
+                None,
+                Some(&slash_user.name),
+                "/",
+                "admin.orders.secret",
+                QueueDeclareOptions::default(),
+            )
+            .is_err(),
+        "resource 'orders' must not substring-match 'admin.orders.secret'"
+    );
+
+    // 2) Bare "*" scope must NOT bypass configured resource_server_id.
+    let foreign_wildcard = sign_hs256_jwt(
+        "isolation-secret",
+        &json!({
+            "sub": "other-service",
+            "exp": now_secs + 3600,
+            "scope": "*"
+        }),
+    );
+    let foreign_user = broker.authenticate("ignored", &foreign_wildcard).unwrap();
+    assert!(
+        broker.user_has_vhost_access(&foreign_user.name, "/").is_err(),
+        "bare '*' must not grant access when resource_server_id is configured"
+    );
+
+    // 3) Floating-point and malformed nbf must NOT fail open.
+    let future_float_nbf = sign_hs256_jwt(
+        "isolation-secret",
+        &json!({
+            "sub": "future-float",
+            "exp": now_secs + 7200,
+            "nbf": (now_secs + 3600) as f64 + 0.5,
+            "scope": "rabbitmq.*:*"
+        }),
+    );
+    assert!(
+        broker.authenticate("ignored", &future_float_nbf).is_none(),
+        "future floating-point nbf must be rejected"
+    );
+    let bad_nbf = sign_hs256_jwt(
+        "isolation-secret",
+        &json!({
+            "sub": "bad-nbf",
+            "exp": now_secs + 7200,
+            "nbf": "not-a-number",
+            "scope": "rabbitmq.*:*"
+        }),
+    );
+    assert!(
+        broker.authenticate("ignored", &bad_nbf).is_none(),
+        "malformed string nbf must be rejected"
+    );
+
+    // 4) Per-session JWT isolation:
+    //    a) A JWT with sub == local admin ("guest") must NOT escalate to local admin permissions
+    //       and must NOT degrade an active local "guest" session.
+    //    b) Two concurrent JWT sessions sharing the same sub must keep independent scopes.
+    let local_guest = broker.authenticate("guest", "guest").unwrap();
+    assert!(local_guest.jwt.is_none());
+    let conn_local_guest = broker.register_connection_with_jwt(
+        ConnectionRegistration {
+            vhost: "/".into(),
+            user: local_guest.name.clone(),
+            peer_host: "127.0.0.1".into(),
+            peer_port: 10001,
+            client_properties: FieldTable::new(),
+            frame_max: 131_072,
+            heartbeat: 60,
+        },
+        local_guest.jwt.clone(),
+    );
+
+    let jwt_as_guest_token = sign_hs256_jwt(
+        "isolation-secret",
+        &json!({
+            "sub": "guest",
+            "exp": now_secs + 3600,
+            "scope": "rabbitmq.read:%2F/readonly.q"
+        }),
+    );
+    let jwt_as_guest = broker.authenticate("guest", &jwt_as_guest_token).unwrap();
+    assert!(jwt_as_guest.jwt.is_some());
+    assert!(broker.user_meta_has_vhost_access(&jwt_as_guest, "/").is_ok());
+    assert!(broker.user_meta_has_vhost_access(&jwt_as_guest, "/admin").is_err());
+    let conn_jwt_guest = broker.register_connection_with_jwt(
+        ConnectionRegistration {
+            vhost: "/".into(),
+            user: jwt_as_guest.name.clone(),
+            peer_host: "127.0.0.1".into(),
+            peer_port: 10002,
+            client_properties: FieldTable::new(),
+            frame_max: 131_072,
+            heartbeat: 60,
+        },
+        jwt_as_guest.jwt.clone(),
+    );
+    assert!(
+        broker
+            .declare_queue(
+                Some(conn_jwt_guest),
+                Some("guest"),
+                "/",
+                "escalated.q",
+                QueueDeclareOptions::default(),
+            )
+            .is_err(),
+        "JWT session with sub='guest' must NOT inherit local guest admin permissions"
+    );
+    assert!(
+        broker
+            .declare_queue(
+                Some(conn_local_guest),
+                Some("guest"),
+                "/",
+                "local.admin.q",
+                QueueDeclareOptions::default(),
+            )
+            .is_ok(),
+        "local 'guest' connection must NOT be degraded by a JWT with sub='guest'"
+    );
+
+    let svc_ro_token = sign_hs256_jwt(
+        "isolation-secret",
+        &json!({
+            "sub": "shared-svc",
+            "exp": now_secs + 3600,
+            "scope": "rabbitmq.read:%2F/readonly.q"
+        }),
+    );
+    let svc_admin_token = sign_hs256_jwt(
+        "isolation-secret",
+        &json!({
+            "sub": "shared-svc",
+            "exp": now_secs + 3600,
+            "scope": "rabbitmq.configure:%2F/.*"
+        }),
+    );
+    let svc_ro = broker.authenticate("ignored", &svc_ro_token).unwrap();
+    let conn_svc_ro = broker.register_connection_with_jwt(
+        ConnectionRegistration {
+            vhost: "/".into(),
+            user: svc_ro.name.clone(),
+            peer_host: "127.0.0.1".into(),
+            peer_port: 10003,
+            client_properties: FieldTable::new(),
+            frame_max: 131_072,
+            heartbeat: 60,
+        },
+        svc_ro.jwt.clone(),
+    );
+    let svc_admin = broker.authenticate("ignored", &svc_admin_token).unwrap();
+    let conn_svc_admin = broker.register_connection_with_jwt(
+        ConnectionRegistration {
+            vhost: "/".into(),
+            user: svc_admin.name.clone(),
+            peer_host: "127.0.0.1".into(),
+            peer_port: 10004,
+            client_properties: FieldTable::new(),
+            frame_max: 131_072,
+            heartbeat: 60,
+        },
+        svc_admin.jwt.clone(),
+    );
+    assert!(
+        broker
+            .declare_queue(
+                Some(conn_svc_ro),
+                Some("shared-svc"),
+                "/",
+                "svc.escalated.q",
+                QueueDeclareOptions::default(),
+            )
+            .is_err(),
+        "read-only JWT connection must stay read-only even after an admin JWT with the same sub logs in"
+    );
+    assert!(
+        broker
+            .declare_queue(
+                Some(conn_svc_admin),
+                Some("shared-svc"),
+                "/",
+                "svc.allowed.q",
+                QueueDeclareOptions::default(),
+            )
+            .is_ok(),
+        "admin JWT connection must retain its configure scope"
+    );
+
+    // 5) NUL bytes in vhost/queue/exchange/user names must be rejected to prevent KV key collision.
+    assert!(
+        broker
+            .declare_queue(None, None, "/", "bad\0name", QueueDeclareOptions::default())
+            .is_err()
+    );
+    assert!(
+        broker
+            .declare_exchange(None, "/", "bad\0ex", ExchangeDeclareOptions::default())
+            .is_err()
+    );
+    assert!(
+        broker
+            .put_vhost(VHostMeta {
+                name: "bad\0vh".into(),
+                description: String::new(),
+                tags: Vec::new(),
+                default_queue_type: "classic".into(),
+                tracing: false,
+            })
+            .is_err()
+    );
+    assert!(
+        broker
+            .put_user("bad\0user", Some("pw"), None, Vec::new())
+            .is_err()
+    );
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

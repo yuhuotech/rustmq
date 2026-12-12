@@ -18,7 +18,7 @@ use rustmq_common::tls::TransportStream;
 use rustmq_common::{Result, RustMqError};
 use rustmq_core_rmq::{
     AmqpError, BasicProperties, BindingDestinationType, BindingMeta, ExchangeDeclareOptions,
-    ExchangeMeta, PermissionMeta, PolicyMeta, PublishRequest, QueueDeclareOptions,
+    ExchangeMeta, PermissionKind, PermissionMeta, PolicyMeta, PublishRequest, QueueDeclareOptions,
     QueueStatsSnapshot, RabbitMqBroker, RuntimeParameter, UserMeta, VHostMeta, field_table_to_json,
     json_value_to_field_table, reply_code,
 };
@@ -333,7 +333,7 @@ impl AuthUser {
     }
 
     fn can_access_vhost(&self, broker: &RabbitMqBroker, vhost: &str) -> bool {
-        self.is_monitoring() || broker.user_has_vhost_access(&self.0.name, vhost).is_ok()
+        self.is_monitoring() || broker.user_meta_has_vhost_access(&self.0, vhost).is_ok()
     }
 }
 
@@ -629,7 +629,7 @@ async fn aliveness_test(
     State(broker): State<AppState>,
     Path(vhost): Path<String>,
 ) -> Response {
-    match broker.aliveness_test(&user.name, &vhost).await {
+    match broker.aliveness_test_as(&user, &vhost).await {
         Ok(()) => (StatusCode::OK, Json(json!({ "status": "ok" }))).into_response(),
         Err(err) => amqp_err_response(err),
     }
@@ -826,7 +826,12 @@ async fn put_exchange(
         internal: payload.internal,
         arguments: json_value_to_field_table(&payload.arguments),
     };
-    match broker.declare_exchange(Some(&user.name), &vhost, ex_name, opts) {
+    if let Err(err) =
+        broker.check_user_permission(&user, &vhost, ex_name, PermissionKind::Configure, 40, 10)
+    {
+        return amqp_err_response(err);
+    }
+    match broker.declare_exchange(None, &vhost, ex_name, opts) {
         Ok(()) => StatusCode::CREATED.into_response(),
         Err(err) => amqp_err_response(err),
     }
@@ -845,7 +850,12 @@ async fn delete_exchange(
     Query(query): Query<DeleteExchangeQuery>,
 ) -> Response {
     let ex_name = normalize_exchange_name(&name);
-    match broker.delete_exchange(Some(&user.name), &vhost, ex_name, query.if_unused) {
+    if let Err(err) =
+        broker.check_user_permission(&user, &vhost, ex_name, PermissionKind::Configure, 40, 20)
+    {
+        return amqp_err_response(err);
+    }
+    match broker.delete_exchange(None, &vhost, ex_name, query.if_unused) {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => not_found_response("Exchange not found"),
         Err(err) => amqp_err_response(err),
@@ -900,7 +910,7 @@ async fn publish_to_exchange(
         body: raw_bytes,
     };
 
-    match broker.management_publish(&user.name, &vhost, req).await {
+    match broker.management_publish_as(&user, &vhost, req).await {
         Ok(outcome) => (StatusCode::OK, Json(json!({ "routed": outcome.routed }))).into_response(),
         Err(err) => amqp_err_response(err),
     }
@@ -1006,7 +1016,12 @@ async fn put_queue(
         auto_delete: payload.auto_delete,
         arguments: json_value_to_field_table(&payload.arguments),
     };
-    match broker.declare_queue(None, Some(&user.name), &vhost, &name, opts) {
+    if let Err(err) =
+        broker.check_user_permission(&user, &vhost, &name, PermissionKind::Configure, 50, 10)
+    {
+        return amqp_err_response(err);
+    }
+    match broker.declare_queue(None, None, &vhost, &name, opts) {
         Ok(_) => StatusCode::CREATED.into_response(),
         Err(err) => amqp_err_response(err),
     }
@@ -1026,9 +1041,14 @@ async fn delete_queue(
     Path((vhost, name)): Path<(String, String)>,
     Query(query): Query<DeleteQueueQuery>,
 ) -> Response {
+    if let Err(err) =
+        broker.check_user_permission(&user, &vhost, &name, PermissionKind::Configure, 50, 40)
+    {
+        return amqp_err_response(err);
+    }
     match broker.delete_queue(
         None,
-        Some(&user.name),
+        None,
         &vhost,
         &name,
         query.if_unused,
@@ -1045,7 +1065,12 @@ async fn purge_queue(
     State(broker): State<AppState>,
     Path((vhost, name)): Path<(String, String)>,
 ) -> Response {
-    match broker.purge_queue(None, Some(&user.name), &vhost, &name) {
+    if let Err(err) =
+        broker.check_user_permission(&user, &vhost, &name, PermissionKind::Read, 50, 30)
+    {
+        return amqp_err_response(err);
+    }
+    match broker.purge_queue(None, None, &vhost, &name) {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => amqp_err_response(err),
     }
@@ -1090,7 +1115,7 @@ async fn get_queue_messages(
     let count = body.count.min(MAX_MANAGEMENT_GET_COUNT);
 
     match broker
-        .management_get_messages(&user.name, &vhost, &name, count, requeue, reject)
+        .management_get_messages_as(&user, &vhost, &name, count, requeue, reject)
         .await
     {
         Ok(msgs) => {
@@ -1215,9 +1240,18 @@ async fn create_queue_binding(
     let payload = body.map(|b| b.0).unwrap_or_default();
     let src = normalize_exchange_name(&source);
     let args = json_value_to_field_table(&payload.arguments);
+    if let Err(err) =
+        broker.check_user_permission(&user, &vhost, &destination, PermissionKind::Write, 50, 20)
+    {
+        return amqp_err_response(err);
+    }
+    if let Err(err) = broker.check_user_permission(&user, &vhost, src, PermissionKind::Read, 50, 20)
+    {
+        return amqp_err_response(err);
+    }
     match broker.bind_queue(
         None,
-        Some(&user.name),
+        None,
         &vhost,
         &destination,
         src,
@@ -1239,14 +1273,16 @@ async fn create_exchange_binding(
     let src = normalize_exchange_name(&source);
     let dst = normalize_exchange_name(&destination);
     let args = json_value_to_field_table(&payload.arguments);
-    match broker.bind_exchange(
-        Some(&user.name),
-        &vhost,
-        dst,
-        src,
-        &payload.routing_key,
-        args,
-    ) {
+    if let Err(err) =
+        broker.check_user_permission(&user, &vhost, dst, PermissionKind::Write, 40, 30)
+    {
+        return amqp_err_response(err);
+    }
+    if let Err(err) = broker.check_user_permission(&user, &vhost, src, PermissionKind::Read, 40, 30)
+    {
+        return amqp_err_response(err);
+    }
+    match broker.bind_exchange(None, &vhost, dst, src, &payload.routing_key, args) {
         Ok(()) => StatusCode::CREATED.into_response(),
         Err(err) => amqp_err_response(err),
     }
@@ -1258,8 +1294,17 @@ async fn delete_queue_binding(
     Path((vhost, source, destination, props)): Path<(String, String, String, String)>,
 ) -> Response {
     let src = normalize_exchange_name(&source);
+    if let Err(err) =
+        broker.check_user_permission(&user, &vhost, &destination, PermissionKind::Write, 50, 50)
+    {
+        return amqp_err_response(err);
+    }
+    if let Err(err) = broker.check_user_permission(&user, &vhost, src, PermissionKind::Read, 50, 50)
+    {
+        return amqp_err_response(err);
+    }
     match broker.delete_binding_by_props_key(
-        Some(&user.name),
+        None,
         &vhost,
         src,
         BindingDestinationType::Queue,
@@ -1279,8 +1324,17 @@ async fn delete_exchange_binding(
 ) -> Response {
     let src = normalize_exchange_name(&source);
     let dst = normalize_exchange_name(&destination);
+    if let Err(err) =
+        broker.check_user_permission(&user, &vhost, dst, PermissionKind::Write, 40, 40)
+    {
+        return amqp_err_response(err);
+    }
+    if let Err(err) = broker.check_user_permission(&user, &vhost, src, PermissionKind::Read, 40, 40)
+    {
+        return amqp_err_response(err);
+    }
     match broker.delete_binding_by_props_key(
-        Some(&user.name),
+        None,
         &vhost,
         src,
         BindingDestinationType::Exchange,
