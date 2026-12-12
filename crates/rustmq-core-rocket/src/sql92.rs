@@ -21,6 +21,10 @@ pub fn match_tag_expression(expr: &str, msg_tag: Option<&str>) -> bool {
     trimmed.split("||").any(|part| part.trim() == tag)
 }
 
+const MAX_SQL92_INPUT_LEN: usize = 16 * 1024;
+const MAX_SQL92_TOKENS: usize = 2048;
+const MAX_SQL92_DEPTH: usize = 64;
+
 /// Compiled SQL92 boolean expression AST.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sql92Expr {
@@ -28,15 +32,25 @@ pub struct Sql92Expr {
 }
 
 impl Sql92Expr {
-    /// Parses a SQL92 boolean filter expression, failing fast on invalid syntax.
+    /// Parses a SQL92 boolean filter expression, failing fast on invalid syntax or resource limits.
     pub fn parse(input: &str) -> Result<Self> {
+        if input.len() > MAX_SQL92_INPUT_LEN {
+            return Err(RustMqError::Protocol(format!(
+                "SQL92 filter expression length {} exceeds limit {MAX_SQL92_INPUT_LEN}",
+                input.len()
+            )));
+        }
         let tokens = tokenize(input)?;
         if tokens.is_empty() {
             return Err(RustMqError::Protocol(
                 "SQL92 filter expression cannot be empty".into(),
             ));
         }
-        let mut parser = Parser { tokens, pos: 0 };
+        let mut parser = Parser {
+            tokens,
+            pos: 0,
+            depth: 0,
+        };
         let root = parser.parse_or()?;
         if parser.pos < parser.tokens.len() {
             return Err(RustMqError::Protocol(format!(
@@ -124,6 +138,7 @@ enum ValueExpr {
     Int(i64),
     Float(f64),
     Bool(bool),
+    Null,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +183,11 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
     let mut tokens = Vec::new();
 
     while i < chars.len() {
+        if tokens.len() >= MAX_SQL92_TOKENS {
+            return Err(RustMqError::Protocol(format!(
+                "SQL92 filter expression exceeds maximum token count ({MAX_SQL92_TOKENS})"
+            )));
+        }
         let ch = chars[i];
         if ch.is_whitespace() {
             i += 1;
@@ -367,9 +387,24 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
+    fn enter_depth(&mut self) -> Result<()> {
+        self.depth += 1;
+        if self.depth > MAX_SQL92_DEPTH {
+            return Err(RustMqError::Protocol(format!(
+                "SQL92 expression exceeds maximum nesting depth ({MAX_SQL92_DEPTH})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn exit_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
     }
@@ -407,8 +442,10 @@ impl Parser {
     fn parse_not(&mut self) -> Result<BoolExpr> {
         if matches!(self.peek(), Some(Token::Not)) {
             self.next();
-            let inner = self.parse_not()?;
-            return Ok(BoolExpr::Not(Box::new(inner)));
+            self.enter_depth()?;
+            let inner = self.parse_not();
+            self.exit_depth();
+            return Ok(BoolExpr::Not(Box::new(inner?)));
         }
         self.parse_primary()
     }
@@ -416,7 +453,10 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<BoolExpr> {
         if matches!(self.peek(), Some(Token::LParen)) {
             self.next();
-            let inner = self.parse_or()?;
+            self.enter_depth()?;
+            let inner = self.parse_or();
+            self.exit_depth();
+            let inner = inner?;
             if !matches!(self.next(), Some(Token::RParen)) {
                 return Err(RustMqError::Protocol(
                     "missing closing ')' in SQL92 expression".into(),
@@ -591,6 +631,7 @@ impl Parser {
             Some(Token::Float(v)) => Ok(ValueExpr::Float(v)),
             Some(Token::True) => Ok(ValueExpr::Bool(true)),
             Some(Token::False) => Ok(ValueExpr::Bool(false)),
+            Some(Token::Null) => Ok(ValueExpr::Null),
             other => Err(RustMqError::Protocol(format!(
                 "expected value or identifier in SQL92 expression, got {other:?}"
             ))),
@@ -618,6 +659,7 @@ fn eval_value<'a>(expr: &'a ValueExpr, props: &'a BTreeMap<String, String>) -> R
         ValueExpr::Int(v) => RuntimeVal::Int(*v),
         ValueExpr::Float(v) => RuntimeVal::Float(*v),
         ValueExpr::Bool(b) => RuntimeVal::Bool(*b),
+        ValueExpr::Null => RuntimeVal::Null,
     }
 }
 
@@ -700,9 +742,16 @@ fn compare_values(left: &RuntimeVal<'_>, right: &RuntimeVal<'_>, op: CompOp) -> 
         return if matched { TriBool::True } else { TriBool::False };
     }
 
-    // Numeric comparison when either side is an Int/Float literal (or both props parse as numbers for ordering).
+    // Numeric comparison when either side is an Int/Float literal, OR when comparing two
+    // property values with an ordering operator and both parse cleanly as numbers.
+    let both_props_numeric_order = matches!(left, RuntimeVal::Prop(_))
+        && matches!(right, RuntimeVal::Prop(_))
+        && matches!(op, CompOp::Lt | CompOp::Le | CompOp::Gt | CompOp::Ge)
+        && to_f64(left).is_some()
+        && to_f64(right).is_some();
     let numeric_targeted = matches!(left, RuntimeVal::Int(_) | RuntimeVal::Float(_))
-        || matches!(right, RuntimeVal::Int(_) | RuntimeVal::Float(_));
+        || matches!(right, RuntimeVal::Int(_) | RuntimeVal::Float(_))
+        || both_props_numeric_order;
     if numeric_targeted {
         let ord = match (to_int(left), to_int(right)) {
             (Some(li), Some(ri)) => Some(li.cmp(&ri)),
@@ -848,5 +897,31 @@ mod tests {
         assert!(Sql92Expr::parse("a BETWEEN 1 OR 2").is_err());
         assert!(Sql92Expr::parse("a = 1 GARBAGE").is_err());
         assert!(Sql92Expr::parse("a IS 123").is_err());
+    }
+
+    #[test]
+    fn sql92_bounds_depth_and_handles_numeric_props_and_null_literal() {
+        // 1) Deeply nested expression must fail fast rather than overflowing the stack.
+        let deep = format!("{}a = 1{}", "(".repeat(200), ")".repeat(200));
+        assert!(
+            Sql92Expr::parse(&deep).is_err(),
+            "excessive SQL92 nesting depth must return Err"
+        );
+
+        // 2) Two-property numeric ordering: "10" > "2" must evaluate true numerically.
+        let mut props = BTreeMap::new();
+        props.insert("a".into(), "10".into());
+        props.insert("b".into(), "2".into());
+        let cmp = Sql92Expr::parse("a > b").unwrap();
+        assert!(
+            cmp.evaluate(&props),
+            "two numeric properties '10' > '2' must compare numerically"
+        );
+
+        // 3) NULL literal in value position parses cleanly and obeys 3-valued logic.
+        let null_is_null = Sql92Expr::parse("NULL IS NULL").unwrap();
+        assert!(null_is_null.evaluate(&props));
+        let eq_null = Sql92Expr::parse("a = NULL").unwrap();
+        assert!(!eq_null.evaluate(&props));
     }
 }

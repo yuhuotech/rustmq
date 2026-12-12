@@ -60,12 +60,17 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         });
     }
 
-    let mut payload = vec![0u8; size as usize];
-    if let Err(e) = reader.read_exact(&mut payload).await {
-        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+    let target_len = size as usize;
+    let mut payload = Vec::with_capacity(target_len.min(64 * 1024));
+    if target_len > 0 {
+        reader
+            .take(target_len as u64)
+            .read_to_end(&mut payload)
+            .await
+            .map_err(FrameReadError::Io)?;
+        if payload.len() < target_len {
             return Err(FrameReadError::UnexpectedEof);
         }
-        return Err(FrameReadError::Io(e));
     }
 
     Ok(Some(Bytes::from(payload)))

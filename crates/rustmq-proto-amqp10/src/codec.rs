@@ -173,9 +173,15 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     }
 
     let remaining = (size as usize) - MIN_FRAME_HEADER_LEN;
-    let mut payload = vec![0u8; remaining];
+    let mut payload = Vec::with_capacity(remaining.min(64 * 1024));
     if remaining > 0 {
-        reader.read_exact(&mut payload).await?;
+        reader.take(remaining as u64).read_to_end(&mut payload).await?;
+        if payload.len() < remaining {
+            return Err(RustMqError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated AMQP 1.0 frame payload",
+            )));
+        }
     }
     let ext_len = header_len - MIN_FRAME_HEADER_LEN;
     let body = Bytes::from(payload).slice(ext_len..);
@@ -684,18 +690,32 @@ fn encode_array_element(ctor: u8, val: &Value, out: &mut BytesMut) -> Result<()>
     Ok(())
 }
 
+const MAX_DECODE_NODES: usize = 65_536;
+
 /// Decode a single AMQP 1.0 `Value` from `input`, advancing `input` past the consumed bytes.
 pub fn decode_value(input: &mut &[u8]) -> Result<Value> {
-    decode_value_depth(input, 0)
+    let mut budget = MAX_DECODE_NODES;
+    decode_value_depth(input, 0, &mut budget)
 }
 
 /// Decode all concatenated AMQP 1.0 `Value`s from a slice (e.g., Message sections).
 pub fn decode_all_values(mut input: &[u8]) -> Result<Vec<Value>> {
+    let mut budget = MAX_DECODE_NODES;
     let mut values = Vec::new();
     while !input.is_empty() {
-        values.push(decode_value(&mut input)?);
+        values.push(decode_value_depth(&mut input, 0, &mut budget)?);
     }
     Ok(values)
+}
+
+fn consume_node(budget: &mut usize) -> Result<()> {
+    if *budget == 0 {
+        return Err(RustMqError::Protocol(format!(
+            "AMQP 1.0 decoded value exceeds maximum node budget ({MAX_DECODE_NODES})"
+        )));
+    }
+    *budget -= 1;
+    Ok(())
 }
 
 fn take_bytes<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
@@ -731,19 +751,20 @@ fn take_u64(input: &mut &[u8]) -> Result<u64> {
     ]))
 }
 
-fn decode_value_depth(input: &mut &[u8], depth: usize) -> Result<Value> {
+fn decode_value_depth(input: &mut &[u8], depth: usize, budget: &mut usize) -> Result<Value> {
     if depth >= MAX_DECODE_DEPTH {
         return Err(RustMqError::Protocol(
             "AMQP 1.0 value exceeds maximum nesting depth".into(),
         ));
     }
+    consume_node(budget)?;
     let code = take_u8(input)?;
     if code == 0x00 {
-        let descriptor = decode_value_depth(input, depth + 1)?;
-        let described = decode_value_depth(input, depth + 1)?;
+        let descriptor = decode_value_depth(input, depth + 1, budget)?;
+        let described = decode_value_depth(input, depth + 1, budget)?;
         return Ok(Value::Described(Box::new(descriptor), Box::new(described)));
     }
-    decode_body_for_code(code, input, depth)
+    decode_body_for_code(code, input, depth, budget)
 }
 
 #[derive(Debug, Clone)]
@@ -752,33 +773,54 @@ enum ArrayCtor {
     Described(Value, Box<ArrayCtor>),
 }
 
-fn decode_array_ctor(input: &mut &[u8], depth: usize) -> Result<ArrayCtor> {
+impl ArrayCtor {
+    fn is_zero_width(&self) -> bool {
+        match self {
+            Self::Primitive(code) => matches!(code, 0x40..=0x45),
+            Self::Described(_, inner) => inner.is_zero_width(),
+        }
+    }
+}
+
+fn decode_array_ctor(input: &mut &[u8], depth: usize, budget: &mut usize) -> Result<ArrayCtor> {
     if depth >= MAX_DECODE_DEPTH {
         return Err(RustMqError::Protocol(
             "AMQP 1.0 array constructor exceeds maximum nesting depth".into(),
         ));
     }
+    consume_node(budget)?;
     let code = take_u8(input)?;
     if code == 0x00 {
-        let desc = decode_value_depth(input, depth + 1)?;
-        let inner = decode_array_ctor(input, depth + 1)?;
+        let desc = decode_value_depth(input, depth + 1, budget)?;
+        let inner = decode_array_ctor(input, depth + 1, budget)?;
         Ok(ArrayCtor::Described(desc, Box::new(inner)))
     } else {
         Ok(ArrayCtor::Primitive(code))
     }
 }
 
-fn decode_array_element(ctor: &ArrayCtor, input: &mut &[u8], depth: usize) -> Result<Value> {
+fn decode_array_element(
+    ctor: &ArrayCtor,
+    input: &mut &[u8],
+    depth: usize,
+    budget: &mut usize,
+) -> Result<Value> {
+    consume_node(budget)?;
     match ctor {
-        ArrayCtor::Primitive(code) => decode_body_for_code(*code, input, depth),
+        ArrayCtor::Primitive(code) => decode_body_for_code(*code, input, depth, budget),
         ArrayCtor::Described(desc, inner) => {
-            let val = decode_array_element(inner, input, depth + 1)?;
+            let val = decode_array_element(inner, input, depth + 1, budget)?;
             Ok(Value::Described(Box::new(desc.clone()), Box::new(val)))
         }
     }
 }
 
-fn decode_body_for_code(code: u8, input: &mut &[u8], depth: usize) -> Result<Value> {
+fn decode_body_for_code(
+    code: u8,
+    input: &mut &[u8],
+    depth: usize,
+    budget: &mut usize,
+) -> Result<Value> {
     match code {
         // Fixed 0-byte
         0x40 => Ok(Value::Null),
@@ -892,7 +934,7 @@ fn decode_body_for_code(code: u8, input: &mut &[u8], depth: usize) -> Result<Val
             }
             let count = usize::from(take_u8(input)?);
             let mut sub = take_bytes(input, size - 1)?;
-            decode_list_items(&mut sub, count, depth + 1)
+            decode_list_items(&mut sub, count, depth + 1, budget)
         }
         0xd0 => {
             let size = take_u32(input)? as usize;
@@ -901,7 +943,7 @@ fn decode_body_for_code(code: u8, input: &mut &[u8], depth: usize) -> Result<Val
             }
             let count = take_u32(input)? as usize;
             let mut sub = take_bytes(input, size - 4)?;
-            decode_list_items(&mut sub, count, depth + 1)
+            decode_list_items(&mut sub, count, depth + 1, budget)
         }
 
         // Compound: Map
@@ -912,7 +954,7 @@ fn decode_body_for_code(code: u8, input: &mut &[u8], depth: usize) -> Result<Val
             }
             let count = usize::from(take_u8(input)?);
             let mut sub = take_bytes(input, size - 1)?;
-            decode_map_entries(&mut sub, count, depth + 1)
+            decode_map_entries(&mut sub, count, depth + 1, budget)
         }
         0xd1 => {
             let size = take_u32(input)? as usize;
@@ -921,7 +963,7 @@ fn decode_body_for_code(code: u8, input: &mut &[u8], depth: usize) -> Result<Val
             }
             let count = take_u32(input)? as usize;
             let mut sub = take_bytes(input, size - 4)?;
-            decode_map_entries(&mut sub, count, depth + 1)
+            decode_map_entries(&mut sub, count, depth + 1, budget)
         }
 
         // Array
@@ -932,7 +974,7 @@ fn decode_body_for_code(code: u8, input: &mut &[u8], depth: usize) -> Result<Val
             }
             let count = usize::from(take_u8(input)?);
             let mut sub = take_bytes(input, size - 1)?;
-            decode_array_items(&mut sub, count, depth + 1)
+            decode_array_items(&mut sub, count, depth + 1, budget)
         }
         0xf0 => {
             let size = take_u32(input)? as usize;
@@ -941,7 +983,7 @@ fn decode_body_for_code(code: u8, input: &mut &[u8], depth: usize) -> Result<Val
             }
             let count = take_u32(input)? as usize;
             let mut sub = take_bytes(input, size - 4)?;
-            decode_array_items(&mut sub, count, depth + 1)
+            decode_array_items(&mut sub, count, depth + 1, budget)
         }
 
         other => Err(RustMqError::Protocol(format!(
@@ -950,52 +992,64 @@ fn decode_body_for_code(code: u8, input: &mut &[u8], depth: usize) -> Result<Val
     }
 }
 
-fn decode_list_items(sub: &mut &[u8], count: usize, depth: usize) -> Result<Value> {
-    if count > sub.len() {
+fn decode_list_items(
+    sub: &mut &[u8],
+    count: usize,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<Value> {
+    if count > sub.len() || count > *budget {
         return Err(RustMqError::Protocol(format!(
-            "AMQP 1.0 list count {count} exceeds remaining {} bytes",
+            "AMQP 1.0 list count {count} exceeds remaining {} bytes or decode budget",
             sub.len()
         )));
     }
     let mut items = Vec::with_capacity(count);
     for _ in 0..count {
-        items.push(decode_value_depth(sub, depth)?);
+        items.push(decode_value_depth(sub, depth, budget)?);
     }
     Ok(Value::List(items))
 }
 
-fn decode_map_entries(sub: &mut &[u8], count: usize, depth: usize) -> Result<Value> {
+fn decode_map_entries(
+    sub: &mut &[u8],
+    count: usize,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<Value> {
     if !count.is_multiple_of(2) {
         return Err(RustMqError::Protocol(format!(
             "AMQP 1.0 map count {count} is odd"
         )));
     }
-    if count > sub.len() {
+    if count > sub.len() || count > *budget {
         return Err(RustMqError::Protocol(format!(
-            "AMQP 1.0 map count {count} exceeds remaining {} bytes",
+            "AMQP 1.0 map count {count} exceeds remaining {} bytes or decode budget",
             sub.len()
         )));
     }
     let pair_count = count / 2;
     let mut entries = Vec::with_capacity(pair_count);
     for _ in 0..pair_count {
-        let k = decode_value_depth(sub, depth)?;
-        let v = decode_value_depth(sub, depth)?;
+        let k = decode_value_depth(sub, depth, budget)?;
+        let v = decode_value_depth(sub, depth, budget)?;
         entries.push((k, v));
     }
     Ok(Value::Map(entries))
 }
 
-fn decode_array_items(sub: &mut &[u8], count: usize, depth: usize) -> Result<Value> {
-    const MAX_ZERO_WIDTH_ARRAY_LEN: usize = 65_536;
-    let ctor = decode_array_ctor(sub, depth)?;
-    let is_zero_width = matches!(
-        ctor,
-        ArrayCtor::Primitive(0x40..=0x45)
-    );
-    if is_zero_width && count > MAX_ZERO_WIDTH_ARRAY_LEN {
+fn decode_array_items(
+    sub: &mut &[u8],
+    count: usize,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<Value> {
+    let ctor = decode_array_ctor(sub, depth, budget)?;
+    let is_zero_width = ctor.is_zero_width();
+    if count > *budget {
         return Err(RustMqError::Protocol(format!(
-            "AMQP 1.0 zero-width array count {count} exceeds limit {MAX_ZERO_WIDTH_ARRAY_LEN}"
+            "AMQP 1.0 array count {count} exceeds remaining decode budget ({})",
+            *budget
         )));
     }
     if !is_zero_width && count > sub.len() {
@@ -1006,7 +1060,39 @@ fn decode_array_items(sub: &mut &[u8], count: usize, depth: usize) -> Result<Val
     }
     let mut items = Vec::with_capacity(count);
     for _ in 0..count {
-        items.push(decode_array_element(&ctor, sub, depth)?);
+        items.push(decode_array_element(&ctor, sub, depth, budget)?);
     }
     Ok(Value::Array(items))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Value, decode_value};
+
+    #[test]
+    fn decode_handles_described_zero_width_array_and_blocks_amplification_bomb() {
+        // Valid small described zero-width array: array8(size=4, count=3, ctor=0x00 0x44 0x40)
+        let small: &[u8] = &[0xe0, 0x04, 0x03, 0x00, 0x44, 0x40];
+        let mut cur = small;
+        let val = decode_value(&mut cur).expect("valid described zero-width array must decode");
+        assert!(matches!(val, Value::Array(ref items) if items.len() == 3));
+
+        // Amplification bomb: list of 16 zero-width arrays each claiming 10,000 elements -> 160,000 nodes
+        // in ~160 bytes! Must be rejected by total decoded node budget.
+        let mut bomb = vec![0xd0, 0, 0, 0, 0, 0, 0, 0, 16]; // list32, count=16
+        for _ in 0..16 {
+            // array32: size=5, count=10_000, ctor=0x40 (Null)
+            bomb.push(0xf0);
+            bomb.extend_from_slice(&5u32.to_be_bytes());
+            bomb.extend_from_slice(&10_000u32.to_be_bytes());
+            bomb.push(0x40);
+        }
+        let body_size = (bomb.len() - 5) as u32;
+        bomb[1..5].copy_from_slice(&body_size.to_be_bytes());
+        let mut bomb_cur = bomb.as_slice();
+        assert!(
+            decode_value(&mut bomb_cur).is_err(),
+            "AMQP 1.0 zero-width array amplification bomb must be rejected by node budget"
+        );
+    }
 }

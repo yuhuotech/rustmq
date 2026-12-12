@@ -173,10 +173,13 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+const MAX_REGEX_LEN: usize = 4096;
+const MAX_REGEX_DEPTH: usize = 64;
+
 /// Regex matcher for RabbitMQ permissions (`configure`/`write`/`read`) and policy patterns.
 ///
-/// Supports `^`, `$`, `.`, `*`, `+`, `?`, `|`, `(...)`, `[abc]`/`[^a-z]`, `\d`, `\w`, `\s`,
-/// and backslash escapes, following unanchored search semantics (matching Erlang `re:run`).
+/// Supports `^`, `$`, `.`, `*`, `+`, `?`, lazy quantifiers, `|`, `(...)`, `[abc]`/`[^a-z]`/`[\d\w\s]`,
+/// `\d`, `\w`, `\s`, and backslash escapes, following unanchored search semantics (matching Erlang `re:run`).
 pub fn regex_is_match(pattern: &str, text: &str) -> bool {
     if pattern.is_empty() {
         return false;
@@ -192,13 +195,9 @@ pub fn regex_is_match(pattern: &str, text: &str) -> bool {
         return false;
     };
     let chars: Vec<char> = text.chars().collect();
+    let mut memo = std::collections::HashMap::new();
     for start in 0..=chars.len() {
-        let mut memo = std::collections::HashSet::new();
-        if match_expr(&expr, &chars, start, &mut memo)
-            .into_iter()
-            .next()
-            .is_some()
-        {
+        if !match_expr(&expr, &chars, start, &mut memo).is_empty() {
             return true;
         }
     }
@@ -221,7 +220,7 @@ pub fn regex_is_full_match(pattern: &str, text: &str) -> bool {
         return false;
     };
     let chars: Vec<char> = text.chars().collect();
-    let mut memo = std::collections::HashSet::new();
+    let mut memo = std::collections::HashMap::new();
     match_expr(&expr, &chars, 0, &mut memo).contains(&chars.len())
 }
 
@@ -253,23 +252,32 @@ enum Atom {
 enum ClassItem {
     Single(char),
     Range(char, char),
+    Digit,
+    Word,
+    Space,
 }
 
 fn parse_regex(pattern: &str) -> Result<RegexExpr, ()> {
+    if pattern.len() > MAX_REGEX_LEN {
+        return Err(());
+    }
     let chars: Vec<char> = pattern.chars().collect();
     let mut pos = 0;
-    let expr = parse_alt(&chars, &mut pos)?;
+    let expr = parse_alt(&chars, &mut pos, 0)?;
     if pos != chars.len() {
         return Err(());
     }
     Ok(expr)
 }
 
-fn parse_alt(chars: &[char], pos: &mut usize) -> Result<RegexExpr, ()> {
-    let mut branches = vec![parse_seq(chars, pos)?];
+fn parse_alt(chars: &[char], pos: &mut usize, depth: usize) -> Result<RegexExpr, ()> {
+    if depth > MAX_REGEX_DEPTH {
+        return Err(());
+    }
+    let mut branches = vec![parse_seq(chars, pos, depth)?];
     while *pos < chars.len() && chars[*pos] == '|' {
         *pos += 1;
-        branches.push(parse_seq(chars, pos)?);
+        branches.push(parse_seq(chars, pos, depth)?);
     }
     if branches.len() == 1 {
         Ok(branches.remove(0))
@@ -278,18 +286,21 @@ fn parse_alt(chars: &[char], pos: &mut usize) -> Result<RegexExpr, ()> {
     }
 }
 
-fn parse_seq(chars: &[char], pos: &mut usize) -> Result<RegexExpr, ()> {
+fn parse_seq(chars: &[char], pos: &mut usize, depth: usize) -> Result<RegexExpr, ()> {
     let mut items = Vec::new();
     while *pos < chars.len() {
         let ch = chars[*pos];
         if ch == '|' || ch == ')' {
             break;
         }
-        let mut atom = parse_atom(chars, pos)?;
+        let mut atom = parse_atom(chars, pos, depth)?;
         if *pos < chars.len() {
             match chars[*pos] {
                 '*' => {
                     *pos += 1;
+                    if *pos < chars.len() && chars[*pos] == '?' {
+                        *pos += 1;
+                    }
                     atom = RegexExpr::Repeat {
                         inner: Box::new(atom),
                         min: 0,
@@ -298,6 +309,9 @@ fn parse_seq(chars: &[char], pos: &mut usize) -> Result<RegexExpr, ()> {
                 }
                 '+' => {
                     *pos += 1;
+                    if *pos < chars.len() && chars[*pos] == '?' {
+                        *pos += 1;
+                    }
                     atom = RegexExpr::Repeat {
                         inner: Box::new(atom),
                         min: 1,
@@ -306,6 +320,9 @@ fn parse_seq(chars: &[char], pos: &mut usize) -> Result<RegexExpr, ()> {
                 }
                 '?' => {
                     *pos += 1;
+                    if *pos < chars.len() && chars[*pos] == '?' {
+                        *pos += 1;
+                    }
                     atom = RegexExpr::Repeat {
                         inner: Box::new(atom),
                         min: 0,
@@ -324,7 +341,7 @@ fn parse_seq(chars: &[char], pos: &mut usize) -> Result<RegexExpr, ()> {
     }
 }
 
-fn parse_atom(chars: &[char], pos: &mut usize) -> Result<RegexExpr, ()> {
+fn parse_atom(chars: &[char], pos: &mut usize, depth: usize) -> Result<RegexExpr, ()> {
     let ch = chars[*pos];
     *pos += 1;
     match ch {
@@ -345,11 +362,14 @@ fn parse_atom(chars: &[char], pos: &mut usize) -> Result<RegexExpr, ()> {
             }
         }
         '(' => {
+            if depth + 1 > MAX_REGEX_DEPTH {
+                return Err(());
+            }
             // Skip optional non-capturing prefix `(?:`
             if *pos + 1 < chars.len() && chars[*pos] == '?' && chars[*pos + 1] == ':' {
                 *pos += 2;
             }
-            let inner = parse_alt(chars, pos)?;
+            let inner = parse_alt(chars, pos, depth + 1)?;
             if *pos >= chars.len() || chars[*pos] != ')' {
                 return Err(());
             }
@@ -370,35 +390,43 @@ fn parse_class(chars: &[char], pos: &mut usize) -> Result<RegexExpr, ()> {
     };
     let mut items = Vec::new();
     while *pos < chars.len() && chars[*pos] != ']' {
-        let c1 = if chars[*pos] == '\\' {
+        if chars[*pos] == '\\' {
             *pos += 1;
             if *pos >= chars.len() {
                 return Err(());
             }
-            let c = chars[*pos];
+            let esc = chars[*pos];
             *pos += 1;
-            c
-        } else {
-            let c = chars[*pos];
-            *pos += 1;
-            c
-        };
-
+            match esc {
+                'd' => {
+                    items.push(ClassItem::Digit);
+                    continue;
+                }
+                'w' => {
+                    items.push(ClassItem::Word);
+                    continue;
+                }
+                's' => {
+                    items.push(ClassItem::Space);
+                    continue;
+                }
+                c1 => {
+                    if *pos + 1 < chars.len() && chars[*pos] == '-' && chars[*pos + 1] != ']' {
+                        *pos += 1;
+                        let c2 = parse_class_char(chars, pos)?;
+                        items.push(ClassItem::Range(c1, c2));
+                    } else {
+                        items.push(ClassItem::Single(c1));
+                    }
+                    continue;
+                }
+            }
+        }
+        let c1 = chars[*pos];
+        *pos += 1;
         if *pos + 1 < chars.len() && chars[*pos] == '-' && chars[*pos + 1] != ']' {
             *pos += 1;
-            let c2 = if chars[*pos] == '\\' {
-                *pos += 1;
-                if *pos >= chars.len() {
-                    return Err(());
-                }
-                let c = chars[*pos];
-                *pos += 1;
-                c
-            } else {
-                let c = chars[*pos];
-                *pos += 1;
-                c
-            };
+            let c2 = parse_class_char(chars, pos)?;
             items.push(ClassItem::Range(c1, c2));
         } else {
             items.push(ClassItem::Single(c1));
@@ -411,13 +439,33 @@ fn parse_class(chars: &[char], pos: &mut usize) -> Result<RegexExpr, ()> {
     Ok(RegexExpr::Atom(Atom::Class { negated, items }))
 }
 
+fn parse_class_char(chars: &[char], pos: &mut usize) -> Result<char, ()> {
+    if *pos >= chars.len() {
+        return Err(());
+    }
+    if chars[*pos] == '\\' {
+        *pos += 1;
+        if *pos >= chars.len() {
+            return Err(());
+        }
+    }
+    let c = chars[*pos];
+    *pos += 1;
+    Ok(c)
+}
+
 fn match_expr(
     expr: &RegexExpr,
     chars: &[char],
     pos: usize,
-    _memo: &mut std::collections::HashSet<(usize, usize)>,
+    memo: &mut std::collections::HashMap<(usize, usize), Vec<usize>>,
 ) -> Vec<usize> {
-    match expr {
+    let key = (std::ptr::from_ref(expr).addr(), pos);
+    if let Some(cached) = memo.get(&key) {
+        return cached.clone();
+    }
+
+    let result = match expr {
         RegexExpr::Atom(atom) => match atom {
             Atom::StartAnchor => {
                 if pos == 0 {
@@ -435,25 +483,29 @@ fn match_expr(
             }
             _ => {
                 if pos >= chars.len() {
-                    return Vec::new();
+                    Vec::new()
+                } else {
+                    let c = chars[pos];
+                    let ok = match atom {
+                        Atom::Any => c != '\n',
+                        Atom::Literal(expected) => c == *expected,
+                        Atom::Digit => c.is_ascii_digit(),
+                        Atom::Word => c.is_ascii_alphanumeric() || c == '_',
+                        Atom::Space => c.is_whitespace(),
+                        Atom::Class { negated, items } => {
+                            let matched = items.iter().any(|item| match item {
+                                ClassItem::Single(x) => c == *x,
+                                ClassItem::Range(lo, hi) => c >= *lo && c <= *hi,
+                                ClassItem::Digit => c.is_ascii_digit(),
+                                ClassItem::Word => c.is_ascii_alphanumeric() || c == '_',
+                                ClassItem::Space => c.is_whitespace(),
+                            });
+                            if *negated { !matched } else { matched }
+                        }
+                        Atom::StartAnchor | Atom::EndAnchor => unreachable!(),
+                    };
+                    if ok { vec![pos + 1] } else { Vec::new() }
                 }
-                let c = chars[pos];
-                let ok = match atom {
-                    Atom::Any => c != '\n',
-                    Atom::Literal(expected) => c == *expected,
-                    Atom::Digit => c.is_ascii_digit(),
-                    Atom::Word => c.is_ascii_alphanumeric() || c == '_',
-                    Atom::Space => c.is_whitespace(),
-                    Atom::Class { negated, items } => {
-                        let matched = items.iter().any(|item| match item {
-                            ClassItem::Single(x) => c == *x,
-                            ClassItem::Range(lo, hi) => c >= *lo && c <= *hi,
-                        });
-                        if *negated { !matched } else { matched }
-                    }
-                    Atom::StartAnchor | Atom::EndAnchor => unreachable!(),
-                };
-                if ok { vec![pos + 1] } else { Vec::new() }
             }
         },
         RegexExpr::Seq(seq) => {
@@ -461,7 +513,7 @@ fn match_expr(
             for item in seq {
                 let mut next = Vec::new();
                 for p in positions {
-                    for np in match_expr(item, chars, p, _memo) {
+                    for np in match_expr(item, chars, p, memo) {
                         if !next.contains(&np) {
                             next.push(np);
                         }
@@ -477,7 +529,7 @@ fn match_expr(
         RegexExpr::Alt(branches) => {
             let mut out = Vec::new();
             for b in branches {
-                for np in match_expr(b, chars, pos, _memo) {
+                for np in match_expr(b, chars, pos, memo) {
                     if !out.contains(&np) {
                         out.push(np);
                     }
@@ -499,15 +551,21 @@ fn match_expr(
                     break;
                 }
                 let mut next = Vec::new();
-                for p in &frontier {
-                    for np in match_expr(inner, chars, *p, _memo) {
-                        // Guard against zero-length infinite loops.
-                        if np != *p && !next.contains(&np) {
+                let mut zero_len_hit = false;
+                for &p in &frontier {
+                    for np in match_expr(inner, chars, p, memo) {
+                        if np == p {
+                            zero_len_hit = true;
+                            if count + 1 >= *min && !results.contains(&p) {
+                                results.push(p);
+                            }
+                        } else if !next.contains(&np) {
                             next.push(np);
                         }
                     }
                 }
                 if next.is_empty() {
+                    let _ = zero_len_hit;
                     break;
                 }
                 count += 1;
@@ -522,7 +580,10 @@ fn match_expr(
             }
             results
         }
-    }
+    };
+
+    memo.insert(key, result.clone());
+    result
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -883,5 +944,28 @@ mod tests {
         assert!(!regex_is_match("^amq\\.gen-.*", "orders"));
         assert!(regex_is_match("^(orders|payments)\\.[a-z0-9]+$", "orders.v1"));
         assert!(!regex_is_match("^(orders|payments)\\.[a-z0-9]+$", "shipping.v1"));
+    }
+
+    #[test]
+    fn regex_engine_resists_redos_depth_and_supports_class_escapes_lazy_and_nullable() {
+        // 1) Character-class escapes, lazy quantifiers, and nullable '+' repeat.
+        assert!(regex_is_match(r"^[\d]+$", "12345"));
+        assert!(!regex_is_match(r"^[\d]+$", "ddd"));
+        assert!(regex_is_match(r"^a.*?b$", "axxxb"));
+        assert!(regex_is_match(r"^(a?)+b$", "b"));
+
+        // 2) Deeply nested groups must fail safely (return false) without stack overflow.
+        let deep = format!("{}a{}", "(".repeat(200), ")".repeat(200));
+        assert!(!regex_is_match(&deep, "a"));
+
+        // 3) Catastrophic ReDoS pattern must complete in polynomial time (< 200ms).
+        let start = std::time::Instant::now();
+        let evil_input = format!("{}c", "a".repeat(28));
+        assert!(!regex_is_match("^(a+)+b$", &evil_input));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "ReDoS pattern took {:?}",
+            start.elapsed()
+        );
     }
 }

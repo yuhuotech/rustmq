@@ -252,7 +252,7 @@ impl MessageExt {
         let prepared_transaction_offset = read_i64(slice, &mut cur)?;
 
         let body_len = read_i32(slice, &mut cur)?;
-        if body_len < 0 || cur + (body_len as usize) > total_usize {
+        if body_len < 0 || cur.checked_add(body_len as usize).is_none_or(|end| end > total_usize) {
             return Err(RustMqError::Protocol(format!(
                 "invalid MessageExt bodyLength: {body_len}"
             )));
@@ -260,12 +260,28 @@ impl MessageExt {
         let body = Bytes::copy_from_slice(&slice[cur..cur + (body_len as usize)]);
         cur += body_len as usize;
 
+        if body_crc != 0 {
+            let computed = crc32(&body) as i32;
+            if computed != body_crc {
+                return Err(RustMqError::StorageCorrupt(format!(
+                    "MessageExt bodyCRC mismatch: expected 0x{:08X}, computed 0x{:08X}",
+                    body_crc as u32, computed as u32
+                )));
+            }
+        }
+
         let topic_len = if is_v2 {
-            read_i16(slice, &mut cur)? as usize
+            let raw = read_i16(slice, &mut cur)?;
+            if raw < 0 {
+                return Err(RustMqError::Protocol(format!(
+                    "invalid MessageExt V2 topicLength: {raw}"
+                )));
+            }
+            raw as usize
         } else {
             read_u8(slice, &mut cur)? as usize
         };
-        if cur + topic_len > total_usize {
+        if cur.checked_add(topic_len).is_none_or(|end| end > total_usize) {
             return Err(RustMqError::Protocol(format!(
                 "invalid MessageExt topicLength: {topic_len}"
             )));
@@ -439,11 +455,21 @@ pub fn compress_zlib(data: &[u8]) -> Result<Vec<u8>> {
     Ok(encoder.finish()?)
 }
 
-/// Decompresses zlib bytes (matching Java `java.util.zip.Inflater`).
+/// Maximum allowed decompressed zlib payload size (64 MiB) to guard against decompression bombs.
+const MAX_ZLIB_DECOMPRESS_BYTES: usize = 64 * 1024 * 1024;
+
+/// Decompresses zlib bytes (matching Java `java.util.zip.Inflater`) with a hard output cap.
 pub fn decompress_zlib(data: &[u8]) -> Result<Vec<u8>> {
-    let mut decoder = ZlibDecoder::new(data);
+    let decoder = ZlibDecoder::new(data);
+    let mut limited = decoder.take((MAX_ZLIB_DECOMPRESS_BYTES + 1) as u64);
     let mut out = Vec::new();
-    decoder.read_to_end(&mut out)?;
+    limited.read_to_end(&mut out)?;
+    if out.len() > MAX_ZLIB_DECOMPRESS_BYTES {
+        return Err(RustMqError::RecordTooLarge {
+            size: out.len(),
+            max_size: MAX_ZLIB_DECOMPRESS_BYTES,
+        });
+    }
     Ok(out)
 }
 
@@ -724,5 +750,57 @@ mod tests {
         assert_eq!(decoded[1].flag, 1);
         assert_eq!(decoded[1].body, Bytes::from_static(b"msg-2-longer"));
         assert_eq!(decoded[1].properties.get("TAGS").map(String::as_str), Some("T2"));
+    }
+
+    #[test]
+    fn decode_rejects_negative_v2_topic_len_bad_crc_and_zlib_bomb() {
+        // 1) Crafted V2 MessageExt with negative i16 topic_len (-1) must return Err, never panic.
+        let addr: SocketAddr = "127.0.0.1:10911".parse().unwrap();
+        let mut props = BTreeMap::new();
+        props.insert("k".into(), "v".into());
+        let msg = MessageExt {
+            topic: "t".into(),
+            queue_id: 0,
+            flag: 0,
+            queue_offset: 0,
+            physical_offset: 0,
+            sys_flag: 0,
+            born_timestamp: 1000,
+            born_host: addr,
+            store_timestamp: 1000,
+            store_host: addr,
+            reconsume_times: 0,
+            prepared_transaction_offset: 0,
+            body: Bytes::from_static(b"ok"),
+            body_crc: 0,
+            properties: props,
+        };
+        let mut wire = msg.encode().unwrap().to_vec();
+        // Flip magic code to V2 and overwrite topic_len bytes with 0xFF 0xFF (-1i16).
+        wire[4..8].copy_from_slice(&super::MESSAGE_MAGIC_CODE_V2.to_be_bytes());
+        let body_pos = wire.windows(2).position(|w| w == b"ok").unwrap();
+        let topic_len_pos = body_pos + 2;
+        wire[topic_len_pos] = 0xFF;
+        wire[topic_len_pos + 1] = 0xFF;
+        assert!(
+            MessageExt::decode(&wire).is_err(),
+            "negative V2 topic_len must return Err without panic"
+        );
+
+        // 2) Corrupted body_crc must be rejected when body_crc != 0.
+        let mut corrupted = msg.encode().unwrap().to_vec();
+        corrupted[8] ^= 0xFF; // flip byte in bodyCRC
+        assert!(
+            MessageExt::decode(&corrupted).is_err(),
+            "corrupted bodyCRC must fail verification on decode"
+        );
+
+        // 3) Zlib decompression bomb exceeding 64 MiB must be rejected.
+        let zeros = vec![0u8; 65 * 1024 * 1024];
+        let bomb = compress_zlib(&zeros).unwrap();
+        assert!(
+            decompress_zlib(&bomb).is_err(),
+            "zlib bomb > 64 MiB must be rejected"
+        );
     }
 }

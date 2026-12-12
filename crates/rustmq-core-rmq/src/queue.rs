@@ -431,16 +431,15 @@ pub fn prepare_dead_letter_properties(
     // were automatic (`expired`, `maxlen`, or `delivery_limit`), drop the message to prevent an infinite cycle.
     let is_auto = matches!(reason, "expired" | "maxlen" | "delivery_limit");
     if is_auto {
-        let mut all_auto_so_far = true;
         for entry in &existing_deaths {
             if let FieldValue::FieldTable(tbl) = entry {
                 let prev_q = tbl.get("queue").and_then(FieldValue::as_str);
                 let prev_r = tbl.get("reason").and_then(FieldValue::as_str);
-                if prev_q == Some(source_queue) && all_auto_so_far {
-                    return None;
-                }
                 if !matches!(prev_r, Some("expired" | "maxlen" | "delivery_limit")) {
-                    all_auto_so_far = false;
+                    break;
+                }
+                if prev_q == Some(source_queue) {
+                    return None;
                 }
             }
         }
@@ -476,7 +475,10 @@ pub fn prepare_dead_letter_properties(
     }
 
     let mut death_entry = FieldTable::new();
-    death_entry.insert("count".into(), FieldValue::LongLongInt(prev_count + 1));
+    death_entry.insert(
+        "count".into(),
+        FieldValue::LongLongInt(prev_count.saturating_add(1)),
+    );
     death_entry.insert(
         "exchange".into(),
         FieldValue::LongString(original_exchange.to_owned()),
@@ -522,4 +524,45 @@ pub fn prepare_dead_letter_properties(
     );
 
     Some(new_props)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prepare_dead_letter_properties;
+    use crate::types::{BasicProperties, FieldTable, FieldValue};
+
+    #[test]
+    fn dlx_saturates_extreme_count_and_does_not_drop_rejected_then_expired() {
+        // 1) Crafted x-death with count = i64::MAX must saturate instead of panicking.
+        let mut death = FieldTable::new();
+        death.insert("queue".into(), FieldValue::LongString("q1".into()));
+        death.insert("reason".into(), FieldValue::LongString("rejected".into()));
+        death.insert("exchange".into(), FieldValue::LongString("ex".into()));
+        death.insert("count".into(), FieldValue::LongLongInt(i64::MAX));
+        let mut headers = FieldTable::new();
+        headers.insert(
+            "x-death".into(),
+            FieldValue::FieldArray(vec![FieldValue::FieldTable(death)]),
+        );
+        let props = BasicProperties {
+            headers: Some(headers),
+            ..Default::default()
+        };
+        let next = prepare_dead_letter_properties(&props, "q1", "ex", "rk", "rejected", 1000)
+            .expect("manual reject should not be dropped");
+        let arr = match next.headers.unwrap().get("x-death").unwrap() {
+            FieldValue::FieldArray(a) => a.clone(),
+            _ => panic!("expected x-death array"),
+        };
+        if let FieldValue::FieldTable(t) = &arr[0] {
+            assert_eq!(t.get("count").and_then(FieldValue::as_i64), Some(i64::MAX));
+        }
+
+        // 2) Previous death on q1 was manual "rejected", current death is auto "expired":
+        //    NOT an all-auto cycle, so it must NOT be dropped!
+        assert!(
+            prepare_dead_letter_properties(&props, "q1", "ex", "rk", "expired", 2000).is_some(),
+            "rejected followed by expired on same queue is not an auto-only DLX loop"
+        );
+    }
 }

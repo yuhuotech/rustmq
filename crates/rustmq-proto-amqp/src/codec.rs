@@ -1,15 +1,26 @@
 use bytes::{BufMut, Bytes, BytesMut};
 use rustmq_core_rmq::{AmqpError, BasicProperties, FieldTable, FieldValue, RmqResult};
 
+const MAX_DECODE_DEPTH: usize = 64;
+
 /// Zero-copy binary cursor for decoding AMQP 0-9-1 frames.
 pub struct WireReader<'a> {
     buf: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> WireReader<'a> {
     pub fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+        Self {
+            buf,
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    fn with_depth(buf: &'a [u8], depth: usize) -> Self {
+        Self { buf, pos: 0, depth }
     }
 
     pub fn remaining(&self) -> usize {
@@ -100,15 +111,25 @@ impl<'a> WireReader<'a> {
     }
 
     pub fn read_field_table(&mut self) -> RmqResult<FieldTable> {
+        if self.depth >= MAX_DECODE_DEPTH {
+            return Err(AmqpError::frame_error(
+                "FRAME_ERROR - field table exceeds maximum nesting depth",
+            ));
+        }
         let byte_len = self.read_u32()? as usize;
         let slice = self.take(byte_len)?;
-        decode_field_table_entries(slice)
+        decode_field_table_entries_depth(slice, self.depth + 1)
     }
 
     pub fn read_field_array(&mut self) -> RmqResult<Vec<FieldValue>> {
+        if self.depth >= MAX_DECODE_DEPTH {
+            return Err(AmqpError::frame_error(
+                "FRAME_ERROR - field array exceeds maximum nesting depth",
+            ));
+        }
         let byte_len = self.read_u32()? as usize;
         let slice = self.take(byte_len)?;
-        let mut sub = WireReader::new(slice);
+        let mut sub = WireReader::with_depth(slice, self.depth + 1);
         let mut items = Vec::new();
         while sub.remaining() > 0 {
             items.push(sub.read_field_value()?);
@@ -154,7 +175,16 @@ impl<'a> WireReader<'a> {
 /// Decode raw field-table key/value entries without a leading 4-byte byte-length prefix
 /// (used by both `read_field_table` and `AMQPLAIN` SASL response parsing).
 pub fn decode_field_table_entries(slice: &[u8]) -> RmqResult<FieldTable> {
-    let mut sub = WireReader::new(slice);
+    decode_field_table_entries_depth(slice, 0)
+}
+
+fn decode_field_table_entries_depth(slice: &[u8], depth: usize) -> RmqResult<FieldTable> {
+    if depth > MAX_DECODE_DEPTH {
+        return Err(AmqpError::frame_error(
+            "FRAME_ERROR - field table exceeds maximum nesting depth",
+        ));
+    }
+    let mut sub = WireReader::with_depth(slice, depth);
     let mut table = FieldTable::new();
     while sub.remaining() > 0 {
         let key = sub.read_short_str()?;
@@ -221,10 +251,12 @@ impl WireWriter {
     }
 
     pub fn write_short_str(&mut self, s: &str) {
-        let bytes = s.as_bytes();
-        let len = bytes.len().min(u8::MAX as usize);
+        let mut len = s.len().min(u8::MAX as usize);
+        while len > 0 && !s.is_char_boundary(len) {
+            len -= 1;
+        }
         self.buf.put_u8(len as u8);
-        self.buf.put_slice(&bytes[..len]);
+        self.buf.put_slice(&s.as_bytes()[..len]);
     }
 
     pub fn write_long_str_bytes(&mut self, bytes: &[u8]) {
@@ -348,7 +380,7 @@ pub fn pack_bits(flags: &[bool]) -> u8 {
 /// Unpack a single boolean flag at bit index `idx` (0 = LSB).
 #[inline]
 pub fn unpack_bit(byte: u8, idx: u8) -> bool {
-    (byte & (1u8 << idx)) != 0
+    idx < 8 && (byte & (1u8 << idx)) != 0
 }
 
 // =========================================================================
@@ -543,4 +575,49 @@ pub fn decode_content_header(payload: &[u8]) -> RmqResult<ContentHeader> {
         body_size,
         properties: props,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WireReader, WireWriter, unpack_bit};
+
+    #[test]
+    fn codec_guards_nesting_depth_utf8_short_str_and_unpack_bit() {
+        // 1) Deeply nested field-tables (>64) must fail with Err, never overflow stack.
+        let mut payload = Vec::new();
+        for _ in 0..80 {
+            payload.extend_from_slice(&[1, b'k', b'F', 0, 0, 0, 0]);
+        }
+        // Patch nested lengths from innermost outward.
+        let mut len = 0u32;
+        for depth in (0..80).rev() {
+            let offset = depth * 7 + 3;
+            payload[offset..offset + 4].copy_from_slice(&len.to_be_bytes());
+            len += 7;
+        }
+        let mut wrapped = Vec::with_capacity(4 + payload.len());
+        wrapped.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        wrapped.extend_from_slice(&payload);
+        let mut r = WireReader::new(&wrapped);
+        assert!(
+            r.read_field_table().is_err(),
+            "deeply nested AMQP 0-9-1 field table must be rejected"
+        );
+
+        // 2) write_short_str truncates on UTF-8 char boundary instead of slicing mid-codepoint.
+        let multi = "中".repeat(100); // 300 bytes
+        let mut w = WireWriter::with_capacity(260);
+        w.write_short_str(&multi);
+        let out = w.finish();
+        let slen = out[0] as usize;
+        assert!(slen <= 255);
+        assert!(
+            std::str::from_utf8(&out[1..1 + slen]).is_ok(),
+            "truncated short-str must remain valid UTF-8"
+        );
+
+        // 3) unpack_bit with idx >= 8 returns false without shifting overflow panic.
+        assert!(!unpack_bit(0xFF, 8));
+        assert!(!unpack_bit(0xFF, 99));
+    }
 }

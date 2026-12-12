@@ -13,6 +13,8 @@ pub const FRAME_HEARTBEAT: u8 = 8;
 pub const FRAME_END: u8 = 0xCE;
 pub const FRAME_OVERHEAD: usize = 8; // type(1) + channel(2) + size(4) + end(1)
 pub const MIN_FRAME_MAX: u32 = 4096;
+pub const HARD_FRAME_MAX: usize = 64 * 1024 * 1024;
+const INITIAL_FRAME_READ_CAP: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawFrame {
@@ -117,10 +119,15 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         ))));
     }
 
-    if frame_max > 0 && size + FRAME_OVERHEAD > frame_max as usize {
+    let effective_max = if frame_max == 0 {
+        HARD_FRAME_MAX
+    } else {
+        (frame_max as usize).min(HARD_FRAME_MAX)
+    };
+    if size.saturating_add(FRAME_OVERHEAD) > effective_max {
         return Err(FrameReadError::Protocol(AmqpError::frame_error(format!(
-            "FRAME_ERROR - frame size {} exceeds negotiated frame_max {frame_max}",
-            size + FRAME_OVERHEAD
+            "FRAME_ERROR - frame size {} exceeds negotiated frame_max {effective_max}",
+            size.saturating_add(FRAME_OVERHEAD)
         ))));
     }
 
@@ -130,18 +137,16 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         )));
     }
 
-    let mut payload = vec![0u8; size];
+    let mut payload = Vec::with_capacity(size.min(INITIAL_FRAME_READ_CAP));
     if size > 0 {
         reader
-            .read_exact(&mut payload)
+            .take(size as u64)
+            .read_to_end(&mut payload)
             .await
-            .map_err(|e| {
-                if e.kind() == io::ErrorKind::UnexpectedEof {
-                    FrameReadError::Eof
-                } else {
-                    FrameReadError::Io(e)
-                }
-            })?;
+            .map_err(FrameReadError::Io)?;
+        if payload.len() < size {
+            return Err(FrameReadError::Eof);
+        }
     }
 
     let mut end = [0u8; 1];

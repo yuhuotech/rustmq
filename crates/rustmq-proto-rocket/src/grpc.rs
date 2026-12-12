@@ -1235,7 +1235,7 @@ fn broker_err_to_status(err: BrokerError) -> ProtoStatus {
 }
 
 fn proto_duration_to_millis(d: &ProtoDuration) -> u64 {
-    let secs_ms = d.seconds.max(0) as u64 * 1000;
+    let secs_ms = (d.seconds.max(0) as u64).saturating_mul(1000);
     let nanos_ms = (d.nanos.max(0) as u64) / 1_000_000;
     secs_ms.saturating_add(nanos_ms)
 }
@@ -1255,8 +1255,8 @@ fn proto_timestamp_to_millis(ts: &ProtoTimestamp) -> i64 {
 
 fn millis_to_proto_timestamp(ms: i64) -> ProtoTimestamp {
     ProtoTimestamp {
-        seconds: ms / 1000,
-        nanos: ((ms % 1000) * 1_000_000) as i32,
+        seconds: ms.div_euclid(1000),
+        nanos: (ms.rem_euclid(1000) * 1_000_000) as i32,
     }
 }
 
@@ -1293,3 +1293,21 @@ fn is_reserved_system_property(key: &str) -> bool {
 
 /// Re-exports `Settings` for external gRPC client/test convenience.
 pub type GrpcSettings = Settings;
+
+#[cfg(test)]
+mod tests {
+    use super::{ProtoDuration, millis_to_proto_timestamp, proto_duration_to_millis};
+
+    #[test]
+    fn proto_duration_and_timestamp_handle_overflow_and_negative_values() {
+        let huge = ProtoDuration {
+            seconds: i64::MAX,
+            nanos: 999_999_999,
+        };
+        assert_eq!(proto_duration_to_millis(&huge), u64::MAX);
+
+        let neg = millis_to_proto_timestamp(-1);
+        assert_eq!(neg.seconds, -1);
+        assert_eq!(neg.nanos, 999_000_000);
+    }
+}

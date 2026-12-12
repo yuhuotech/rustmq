@@ -479,8 +479,17 @@ pub async fn read_command<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option
             "invalid RocketMQ Remoting frame length: {total_len}"
         )));
     }
-    let mut payload = vec![0u8; total_len];
-    reader.read_exact(&mut payload).await?;
+    let mut payload = Vec::with_capacity(total_len.min(64 * 1024));
+    reader
+        .take(total_len as u64)
+        .read_to_end(&mut payload)
+        .await?;
+    if payload.len() < total_len {
+        return Err(RustMqError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "truncated RocketMQ Remoting frame payload",
+        )));
+    }
     let cmd = RemotingCommand::decode_payload(&payload)?;
     Ok(Some(cmd))
 }

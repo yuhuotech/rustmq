@@ -251,7 +251,8 @@ impl std::error::Error for StompParseError {}
 /// - STOMP 1.0 performs no escaping.
 pub fn encode_header_value(raw: &str, version: StompVersion) -> String {
     if version == StompVersion::V1_0 {
-        return raw.to_owned();
+        // STOMP 1.0 defines no escape syntax; strip raw CR/LF so header values cannot inject frames.
+        return raw.chars().filter(|&c| c != '\r' && c != '\n').collect();
     }
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {

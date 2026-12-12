@@ -1631,15 +1631,15 @@ where
         }
 
         let server_hb_sleep = async {
-            match server_send_dur {
-                Some(dur) => tokio::time::sleep_until(last_sent + dur).await,
+            match server_send_dur.and_then(|dur| last_sent.checked_add(dur)) {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
                 None => std::future::pending::<()>().await,
             }
         };
 
         let client_timeout_sleep = async {
-            match client_timeout_dur {
-                Some(dur) => tokio::time::sleep_until(last_recv + dur).await,
+            match client_timeout_dur.and_then(|dur| last_recv.checked_add(dur)) {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
                 None => std::future::pending::<()>().await,
             }
         };
@@ -1812,8 +1812,16 @@ async fn read_connect_frame<R: AsyncRead + Unpin>(
     read_buf: &mut BytesMut,
     shutdown: &mut watch::Receiver<bool>,
 ) -> std::result::Result<Option<StompFrame>, StompCommandError> {
+    const MAX_PREAUTH_CONNECT_BYTES: usize = 64 * 1024;
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     loop {
+        if read_buf.len() > MAX_PREAUTH_CONNECT_BYTES {
+            return Err(StompCommandError::new(
+                "Malformed CONNECT frame",
+                "CONNECT frame exceeds maximum pre-authentication size (64 KiB)",
+                None,
+            ));
+        }
         match parse_frame_with_version(read_buf, StompVersion::V1_2) {
             Ok(Some(StompPacket::Heartbeat)) => continue,
             Ok(Some(StompPacket::Frame(frame))) => return Ok(Some(frame)),
@@ -1903,11 +1911,21 @@ fn negotiate_heartbeat(
         .parse::<u64>()
         .map_err(|_| format!("invalid server heartbeat interval '{cy_str}'"))?;
 
-    // RabbitMQ STOMP mirrors client's requested intervals: sx = cy, sy = cx.
-    let sx = cy;
-    let sy = cx;
-    let server_send_ms = if sx == 0 || cy == 0 { 0 } else { sx.max(cy) };
-    let client_recv_ms = if cx == 0 || sy == 0 { 0 } else { cx.max(sy) };
+    // Clamp non-zero heartbeat intervals to [50ms, 24h] to prevent tight-loop DoS and
+    // Instant + Duration overflow panics.
+    const MIN_HEARTBEAT_MS: u64 = 50;
+    const MAX_HEARTBEAT_MS: u64 = 86_400_000;
+    let clamp_hb = |v: u64| {
+        if v == 0 {
+            0
+        } else {
+            v.clamp(MIN_HEARTBEAT_MS, MAX_HEARTBEAT_MS)
+        }
+    };
+    let sx = clamp_hb(cy);
+    let sy = clamp_hb(cx);
+    let server_send_ms = sx;
+    let client_recv_ms = sy;
 
     Ok((server_send_ms, client_recv_ms, format!("{sx},{sy}")))
 }
@@ -2110,5 +2128,22 @@ mod tests {
             (0, 0, "0,0".to_owned())
         );
         assert!(negotiate_heartbeat(StompVersion::V1_2, Some("bad")).is_err());
+
+        // Extreme heartbeat values must be clamped safely (never overflowing Instant + Duration).
+        let (srv_ms, cli_ms, _) = negotiate_heartbeat(
+            StompVersion::V1_2,
+            Some("18446744073709551615,18446744073709551615"),
+        )
+        .unwrap();
+        assert!(srv_ms <= 86_400_000 && cli_ms <= 86_400_000);
+        let (srv_lo, cli_lo, _) = negotiate_heartbeat(StompVersion::V1_2, Some("1,1")).unwrap();
+        assert!(srv_lo >= 50 && cli_lo >= 50);
+
+        // STOMP 1.0 header serialization must strip raw CR/LF to prevent frame injection.
+        let escaped = crate::frame::encode_header_value("ok\r\ninjected:header", StompVersion::V1_0);
+        assert!(
+            !escaped.contains('\r') && !escaped.contains('\n'),
+            "STOMP 1.0 header value must not contain raw CR/LF: {escaped:?}"
+        );
     }
 }
