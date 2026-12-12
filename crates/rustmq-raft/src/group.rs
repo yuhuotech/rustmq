@@ -55,6 +55,13 @@ pub trait MembershipApplier: Send + Sync {
         index: u64,
         entry: &'a ConfigChangeEntry,
     ) -> MembershipFuture<'a>;
+
+    /// Applies authoritative cluster membership recovered from a Metadata Group 0 snapshot.
+    fn apply_snapshot_membership<'a>(
+        &'a self,
+        index: u64,
+        peers: &'a [PeerConfig],
+    ) -> MembershipFuture<'a>;
 }
 
 /// Shared registry mapping Raft group IDs to their state machine appliers.
@@ -175,6 +182,10 @@ enum RpcReplyEvent {
         last_included_index: u64,
         resp: Result<InstallSnapshotResp>,
     },
+    TimeoutNow {
+        target_peer: u64,
+        resp: Result<TimeoutNowResp>,
+    },
 }
 
 struct PendingProposal {
@@ -234,7 +245,7 @@ impl RaftGroupHandle {
             term: storage.current_term(),
             leader_id: None,
             commit_index: initial_snapshot_index,
-            applied_index: initial_snapshot_index,
+            applied_index: 0,
             last_log_index: storage.last_log_index(),
             last_log_term: storage.last_log_term(),
             snapshot_index: initial_snapshot_index,
@@ -242,7 +253,8 @@ impl RaftGroupHandle {
 
         let status = Arc::new(RwLock::new(initial_status));
         let (leader_watch_tx, leader_watch_rx) = watch::channel(None);
-        let (applied_watch_tx, applied_watch_rx) = watch::channel(initial_snapshot_index);
+        // Do not publish `initial_snapshot_index` until `apply_snapshot` has actually delivered it.
+        let (applied_watch_tx, applied_watch_rx) = watch::channel(0);
         let (cmd_tx, cmd_rx) = mpsc::channel(GROUP_CMD_CHANNEL_CAP);
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
@@ -528,10 +540,12 @@ impl RaftGroupHandle {
         {
             return InstallSnapshotResp {
                 term: self.status.read().term,
+                success: false,
             };
         }
         reply_rx.await.unwrap_or_else(|_| InstallSnapshotResp {
             term: self.status.read().term,
+            success: false,
         })
     }
 
@@ -641,8 +655,13 @@ struct GroupDriver {
 impl GroupDriver {
     async fn run(mut self) {
         self.commit_index = self.storage.snapshot_index();
-        self.last_applied = self.storage.snapshot_index();
-        let _ = self.applied_watch_tx.send(self.last_applied);
+        self.uncommitted_config_index = self.storage.last_config_change_index_after(self.commit_index);
+        if self.storage.snapshot_index() > 0 {
+            self.reconcile_snapshot_membership_on_startup().await;
+            if let Some(sm) = self.appliers.get(self.group_id) {
+                let _ = self.deliver_pending_snapshot(&sm).await;
+            }
+        }
         self.publish_status();
 
         loop {
@@ -778,15 +797,15 @@ impl GroupDriver {
                 req_term,
                 resp,
             } => {
-                if self
+                let is_current = self
                     .in_flight
                     .get(&from_peer)
-                    .is_some_and(|(id, _)| *id == rpc_id)
-                {
+                    .is_some_and(|(id, _)| *id == rpc_id);
+                if is_current {
                     self.in_flight.remove(&from_peer);
                 }
                 match resp {
-                    Ok(r) => self.on_append_reply(from_peer, req_term, r).await,
+                    Ok(r) => self.on_append_reply(from_peer, req_term, is_current, r).await,
                     Err(e) => {
                         trace!(
                             group_id = self.group_id,
@@ -805,17 +824,23 @@ impl GroupDriver {
                 last_included_index,
                 resp,
             } => {
-                if self
+                let is_current = self
                     .in_flight
                     .get(&from_peer)
-                    .is_some_and(|(id, _)| *id == rpc_id)
-                {
+                    .is_some_and(|(id, _)| *id == rpc_id);
+                if is_current {
                     self.in_flight.remove(&from_peer);
                 }
                 match resp {
                     Ok(r) => {
-                        self.on_snapshot_reply(from_peer, req_term, last_included_index, r)
-                            .await
+                        self.on_snapshot_reply(
+                            from_peer,
+                            req_term,
+                            last_included_index,
+                            is_current,
+                            r,
+                        )
+                        .await
                     }
                     Err(e) => {
                         trace!(
@@ -828,6 +853,29 @@ impl GroupDriver {
                     }
                 }
             }
+            RpcReplyEvent::TimeoutNow { target_peer, resp } => match resp {
+                Ok(r) => {
+                    if r.term > self.storage.current_term() {
+                        let _ = self.become_follower(r.term, None).await;
+                    } else if !r.accepted {
+                        warn!(
+                            group_id = self.group_id,
+                            target_peer,
+                            "TimeoutNow rejected by target peer during leadership transfer"
+                        );
+                        self.resolve_transfer_waiters();
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        group_id = self.group_id,
+                        target_peer,
+                        error = %e,
+                        "TimeoutNow RPC failed during leadership transfer"
+                    );
+                    self.resolve_transfer_waiters();
+                }
+            },
         }
     }
 
@@ -1007,6 +1055,7 @@ impl GroupDriver {
         self.set_leader(Some(self.node_id));
         self.in_flight.clear();
         self.needs_replicate.clear();
+        self.uncommitted_config_index = self.storage.last_config_change_index_after(self.commit_index);
 
         // Append a Raft Section 5.4.2 / Section 8 NoOp entry in the new term so entries from
         // previous terms can be committed promptly without waiting for a new client proposal.
@@ -1143,12 +1192,7 @@ impl GroupDriver {
         };
 
         // Raft Section 4.1 single-server safety: allow at most one uncommitted config change in flight.
-        if self.uncommitted_config_index > self.commit_index
-            && self
-                .storage
-                .entry_at(self.uncommitted_config_index)
-                .is_some_and(|e| e.kind == LogEntryKind::ConfigChange)
-        {
+        if self.storage.has_uncommitted_config_change(self.commit_index) {
             let _ = reply.send(Err(ProposeError::ConfigChangeInProgress));
             return;
         }
@@ -1376,27 +1420,28 @@ impl GroupDriver {
 
         // Lagging follower needs InstallSnapshot because its next_index was compacted away.
         if next_idx <= snapshot_index {
-            let snap_term = self.storage.snapshot_term();
             let group_id = self.group_id;
             let leader_id = self.node_id;
             let transport = Arc::clone(&self.transport);
             let event_tx = self.event_tx.clone();
-            let load_fut = self.storage.load_snapshot_data_owned();
+            let load_fut = self.storage.load_snapshot_owned();
 
             let deadline = Instant::now() + INSTALL_SNAPSHOT_RPC_TIMEOUT + RAFT_RPC_TIMEOUT;
             self.in_flight.insert(peer_id, (rpc_id, deadline));
             tokio::spawn(async move {
-                let res = match load_fut.await {
-                    Ok(data) => {
+                let (sent_index, res) = match load_fut.await {
+                    Ok(snap) => {
+                        let sent_idx = snap.index;
                         let req = InstallSnapshotReq {
                             group_id,
                             term,
                             leader_id,
-                            last_included_index: snapshot_index,
-                            last_included_term: snap_term,
-                            data,
+                            last_included_index: snap.index,
+                            last_included_term: snap.term,
+                            peers: snap.peers,
+                            data: snap.data,
                         };
-                        transport
+                        let rpc_res = transport
                             .send_rpc(
                                 peer_id,
                                 WireRequest::InstallSnapshot(req),
@@ -1409,15 +1454,16 @@ impl GroupDriver {
                                 other => Err(RustMqError::Protocol(format!(
                                     "unexpected response to InstallSnapshot: {other:?}"
                                 ))),
-                            })
+                            });
+                        (sent_idx, rpc_res)
                     }
-                    Err(e) => Err(e),
+                    Err(e) => (snapshot_index, Err(e)),
                 };
                 let _ = event_tx.send(RpcReplyEvent::Snapshot {
                     from_peer: peer_id,
                     rpc_id,
                     req_term: term,
-                    last_included_index: snapshot_index,
+                    last_included_index: sent_index,
                     resp: res,
                 });
             });
@@ -1475,8 +1521,9 @@ impl GroupDriver {
             };
         }
 
-        if self.removed_peers.contains(&req.leader_id)
+        if (self.removed_peers.contains(&req.leader_id) && req.term <= current_term)
             || (!self.peer_ids.contains(&req.leader_id)
+                && self.leader_id != Some(req.leader_id)
                 && req.term <= current_term
                 && self.peer_ids.len() > 1
                 && self.storage.last_log_index() > 0)
@@ -1488,6 +1535,46 @@ impl GroupDriver {
                 conflict_index: 0,
                 conflict_term: 0,
             };
+        }
+
+        // Validate entry indices & checked arithmetic BEFORE mutating state or writing WAL.
+        let Some(last_req_index) = req.prev_log_index.checked_add(req.entries.len() as u64) else {
+            warn!(
+                group_id = self.group_id,
+                prev_log_index = req.prev_log_index,
+                entries = req.entries.len(),
+                "rejecting AppendEntries with overflowing prev_log_index"
+            );
+            return AppendEntriesResp {
+                term: current_term,
+                success: false,
+                match_index: self.storage.last_log_index(),
+                conflict_index: 0,
+                conflict_term: 0,
+            };
+        };
+        for (i, entry) in req.entries.iter().enumerate() {
+            let expected = req.prev_log_index + 1 + i as u64;
+            if entry.index != expected {
+                warn!(
+                    group_id = self.group_id,
+                    expected,
+                    got = entry.index,
+                    "rejecting AppendEntries with non-contiguous entry index"
+                );
+                return AppendEntriesResp {
+                    term: current_term,
+                    success: false,
+                    match_index: self.storage.last_log_index(),
+                    conflict_index: 0,
+                    conflict_term: 0,
+                };
+            }
+        }
+
+        if req.term > current_term {
+            // A peer that won election at a strictly higher term was re-added by a quorum.
+            self.removed_peers.remove(&req.leader_id);
         }
 
         self.reset_election_deadline();
@@ -1517,7 +1604,6 @@ impl GroupDriver {
         // Normalize entries if prev_log_index precedes our compacted snapshot.
         let (eff_prev_index, eff_prev_term, eff_entries): (u64, u64, &[LogEntry]) =
             if req.prev_log_index < snap_index {
-                let last_req_index = req.prev_log_index + req.entries.len() as u64;
                 if last_req_index <= snap_index {
                     self.publish_status();
                     return AppendEntriesResp {
@@ -1638,7 +1724,13 @@ impl GroupDriver {
         }
     }
 
-    async fn on_append_reply(&mut self, from_peer: u64, req_term: u64, resp: AppendEntriesResp) {
+    async fn on_append_reply(
+        &mut self,
+        from_peer: u64,
+        req_term: u64,
+        is_current: bool,
+        resp: AppendEntriesResp,
+    ) {
         if self.removed_peers.contains(&from_peer) || !self.remote_peers.contains(&from_peer) {
             return;
         }
@@ -1673,6 +1765,10 @@ impl GroupDriver {
                 self.replicate_to_peer(from_peer, false);
             }
         } else {
+            // Ignore stale out-of-order failure replies so an expired RPC cannot regress `next_index`.
+            if !is_current {
+                return;
+            }
             // Fast backtracking per Raft Section 5.3.
             let new_next = if resp.conflict_term != 0 {
                 if let Some(last_of_term) = self.storage.last_index_of_term(resp.conflict_term) {
@@ -1724,24 +1820,65 @@ impl GroupDriver {
         any_advanced
     }
 
+    async fn reconcile_snapshot_membership_on_startup(&mut self) {
+        let snap_idx = self.storage.snapshot_index();
+        if snap_idx == 0 || snap_idx <= self.applied_config_index {
+            return;
+        }
+        let Some(mem_applier) = self.membership_applier.as_ref().map(Arc::clone) else {
+            return;
+        };
+        match self.storage.load_snapshot().await {
+            Ok(snap) if !snap.peers.is_empty() => {
+                if let Err(e) = mem_applier
+                    .apply_snapshot_membership(snap.index, &snap.peers)
+                    .await
+                {
+                    error!(
+                        group_id = self.group_id,
+                        index = snap.index,
+                        error = %e,
+                        "failed to reconcile persisted snapshot membership on startup"
+                    );
+                } else {
+                    self.applied_config_index = self.applied_config_index.max(snap.index);
+                    let peer_ids: Vec<u64> = snap.peers.iter().map(|p| p.id).collect();
+                    let _ = self.apply_peer_set_update(peer_ids).await;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                error!(
+                    group_id = self.group_id,
+                    error = %e,
+                    "failed to load persisted snapshot during startup membership reconciliation"
+                );
+            }
+        }
+    }
+
     async fn deliver_pending_snapshot(&mut self, applier: &Arc<dyn StateMachineApplier>) -> bool {
         let snap_idx = self.storage.snapshot_index();
         if snap_idx <= self.delivered_snapshot_index || self.delivered_index >= snap_idx {
             return true;
         }
-        match self.storage.load_snapshot_data().await {
-            Ok(data) => {
-                if let Err(e) = applier.apply_snapshot(self.group_id, snap_idx, &data) {
+        match self.storage.load_snapshot().await {
+            Ok(snap) => {
+                if let Err(e) = applier.apply_snapshot(self.group_id, snap.index, &snap.data) {
                     error!(
                         group_id = self.group_id,
                         node_id = self.node_id,
-                        index = snap_idx,
+                        index = snap.index,
                         error = %e,
                         "state machine apply_snapshot failed during applier catch-up"
                     );
+                    return false;
                 }
-                self.delivered_snapshot_index = snap_idx;
-                self.delivered_index = self.delivered_index.max(snap_idx);
+                self.delivered_snapshot_index = self.delivered_snapshot_index.max(snap.index);
+                self.delivered_index = self.delivered_index.max(snap.index);
+                self.last_applied = self.last_applied.max(snap.index);
+                self.publish_status();
+                let _ = self.applied_watch_tx.send(self.last_applied);
                 true
             }
             Err(e) => {
@@ -1773,7 +1910,7 @@ impl GroupDriver {
         let start_from = if applier.is_some() {
             self.delivered_index
         } else {
-            self.last_applied
+            self.last_applied.max(self.storage.snapshot_index())
         };
 
         let mut cursor = start_from;
@@ -1838,14 +1975,27 @@ impl GroupDriver {
                 }
             };
 
-            if let Err(ref e) = apply_res {
+            if let Err(e) = apply_res {
                 error!(
                     group_id = self.group_id,
                     node_id = self.node_id,
                     index = entry.index,
                     error = %e,
-                    "state machine applier returned error"
+                    "state machine applier returned error; halting apply without skipping entry"
                 );
+                if let Some(pending) = self.pending_proposals.remove(&next_idx) {
+                    let response = if pending.term != entry.term {
+                        Err(ProposeError::NotLeader {
+                            group_id: self.group_id,
+                            leader_id: self.leader_id,
+                        })
+                    } else {
+                        Err(ProposeError::Other(e))
+                    };
+                    let _ = pending.reply.send(response);
+                }
+                self.publish_status();
+                break;
             }
 
             // Take the completed proposal BEFORE apply_peer_set_update so self-removal step-down
@@ -1871,10 +2021,7 @@ impl GroupDriver {
                         leader_id: self.leader_id,
                     })
                 } else {
-                    match apply_res {
-                        Ok(()) => Ok(next_idx),
-                        Err(e) => Err(ProposeError::Other(e)),
-                    }
+                    Ok(next_idx)
                 };
                 let _ = pending.reply.send(response);
             }
@@ -1892,6 +2039,18 @@ impl GroupDriver {
                 self.commit_index
             )));
         }
+        if last_included_index > self.last_applied {
+            return Err(RustMqError::Config(format!(
+                "cannot snapshot unapplied index {last_included_index} (last_applied={})",
+                self.last_applied
+            )));
+        }
+        if self.membership_applier.is_some() && last_included_index < self.applied_config_index {
+            return Err(RustMqError::Config(format!(
+                "cannot snapshot index {last_included_index} behind applied membership config index {}",
+                self.applied_config_index
+            )));
+        }
         if last_included_index <= self.storage.snapshot_index() {
             return Ok(());
         }
@@ -1901,8 +2060,13 @@ impl GroupDriver {
                 self.group_id
             ))
         })?;
+        let peers = self
+            .membership_applier
+            .as_ref()
+            .map(|m| m.current_peers())
+            .unwrap_or_default();
         self.storage
-            .install_snapshot(last_included_index, term, data)
+            .install_snapshot_with_peers(last_included_index, term, peers, data)
             .await?;
         self.publish_status();
         Ok(())
@@ -1911,15 +2075,26 @@ impl GroupDriver {
     async fn on_install_snapshot(&mut self, req: InstallSnapshotReq) -> InstallSnapshotResp {
         let current_term = self.storage.current_term();
         if req.term < current_term {
-            return InstallSnapshotResp { term: current_term };
+            return InstallSnapshotResp {
+                term: current_term,
+                success: false,
+            };
         }
-        if self.removed_peers.contains(&req.leader_id)
+        if (self.removed_peers.contains(&req.leader_id) && req.term <= current_term)
             || (!self.peer_ids.contains(&req.leader_id)
+                && self.leader_id != Some(req.leader_id)
                 && req.term <= current_term
                 && self.peer_ids.len() > 1
                 && self.storage.last_log_index() > 0)
         {
-            return InstallSnapshotResp { term: current_term };
+            return InstallSnapshotResp {
+                term: current_term,
+                success: false,
+            };
+        }
+
+        if req.term > current_term {
+            self.removed_peers.remove(&req.leader_id);
         }
 
         self.reset_election_deadline();
@@ -1932,6 +2107,7 @@ impl GroupDriver {
                 );
                 return InstallSnapshotResp {
                     term: self.storage.current_term(),
+                    success: false,
                 };
             }
         } else {
@@ -1942,14 +2118,29 @@ impl GroupDriver {
         if req.last_included_index <= self.commit_index
             || req.last_included_index <= self.storage.snapshot_index()
         {
+            // Ensure any registered applier has applied our persisted snapshot before acknowledging.
+            let delivered = if let Some(applier) = self.appliers.get(self.group_id) {
+                self.deliver_pending_snapshot(&applier).await
+            } else {
+                true
+            };
             self.publish_status();
-            return InstallSnapshotResp { term: current_term };
+            return InstallSnapshotResp {
+                term: current_term,
+                success: delivered,
+            };
         }
 
         let snap_data = req.data;
+        let snap_peers = req.peers;
         if let Err(e) = self
             .storage
-            .install_snapshot(req.last_included_index, req.last_included_term, snap_data.clone())
+            .install_snapshot_with_peers(
+                req.last_included_index,
+                req.last_included_term,
+                snap_peers.clone(),
+                snap_data.clone(),
+            )
             .await
         {
             error!(
@@ -1957,8 +2148,39 @@ impl GroupDriver {
                 error = %e,
                 "failed to persist InstallSnapshot"
             );
-            return InstallSnapshotResp { term: current_term };
+            return InstallSnapshotResp {
+                term: current_term,
+                success: false,
+            };
         }
+
+        // Apply Metadata Group 0 membership topology carried by the snapshot so lagging/new nodes converge.
+        if let Some(mem_applier) = self.membership_applier.as_ref().map(Arc::clone)
+            && !snap_peers.is_empty()
+            && req.last_included_index > self.applied_config_index
+        {
+            if let Err(e) = mem_applier
+                .apply_snapshot_membership(req.last_included_index, &snap_peers)
+                .await
+            {
+                error!(
+                    group_id = self.group_id,
+                    index = req.last_included_index,
+                    error = %e,
+                    "failed to apply cluster membership from InstallSnapshot"
+                );
+                self.publish_status();
+                return InstallSnapshotResp {
+                    term: current_term,
+                    success: false,
+                };
+            }
+            self.applied_config_index = req.last_included_index;
+            let new_peer_ids: Vec<u64> = snap_peers.iter().map(|p| p.id).collect();
+            let _ = self.apply_peer_set_update(new_peer_ids).await;
+        }
+
+        self.commit_index = self.commit_index.max(req.last_included_index);
 
         if let Some(applier) = self.appliers.get(self.group_id) {
             if let Err(e) =
@@ -1970,18 +2192,25 @@ impl GroupDriver {
                     error = %e,
                     "state machine apply_snapshot failed"
                 );
+                self.publish_status();
+                return InstallSnapshotResp {
+                    term: current_term,
+                    success: false,
+                };
             }
             self.delivered_snapshot_index = self
                 .delivered_snapshot_index
                 .max(req.last_included_index);
             self.delivered_index = self.delivered_index.max(req.last_included_index);
+            self.last_applied = self.last_applied.max(req.last_included_index);
+            let _ = self.applied_watch_tx.send(self.last_applied);
         }
 
-        self.commit_index = self.commit_index.max(req.last_included_index);
-        self.last_applied = self.last_applied.max(req.last_included_index);
-        let _ = self.applied_watch_tx.send(self.last_applied);
         self.publish_status();
-        InstallSnapshotResp { term: current_term }
+        InstallSnapshotResp {
+            term: current_term,
+            success: true,
+        }
     }
 
     async fn on_snapshot_reply(
@@ -1989,6 +2218,7 @@ impl GroupDriver {
         from_peer: u64,
         req_term: u64,
         last_included_index: u64,
+        is_current: bool,
         resp: InstallSnapshotResp,
     ) {
         if self.removed_peers.contains(&from_peer) || !self.remote_peers.contains(&from_peer) {
@@ -1999,6 +2229,9 @@ impl GroupDriver {
             return;
         }
         if self.role != RaftRole::Leader || req_term != self.storage.current_term() {
+            return;
+        }
+        if !resp.success || !is_current {
             return;
         }
 
@@ -2030,18 +2263,20 @@ impl GroupDriver {
             return;
         }
 
-        // Select the most up-to-date connected follower as transfer target.
+        // Select the most up-to-date *connected* follower as transfer target.
         let target = self
             .remote_peers
             .iter()
             .copied()
-            .max_by_key(|&peer| {
-                let m = *self.match_index.get(&peer).unwrap_or(&0);
-                let conn = u8::from(self.transport.is_peer_connected(peer));
-                (m, conn)
-            });
+            .filter(|&peer| self.transport.is_peer_connected(peer))
+            .max_by_key(|&peer| *self.match_index.get(&peer).unwrap_or(&0));
 
         let Some(target_peer) = target else {
+            warn!(
+                group_id = self.group_id,
+                node_id = self.node_id,
+                "skipping leadership transfer: no connected remote peers"
+            );
             let _ = reply.send(Ok(()));
             return;
         };
@@ -2054,6 +2289,7 @@ impl GroupDriver {
             leader_id: self.node_id,
         };
         let transport = Arc::clone(&self.transport);
+        let event_tx = self.event_tx.clone();
         let group_id = self.group_id;
         let node_id = self.node_id;
 
@@ -2068,15 +2304,18 @@ impl GroupDriver {
         tokio::spawn(async move {
             let res = transport
                 .send_rpc(target_peer, WireRequest::TimeoutNow(req), RAFT_RPC_TIMEOUT)
-                .await;
-            if let Err(e) = res {
-                warn!(
-                    group_id,
-                    target_peer,
-                    error = %e,
-                    "TimeoutNow RPC failed during leadership transfer"
-                );
-            }
+                .await
+                .and_then(|resp| match resp {
+                    WireResponse::TimeoutNow(r) => Ok(r),
+                    WireResponse::Error(msg) => Err(RustMqError::Protocol(msg)),
+                    other => Err(RustMqError::Protocol(format!(
+                        "unexpected response to TimeoutNow: {other:?}"
+                    ))),
+                });
+            let _ = event_tx.send(RpcReplyEvent::TimeoutNow {
+                target_peer,
+                resp: res,
+            });
         });
     }
 
@@ -2326,6 +2565,385 @@ mod tests {
         assert_eq!(
             events,
             vec!["snap:5:snap-5".to_string(), "apply:6:entry-6".to_string()]
+        );
+
+        handle.shutdown().await.unwrap();
+        transport.shutdown().await;
+    }
+
+    #[derive(Default)]
+    struct FailingApplier {
+        fail_apply: std::sync::atomic::AtomicBool,
+        applied: Mutex<Vec<u64>>,
+    }
+
+    impl StateMachineApplier for FailingApplier {
+        fn apply(&self, _group_id: u32, index: u64, _payload: &[u8]) -> Result<()> {
+            if self.fail_apply.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(RustMqError::StorageCorrupt("injected apply error".into()));
+            }
+            self.applied.lock().push(index);
+            Ok(())
+        }
+
+        fn apply_snapshot(&self, _group_id: u32, index: u64, _data: &[u8]) -> Result<()> {
+            if self.fail_apply.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(RustMqError::StorageCorrupt(
+                    "injected apply_snapshot error".into(),
+                ));
+            }
+            self.applied.lock().push(index);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn raft_hardening_rejects_bad_indices_allows_readded_leader_and_halts_on_apply_err() {
+        let dir = tempdir().unwrap();
+        let meta_kv = Arc::new(RedbKvStore::open(dir.path().join("meta.redb")).unwrap());
+        let wal_dir = dir.path().join("group-2");
+        let storage_cfg = StorageConfig::default();
+
+        // Pre-populate snapshot at index 5.
+        {
+            let mut st =
+                RaftGroupStorage::open(2, &wal_dir, &storage_cfg, Arc::clone(&meta_kv)).unwrap();
+            st.install_snapshot(5, 1, b"snap-5".to_vec()).await.unwrap();
+            st.close().await.unwrap();
+        }
+
+        let st = RaftGroupStorage::open(2, &wal_dir, &storage_cfg, Arc::clone(&meta_kv)).unwrap();
+        let (transport, listener) =
+            RaftTransport::bind(2, "127.0.0.1:0".parse().unwrap(), &[])
+                .await
+                .unwrap();
+        transport.start_server(listener, Arc::new(NoopDispatcher));
+        let appliers = Arc::new(ApplierRegistry::new());
+        let handle = RaftGroupHandle::spawn(
+            2,
+            2,
+            vec![1, 2, 3],
+            st,
+            Arc::clone(&transport),
+            Arc::clone(&appliers),
+        );
+
+        // 1) Before applier registers and applies snapshot 5, wait_for_applied(5) must NOT succeed prematurely.
+        assert!(
+            handle
+                .wait_for_applied(5, Duration::from_millis(80))
+                .await
+                .is_err(),
+            "wait_for_applied must not resolve for snapshot index before apply_snapshot has run"
+        );
+
+        // 2) Register failing applier: apply_snapshot failure must NOT advance applied_index.
+        let applier = Arc::new(FailingApplier {
+            fail_apply: std::sync::atomic::AtomicBool::new(true),
+            applied: Mutex::new(Vec::new()),
+        });
+        appliers.register_group(2, Arc::clone(&applier) as Arc<dyn StateMachineApplier>);
+        handle.notify_applier_registered();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            handle
+                .wait_for_applied(5, Duration::from_millis(50))
+                .await
+                .is_err(),
+            "failed apply_snapshot must not advance applied_watch"
+        );
+
+        // Clear failure -> applier receives snapshot 5 now.
+        applier
+            .fail_apply
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        handle.notify_applier_registered();
+        handle
+            .wait_for_applied(5, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(*applier.applied.lock(), vec![5]);
+
+        // 3) Malformed AppendEntries with non-contiguous index must be rejected without corrupting WAL.
+        let bad_resp = handle
+            .handle_append_entries(AppendEntriesReq {
+                group_id: 2,
+                term: 2,
+                leader_id: 1,
+                prev_log_index: 5,
+                prev_log_term: 1,
+                entries: vec![LogEntry {
+                    index: 99,
+                    term: 2,
+                    kind: LogEntryKind::Normal,
+                    payload: b"corrupt".to_vec(),
+                }],
+                leader_commit: 6,
+            })
+            .await;
+        assert!(!bad_resp.success);
+
+        // Establish term 2 with a valid heartbeat from leader 1, then remove peer 1.
+        let hb_resp = handle
+            .handle_append_entries(AppendEntriesReq {
+                group_id: 2,
+                term: 2,
+                leader_id: 1,
+                prev_log_index: 5,
+                prev_log_term: 1,
+                entries: vec![],
+                leader_commit: 5,
+            })
+            .await;
+        assert!(hb_resp.success);
+
+        // 4) Remove peer 1, then peer 1 is re-added & elected in higher term (term 5):
+        // follower must reject stale term <= 2 and accept higher-term AppendEntries!
+        handle.update_peers(vec![2, 3]).await;
+        let stale_resp = handle
+            .handle_append_entries(AppendEntriesReq {
+                group_id: 2,
+                term: 2,
+                leader_id: 1,
+                prev_log_index: 5,
+                prev_log_term: 1,
+                entries: vec![],
+                leader_commit: 5,
+            })
+            .await;
+        assert!(
+            !stale_resp.success,
+            "removed peer at same/lower term must still be rejected"
+        );
+        let readded_resp = handle
+            .handle_append_entries(AppendEntriesReq {
+                group_id: 2,
+                term: 5,
+                leader_id: 1,
+                prev_log_index: 5,
+                prev_log_term: 1,
+                entries: vec![LogEntry {
+                    index: 6,
+                    term: 5,
+                    kind: LogEntryKind::Normal,
+                    payload: b"readded-ok".to_vec(),
+                }],
+                leader_commit: 6,
+            })
+            .await;
+        assert!(
+            readded_resp.success,
+            "removed peer re-elected at higher term must not deadlock follower"
+        );
+        handle
+            .wait_for_applied(6, Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        // 5) Failing apply on entry 7 must NOT advance applied_index to 7.
+        applier
+            .fail_apply
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let resp7 = handle
+            .handle_append_entries(AppendEntriesReq {
+                group_id: 2,
+                term: 5,
+                leader_id: 1,
+                prev_log_index: 6,
+                prev_log_term: 5,
+                entries: vec![LogEntry {
+                    index: 7,
+                    term: 5,
+                    kind: LogEntryKind::Normal,
+                    payload: b"entry-7".to_vec(),
+                }],
+                leader_commit: 7,
+            })
+            .await;
+        assert!(resp7.success);
+        assert!(
+            handle
+                .wait_for_applied(7, Duration::from_millis(80))
+                .await
+                .is_err(),
+            "failed state machine apply must not advance applied_index"
+        );
+        assert_eq!(handle.status().applied_index, 6);
+
+        // 6) InstallSnapshot returning Err from apply_snapshot must reply success=false;
+        // once cleared, InstallSnapshot replies success=true and applies.
+        let snap_fail_resp = handle
+            .handle_install_snapshot(InstallSnapshotReq {
+                group_id: 2,
+                term: 5,
+                leader_id: 1,
+                last_included_index: 10,
+                last_included_term: 5,
+                peers: Vec::new(),
+                data: b"snap-10".to_vec(),
+            })
+            .await;
+        assert!(
+            !snap_fail_resp.success,
+            "failed apply_snapshot must report InstallSnapshotResp.success=false"
+        );
+        applier
+            .fail_apply
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let snap_ok_resp = handle
+            .handle_install_snapshot(InstallSnapshotReq {
+                group_id: 2,
+                term: 5,
+                leader_id: 1,
+                last_included_index: 10,
+                last_included_term: 5,
+                peers: Vec::new(),
+                data: b"snap-10".to_vec(),
+            })
+            .await;
+        assert!(snap_ok_resp.success);
+        handle
+            .wait_for_applied(10, Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        // 7) Overflowing prev_log_index must be rejected safely without panicking.
+        let overflow_resp = handle
+            .handle_append_entries(AppendEntriesReq {
+                group_id: 2,
+                term: 5,
+                leader_id: 1,
+                prev_log_index: u64::MAX,
+                prev_log_term: 5,
+                entries: vec![LogEntry {
+                    index: 1,
+                    term: 5,
+                    kind: LogEntryKind::Normal,
+                    payload: b"boom".to_vec(),
+                }],
+                leader_commit: 10,
+            })
+            .await;
+        assert!(!overflow_resp.success);
+
+        handle.shutdown().await.unwrap();
+        transport.shutdown().await;
+    }
+
+    struct RecordingMembershipApplier {
+        peers: RwLock<Vec<PeerConfig>>,
+    }
+
+    impl MembershipApplier for RecordingMembershipApplier {
+        fn current_peers(&self) -> Vec<PeerConfig> {
+            self.peers.read().clone()
+        }
+
+        fn apply_config_change<'a>(
+            &'a self,
+            _index: u64,
+            entry: &'a ConfigChangeEntry,
+        ) -> MembershipFuture<'a> {
+            Box::pin(async move {
+                *self.peers.write() = entry.peers.clone();
+                Ok(())
+            })
+        }
+
+        fn apply_snapshot_membership<'a>(
+            &'a self,
+            _index: u64,
+            peers: &'a [PeerConfig],
+        ) -> MembershipFuture<'a> {
+            Box::pin(async move {
+                *self.peers.write() = peers.to_vec();
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_snapshot_applies_cluster_peers_and_recovers_uncommitted_config_guard() {
+        let dir = tempdir().unwrap();
+        let meta_kv = Arc::new(RedbKvStore::open(dir.path().join("meta.redb")).unwrap());
+        let wal_dir = dir.path().join("group-0");
+        let storage_cfg = StorageConfig::default();
+
+        let p1 = PeerConfig {
+            id: 1,
+            addr: "127.0.0.1:19101".parse().unwrap(),
+        };
+        let p2 = PeerConfig {
+            id: 2,
+            addr: "127.0.0.1:19102".parse().unwrap(),
+        };
+        let p3 = PeerConfig {
+            id: 3,
+            addr: "127.0.0.1:19103".parse().unwrap(),
+        };
+
+        // Pre-seed WAL with an uncommitted ConfigChange entry at index 1 to test startup guard recovery.
+        {
+            let mut st =
+                RaftGroupStorage::open(0, &wal_dir, &storage_cfg, Arc::clone(&meta_kv)).unwrap();
+            let cfg_bytes = serde_json::to_vec(&ConfigChangeEntry {
+                change: MembershipChange::AddNode(p2.clone()),
+                peers: vec![p1.clone(), p2.clone()],
+            })
+            .unwrap();
+            st.append_entry(LogEntry {
+                index: 1,
+                term: 1,
+                kind: LogEntryKind::ConfigChange,
+                payload: cfg_bytes,
+            })
+            .await
+            .unwrap();
+            st.close().await.unwrap();
+        }
+
+        let st = RaftGroupStorage::open(0, &wal_dir, &storage_cfg, Arc::clone(&meta_kv)).unwrap();
+        assert!(st.has_uncommitted_config_change(0));
+        assert!(!st.has_uncommitted_config_change(1));
+
+        let (transport, listener) =
+            RaftTransport::bind(2, "127.0.0.1:0".parse().unwrap(), &[])
+                .await
+                .unwrap();
+        transport.start_server(listener, Arc::new(NoopDispatcher));
+        let appliers = Arc::new(ApplierRegistry::new());
+        let mem = Arc::new(RecordingMembershipApplier {
+            peers: RwLock::new(vec![p1.clone(), p2.clone()]),
+        });
+        let handle = RaftGroupHandle::spawn_with_membership(
+            0,
+            2,
+            vec![1, 2],
+            st,
+            Arc::clone(&transport),
+            Arc::clone(&appliers),
+            Some(Arc::clone(&mem) as Arc<dyn MembershipApplier>),
+            0,
+        );
+
+        // Install a Metadata Group 0 snapshot carrying 3 peers (adding node 3).
+        let resp = handle
+            .handle_install_snapshot(InstallSnapshotReq {
+                group_id: 0,
+                term: 3,
+                leader_id: 1,
+                last_included_index: 8,
+                last_included_term: 3,
+                peers: vec![p1.clone(), p2.clone(), p3.clone()],
+                data: b"meta-snap-8".to_vec(),
+            })
+            .await;
+        assert!(resp.success);
+        let updated_peers = mem.current_peers();
+        assert_eq!(
+            updated_peers.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "Metadata Group 0 InstallSnapshot must update cluster membership topology"
         );
 
         handle.shutdown().await.unwrap();

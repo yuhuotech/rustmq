@@ -5,10 +5,74 @@ use std::sync::Arc;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use rustmq_common::{Result, RustMqError};
 use rustmq_config::{FlushPolicy, PeerConfig, StorageConfig};
-use rustmq_storage::{KvNamespace, KvStore, RedbKvStore, SegmentLog, SegmentLogConfig};
+use rustmq_storage::{KvBatchOp, KvNamespace, KvStore, RedbKvStore, SegmentLog, SegmentLogConfig};
 use tracing::debug;
 
 use crate::types::{LogEntry, LogEntryKind, RaftMeta};
+
+const SNAPSHOT_ENVELOPE_MAGIC: &[u8; 4] = b"RSNP";
+const SNAPSHOT_ENVELOPE_VERSION: u8 = 1;
+
+/// Self-describing persisted snapshot bundle binding `(index, term, peers, data)` atomically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSnapshot {
+    pub index: u64,
+    pub term: u64,
+    pub peers: Vec<PeerConfig>,
+    pub data: Vec<u8>,
+}
+
+fn encode_snapshot_envelope(snap: &StoredSnapshot) -> Result<Vec<u8>> {
+    let peers_json = serde_json::to_vec(&snap.peers)
+        .map_err(|e| RustMqError::Kv(format!("failed to serialize snapshot peers: {e}")))?;
+    let mut buf = Vec::with_capacity(4 + 1 + 8 + 8 + 4 + peers_json.len() + 4 + snap.data.len());
+    buf.extend_from_slice(SNAPSHOT_ENVELOPE_MAGIC);
+    buf.push(SNAPSHOT_ENVELOPE_VERSION);
+    buf.extend_from_slice(&snap.index.to_be_bytes());
+    buf.extend_from_slice(&snap.term.to_be_bytes());
+    buf.extend_from_slice(&(peers_json.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&peers_json);
+    buf.extend_from_slice(&(snap.data.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&snap.data);
+    Ok(buf)
+}
+
+fn decode_snapshot_envelope(raw: &[u8]) -> Result<StoredSnapshot> {
+    if raw.len() < 4 + 1 + 8 + 8 + 4 + 4 || &raw[..4] != SNAPSHOT_ENVELOPE_MAGIC {
+        return Err(RustMqError::StorageCorrupt(
+            "corrupt Raft snapshot envelope header".into(),
+        ));
+    }
+    let version = raw[4];
+    if version != SNAPSHOT_ENVELOPE_VERSION {
+        return Err(RustMqError::StorageCorrupt(format!(
+            "unsupported Raft snapshot envelope version: {version}"
+        )));
+    }
+    let index = u64::from_be_bytes(raw[5..13].try_into().unwrap());
+    let term = u64::from_be_bytes(raw[13..21].try_into().unwrap());
+    let peers_len = u32::from_be_bytes(raw[21..25].try_into().unwrap()) as usize;
+    let peers_end = 25usize
+        .checked_add(peers_len)
+        .filter(|&end| end + 4 <= raw.len())
+        .ok_or_else(|| RustMqError::StorageCorrupt("truncated Raft snapshot peers".into()))?;
+    let mut peers: Vec<PeerConfig> = serde_json::from_slice(&raw[25..peers_end]).map_err(|e| {
+        RustMqError::StorageCorrupt(format!("corrupt Raft snapshot peers JSON: {e}"))
+    })?;
+    normalize_peers(&mut peers);
+    let data_len = u32::from_be_bytes(raw[peers_end..peers_end + 4].try_into().unwrap()) as usize;
+    let data_start = peers_end + 4;
+    let data_end = data_start
+        .checked_add(data_len)
+        .filter(|&end| end == raw.len())
+        .ok_or_else(|| RustMqError::StorageCorrupt("truncated Raft snapshot data".into()))?;
+    Ok(StoredSnapshot {
+        index,
+        term,
+        peers,
+        data: raw[data_start..data_end].to_vec(),
+    })
+}
 
 const WAL_TAG_APPEND: u8 = 1;
 const WAL_TAG_TRUNCATE_FROM: u8 = 2;
@@ -180,6 +244,7 @@ impl RaftGroupStorage {
         // segment may begin with historical Append records that were later superseded by a
         // TruncateFrom or CompactTo record in the same segment. Collect into a BTreeMap during
         // replay and validate strict contiguity once all WAL records have been applied.
+        let initial_meta_snap_index = meta.snapshot_index;
         let mut replayed: BTreeMap<u64, (LogEntry, u64)> = BTreeMap::new();
         let mut cursor = wal.min_offset();
         let end = wal.committed_offset();
@@ -230,6 +295,14 @@ impl RaftGroupStorage {
             }
             entries.push(entry);
             entry_wal_offsets.push(offset);
+        }
+
+        // If WAL replay recovered a CompactTo marker that committed before RaftMeta flushed,
+        // persist the recovered RaftMeta so snapshot metadata and KV stay consistent.
+        if meta.snapshot_index > initial_meta_snap_index {
+            let encoded = serde_json::to_vec(&meta)
+                .map_err(|e| RustMqError::Kv(format!("failed to serialize Raft meta: {e}")))?;
+            meta_kv.put(KvNamespace::MetaCluster, &meta_key, &encoded)?;
         }
 
         debug!(
@@ -346,6 +419,24 @@ impl RaftGroupStorage {
         None
     }
 
+    /// Returns the highest log index > `commit_index` holding a `ConfigChange` entry, or 0 if none.
+    pub fn last_config_change_index_after(&self, commit_index: u64) -> u64 {
+        for entry in self.entries.iter().rev() {
+            if entry.index <= commit_index {
+                break;
+            }
+            if entry.kind == LogEntryKind::ConfigChange {
+                return entry.index;
+            }
+        }
+        0
+    }
+
+    /// Returns true if any uncommitted entry after `commit_index` is a `ConfigChange`.
+    pub fn has_uncommitted_config_change(&self, commit_index: u64) -> bool {
+        self.last_config_change_index_after(commit_index) > commit_index
+    }
+
     /// Persists `(current_term, voted_for)` durably in `RedbKvStore` off the async worker thread.
     pub async fn persist_term_and_vote(
         &mut self,
@@ -388,6 +479,34 @@ impl RaftGroupStorage {
             return Ok(());
         }
 
+        // Validate truncation boundary and strict entry index contiguity BEFORE touching WAL.
+        let kept_len = match truncate_from {
+            Some(from_idx) => {
+                if from_idx <= self.meta.snapshot_index {
+                    0
+                } else {
+                    let keep = (from_idx - self.meta.snapshot_index - 1) as usize;
+                    keep.min(self.entries.len())
+                }
+            }
+            None => self.entries.len(),
+        };
+        let mut expected_next = self.meta.snapshot_index + kept_len as u64 + 1;
+        for entry in &new_entries {
+            if entry.index != expected_next {
+                return Err(RustMqError::StorageCorrupt(format!(
+                    "Raft log append index mismatch in group {}: expected {expected_next}, got {}",
+                    self.group_id, entry.index
+                )));
+            }
+            expected_next = expected_next.checked_add(1).ok_or_else(|| {
+                RustMqError::StorageCorrupt(format!(
+                    "Raft log index overflow in group {}",
+                    self.group_id
+                ))
+            })?;
+        }
+
         let mut records = Vec::with_capacity(new_entries.len() + usize::from(truncate_from.is_some()));
         if let Some(from_idx) = truncate_from {
             records.push(WalRecord::TruncateFrom {
@@ -401,28 +520,13 @@ impl RaftGroupStorage {
 
         let locations = self.wal.append_batch(records).await?;
 
-        if let Some(from_idx) = truncate_from {
-            if from_idx <= self.meta.snapshot_index {
-                self.entries.clear();
-                self.entry_wal_offsets.clear();
-            } else {
-                let keep = (from_idx - self.meta.snapshot_index - 1) as usize;
-                if keep < self.entries.len() {
-                    self.entries.truncate(keep);
-                    self.entry_wal_offsets.truncate(keep);
-                }
-            }
+        if truncate_from.is_some() && kept_len < self.entries.len() {
+            self.entries.truncate(kept_len);
+            self.entry_wal_offsets.truncate(kept_len);
         }
 
         let loc_offset = usize::from(truncate_from.is_some());
         for (i, entry) in new_entries.into_iter().enumerate() {
-            let expected = self.last_log_index() + 1;
-            if entry.index != expected {
-                return Err(RustMqError::StorageCorrupt(format!(
-                    "Raft log append index mismatch in group {}: expected {expected}, got {}",
-                    self.group_id, entry.index
-                )));
-            }
             self.entries.push(entry);
             self.entry_wal_offsets.push(locations[loc_offset + i].offset);
         }
@@ -430,30 +534,54 @@ impl RaftGroupStorage {
         Ok(())
     }
 
-    /// Installs or creates a durable snapshot at `(snapshot_index, snapshot_term)`,
-    /// persists snapshot bytes + updated meta atomically in `RedbKvStore`, appends a WAL compaction
-    /// marker, and reclaims old sealed WAL segments.
+    /// Installs or creates a durable snapshot at `(snapshot_index, snapshot_term)` with optional
+    /// cluster membership peers (Metadata Group 0).
     pub async fn install_snapshot(
         &mut self,
         snapshot_index: u64,
         snapshot_term: u64,
         data: Vec<u8>,
     ) -> Result<()> {
+        self.install_snapshot_with_peers(snapshot_index, snapshot_term, Vec::new(), data)
+            .await
+    }
+
+    /// Crash-safe 3-step snapshot installation:
+    /// 1. Stage immutable self-describing snapshot envelope under `raft/{group}/snap/{index}`
+    ///    (never overwriting the previous active snapshot).
+    /// 2. Append WAL `CompactTo` (+ `TruncateFrom` if divergent) and fsync.
+    /// 3. Atomically commit `RaftMeta` and delete the superseded `snap/{old_index}` via `write_batch`.
+    pub async fn install_snapshot_with_peers(
+        &mut self,
+        snapshot_index: u64,
+        snapshot_term: u64,
+        mut peers: Vec<PeerConfig>,
+        data: Vec<u8>,
+    ) -> Result<()> {
         if snapshot_index <= self.meta.snapshot_index {
             return Ok(());
         }
+        normalize_peers(&mut peers);
 
+        let old_snapshot_index = self.meta.snapshot_index;
         let mut next_meta = self.meta.clone();
         next_meta.snapshot_index = snapshot_index;
         next_meta.snapshot_term = snapshot_term;
 
         let suffix_matches = self.term_at(snapshot_index) == Some(snapshot_term);
 
-        // Step 1: Persist snapshot payload bytes first so they exist on disk before WAL compaction.
+        // Step 1: Stage self-describing snapshot bundle under per-index key so crash or concurrent
+        // readers cannot observe mismatched (index, term, data).
+        let envelope = encode_snapshot_envelope(&StoredSnapshot {
+            index: snapshot_index,
+            term: snapshot_term,
+            peers,
+            data,
+        })?;
         let meta_kv_snap = Arc::clone(&self.meta_kv);
-        let snap_key = snapshot_kv_key(self.group_id);
+        let new_snap_key = snapshot_kv_key_at(self.group_id, snapshot_index);
         tokio::task::spawn_blocking(move || {
-            meta_kv_snap.put(KvNamespace::MetaCluster, &snap_key, &data)
+            meta_kv_snap.put(KvNamespace::MetaCluster, &new_snap_key, &envelope)
         })
         .await
         .map_err(|e| RustMqError::Kv(format!("persist snapshot payload join error: {e}")))??;
@@ -475,14 +603,28 @@ impl RaftGroupStorage {
         let locs = self.wal.append_batch(wal_records).await?;
         let compact_offset = locs[0].offset;
 
-        // Step 3: Commit updated RaftMeta pointing to the durable snapshot.
+        // Step 3: Atomically commit updated RaftMeta and reclaim the superseded snapshot key.
         let meta_kv = Arc::clone(&self.meta_kv);
         let meta_key = meta_kv_key(self.group_id);
         let meta_encoded = serde_json::to_vec(&next_meta)
             .map_err(|e| RustMqError::Kv(format!("failed to serialize Raft meta: {e}")))?;
+        let old_snap_key = (old_snapshot_index > 0 && old_snapshot_index != snapshot_index)
+            .then(|| snapshot_kv_key_at(self.group_id, old_snapshot_index));
 
         tokio::task::spawn_blocking(move || {
-            meta_kv.put(KvNamespace::MetaCluster, &meta_key, &meta_encoded)
+            let mut ops = Vec::with_capacity(2);
+            ops.push(KvBatchOp::Put {
+                namespace: KvNamespace::MetaCluster,
+                key: meta_key,
+                value: meta_encoded,
+            });
+            if let Some(old_key) = old_snap_key {
+                ops.push(KvBatchOp::Delete {
+                    namespace: KvNamespace::MetaCluster,
+                    key: old_key,
+                });
+            }
+            meta_kv.write_batch(&ops)
         })
         .await
         .map_err(|e| RustMqError::Kv(format!("install snapshot meta join error: {e}")))??;
@@ -515,22 +657,79 @@ impl RaftGroupStorage {
         Ok(())
     }
 
-    pub async fn load_snapshot_data(&self) -> Result<Vec<u8>> {
-        self.load_snapshot_data_owned().await
+    pub async fn load_snapshot(&self) -> Result<StoredSnapshot> {
+        self.load_snapshot_owned().await
     }
 
-    pub fn load_snapshot_data_owned(
+    pub async fn load_snapshot_data(&self) -> Result<Vec<u8>> {
+        Ok(self.load_snapshot_owned().await?.data)
+    }
+
+    /// Atomically loads the current self-describing snapshot `(index, term, peers, data)`.
+    /// If a concurrent compaction superseded `hint_index`, reloads the latest committed snapshot
+    /// from `RaftMeta` so callers never receive mismatched `(index, term)` and `data`.
+    pub fn load_snapshot_owned(
         &self,
-    ) -> impl std::future::Future<Output = Result<Vec<u8>>> + Send + 'static {
+    ) -> impl std::future::Future<Output = Result<StoredSnapshot>> + Send + 'static {
         let meta_kv = Arc::clone(&self.meta_kv);
-        let snap_key = snapshot_kv_key(self.group_id);
+        let group_id = self.group_id;
+        let hint_index = self.meta.snapshot_index;
+        let hint_term = self.meta.snapshot_term;
         async move {
-            let raw = tokio::task::spawn_blocking(move || {
-                meta_kv.get(KvNamespace::MetaCluster, &snap_key)
+            tokio::task::spawn_blocking(move || {
+                if hint_index == 0 {
+                    return Ok(StoredSnapshot {
+                        index: 0,
+                        term: 0,
+                        peers: Vec::new(),
+                        data: Vec::new(),
+                    });
+                }
+                let hint_key = snapshot_kv_key_at(group_id, hint_index);
+                if let Some(raw) = meta_kv.get(KvNamespace::MetaCluster, &hint_key)? {
+                    let snap = decode_snapshot_envelope(&raw)?;
+                    if snap.index == hint_index && snap.term == hint_term {
+                        return Ok(snap);
+                    }
+                }
+                // Concurrent compaction may have pruned `hint_index`; load the latest committed snapshot.
+                let meta_key = meta_kv_key(group_id);
+                let meta: RaftMeta = match meta_kv.get(KvNamespace::MetaCluster, &meta_key)? {
+                    Some(raw) => serde_json::from_slice(&raw).map_err(|e| {
+                        RustMqError::StorageCorrupt(format!(
+                            "corrupt Raft meta for group {group_id}: {e}"
+                        ))
+                    })?,
+                    None => RaftMeta::default(),
+                };
+                if meta.snapshot_index == 0 {
+                    return Ok(StoredSnapshot {
+                        index: 0,
+                        term: 0,
+                        peers: Vec::new(),
+                        data: Vec::new(),
+                    });
+                }
+                let latest_key = snapshot_kv_key_at(group_id, meta.snapshot_index);
+                let raw = meta_kv
+                    .get(KvNamespace::MetaCluster, &latest_key)?
+                    .ok_or_else(|| {
+                        RustMqError::StorageCorrupt(format!(
+                            "missing snapshot payload for group {group_id} at index {}",
+                            meta.snapshot_index
+                        ))
+                    })?;
+                let snap = decode_snapshot_envelope(&raw)?;
+                if snap.index != meta.snapshot_index || snap.term != meta.snapshot_term {
+                    return Err(RustMqError::StorageCorrupt(format!(
+                        "snapshot envelope mismatch for group {group_id}: meta=({}, {}), envelope=({}, {})",
+                        meta.snapshot_index, meta.snapshot_term, snap.index, snap.term
+                    )));
+                }
+                Ok(snap)
             })
             .await
-            .map_err(|e| RustMqError::Kv(format!("load snapshot join error: {e}")))??;
-            Ok(raw.unwrap_or_default())
+            .map_err(|e| RustMqError::Kv(format!("load snapshot join error: {e}")))?
         }
     }
 
@@ -550,8 +749,8 @@ pub fn meta_kv_key(group_id: u32) -> Vec<u8> {
     format!("raft/{group_id}/meta").into_bytes()
 }
 
-pub fn snapshot_kv_key(group_id: u32) -> Vec<u8> {
-    format!("raft/{group_id}/snapshot").into_bytes()
+pub fn snapshot_kv_key_at(group_id: u32, snapshot_index: u64) -> Vec<u8> {
+    format!("raft/{group_id}/snap/{snapshot_index}").into_bytes()
 }
 
 /// Loads persisted active cluster membership (`Vec<PeerConfig>`) from `RedbKvStore` (`KvNamespace::MetaCluster`).
@@ -601,15 +800,20 @@ pub async fn persist_membership(
         .map_err(|e| RustMqError::Kv(format!("failed to serialize Raft membership: {e}")))?;
 
     tokio::task::spawn_blocking(move || {
-        meta_kv.put(KvNamespace::MetaCluster, MEMBERSHIP_KV_KEY, &encoded)?;
+        let mut ops = Vec::with_capacity(2);
+        ops.push(KvBatchOp::Put {
+            namespace: KvNamespace::MetaCluster,
+            key: MEMBERSHIP_KV_KEY.to_vec(),
+            value: encoded,
+        });
         if let Some(idx) = applied_index {
-            meta_kv.put(
-                KvNamespace::MetaCluster,
-                MEMBERSHIP_INDEX_KV_KEY,
-                &idx.to_be_bytes(),
-            )?;
+            ops.push(KvBatchOp::Put {
+                namespace: KvNamespace::MetaCluster,
+                key: MEMBERSHIP_INDEX_KV_KEY.to_vec(),
+                value: idx.to_be_bytes().to_vec(),
+            });
         }
-        Ok::<(), RustMqError>(())
+        meta_kv.write_batch(&ops)
     })
     .await
     .map_err(|e| RustMqError::Kv(format!("persist Raft membership join error: {e}")))?
@@ -855,6 +1059,49 @@ mod tests {
         assert_eq!(st.snapshot_term(), 5);
         assert_eq!(st.last_log_index(), 26);
         assert_eq!(st.entry_at(26).unwrap().payload, b"fresh-26");
+        st.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn truncate_and_append_rejects_non_contiguous_indices_before_writing_wal() {
+        let dir = tempdir().unwrap();
+        let meta_kv = Arc::new(RedbKvStore::open(dir.path().join("meta.redb")).unwrap());
+        let wal_dir = dir.path().join("group-10");
+        let storage_cfg = StorageConfig::default();
+
+        {
+            let mut st =
+                RaftGroupStorage::open(10, &wal_dir, &storage_cfg, Arc::clone(&meta_kv)).unwrap();
+            st.append_entry(LogEntry {
+                index: 1,
+                term: 1,
+                kind: LogEntryKind::Normal,
+                payload: b"ok-1".to_vec(),
+            })
+            .await
+            .unwrap();
+
+            // Gap: index 3 instead of 2 must fail BEFORE writing WAL!
+            let err = st
+                .truncate_and_append(
+                    None,
+                    vec![LogEntry {
+                        index: 3,
+                        term: 1,
+                        kind: LogEntryKind::Normal,
+                        payload: b"gap-3".to_vec(),
+                    }],
+                )
+                .await;
+            assert!(err.is_err());
+            st.close().await.unwrap();
+        }
+
+        // Reopen must succeed cleanly with only entry 1 (no corrupted WAL tail).
+        let st = RaftGroupStorage::open(10, &wal_dir, &storage_cfg, Arc::clone(&meta_kv))
+            .expect("WAL must not be corrupted by rejected non-contiguous append");
+        assert_eq!(st.last_log_index(), 1);
+        assert_eq!(st.entry_at(1).unwrap().payload, b"ok-1");
         st.close().await.unwrap();
     }
 }

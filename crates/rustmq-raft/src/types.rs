@@ -149,12 +149,15 @@ pub struct InstallSnapshotReq {
     pub leader_id: u64,
     pub last_included_index: u64,
     pub last_included_term: u64,
+    /// Authoritative cluster peer list captured with Metadata Group 0 snapshots (empty for data shards).
+    pub peers: Vec<PeerConfig>,
     pub data: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallSnapshotResp {
     pub term: u64,
+    pub success: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,6 +270,11 @@ impl WireRequest {
                 buf.put_u64(r.leader_id);
                 buf.put_u64(r.last_included_index);
                 buf.put_u64(r.last_included_term);
+                buf.put_u32(r.peers.len() as u32);
+                for peer in &r.peers {
+                    buf.put_u64(peer.id);
+                    put_string(&mut buf, &peer.addr.to_string());
+                }
                 buf.put_u32(r.data.len() as u32);
                 buf.put_slice(&r.data);
             }
@@ -347,14 +355,35 @@ impl WireRequest {
                     leader_commit,
                 }))
             }
-            TAG_INSTALL_SNAPSHOT => Ok(Self::InstallSnapshot(InstallSnapshotReq {
-                group_id: read_u32(&mut data)?,
-                term: read_u64(&mut data)?,
-                leader_id: read_u64(&mut data)?,
-                last_included_index: read_u64(&mut data)?,
-                last_included_term: read_u64(&mut data)?,
-                data: read_vec(&mut data)?,
-            })),
+            TAG_INSTALL_SNAPSHOT => {
+                let group_id = read_u32(&mut data)?;
+                let term = read_u64(&mut data)?;
+                let leader_id = read_u64(&mut data)?;
+                let last_included_index = read_u64(&mut data)?;
+                let last_included_term = read_u64(&mut data)?;
+                let peer_count = read_u32(&mut data)? as usize;
+                let mut peers = Vec::with_capacity(peer_count.min(256));
+                for _ in 0..peer_count {
+                    let id = read_u64(&mut data)?;
+                    let addr_str = read_string(&mut data)?;
+                    let addr: SocketAddr = addr_str.parse().map_err(|e| {
+                        RustMqError::Protocol(format!(
+                            "invalid peer SocketAddr '{addr_str}' in InstallSnapshot: {e}"
+                        ))
+                    })?;
+                    peers.push(PeerConfig { id, addr });
+                }
+                let snap_data = read_vec(&mut data)?;
+                Ok(Self::InstallSnapshot(InstallSnapshotReq {
+                    group_id,
+                    term,
+                    leader_id,
+                    last_included_index,
+                    last_included_term,
+                    peers,
+                    data: snap_data,
+                }))
+            }
             TAG_TIMEOUT_NOW => Ok(Self::TimeoutNow(TimeoutNowReq {
                 group_id: read_u32(&mut data)?,
                 term: read_u64(&mut data)?,
@@ -424,6 +453,7 @@ impl WireResponse {
             Self::InstallSnapshot(r) => {
                 buf.put_u8(TAG_INSTALL_SNAPSHOT);
                 buf.put_u64(r.term);
+                buf.put_u8(u8::from(r.success));
             }
             Self::TimeoutNow(r) => {
                 buf.put_u8(TAG_TIMEOUT_NOW);
@@ -474,6 +504,7 @@ impl WireResponse {
             })),
             TAG_INSTALL_SNAPSHOT => Ok(Self::InstallSnapshot(InstallSnapshotResp {
                 term: read_u64(&mut data)?,
+                success: read_bool(&mut data)?,
             })),
             TAG_TIMEOUT_NOW => Ok(Self::TimeoutNow(TimeoutNowResp {
                 term: read_u64(&mut data)?,
@@ -618,6 +649,10 @@ mod tests {
                 leader_id: 2,
                 last_included_index: 100,
                 last_included_term: 4,
+                peers: vec![PeerConfig {
+                    id: 1,
+                    addr: "127.0.0.1:19001".parse().unwrap(),
+                }],
                 data: vec![1, 2, 3, 4],
             }),
             WireRequest::TimeoutNow(TimeoutNowReq {
@@ -658,7 +693,10 @@ mod tests {
                 conflict_index: 4,
                 conflict_term: 3,
             }),
-            WireResponse::InstallSnapshot(InstallSnapshotResp { term: 5 }),
+            WireResponse::InstallSnapshot(InstallSnapshotResp {
+                term: 5,
+                success: true,
+            }),
             WireResponse::TimeoutNow(TimeoutNowResp {
                 term: 11,
                 accepted: true,

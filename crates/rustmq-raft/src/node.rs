@@ -332,6 +332,43 @@ struct ClusterMembershipManager {
     shard_groups: HashMap<u32, Arc<RaftGroupHandle>>,
 }
 
+impl ClusterMembershipManager {
+    async fn apply_peers_inner(&self, index: u64, peers: &[PeerConfig], reason: &str) -> Result<()> {
+        let old_peers = self.peers.read().clone();
+        let mut new_peers = peers.to_vec();
+        normalize_peers(&mut new_peers);
+
+        persist_membership(Arc::clone(&self.meta_kv), new_peers.clone(), Some(index)).await?;
+        *self.peers.write() = new_peers.clone();
+
+        let new_ids: HashSet<u64> = new_peers.iter().map(|p| p.id).collect();
+        for peer in &new_peers {
+            if peer.id != self.local_node_id {
+                self.transport.add_or_update_peer(peer.id, peer.addr).await;
+            }
+        }
+        for old in &old_peers {
+            if old.id != self.local_node_id && !new_ids.contains(&old.id) {
+                self.transport.remove_peer(old.id).await;
+            }
+        }
+
+        let new_peer_ids: Vec<u64> = new_peers.iter().map(|p| p.id).collect();
+        for handle in self.shard_groups.values() {
+            handle.update_peers(new_peer_ids.clone()).await;
+        }
+
+        info!(
+            node_id = self.local_node_id,
+            index,
+            reason,
+            peer_count = new_peers.len(),
+            "applied cluster membership update"
+        );
+        Ok(())
+    }
+}
+
 impl MembershipApplier for ClusterMembershipManager {
     fn current_peers(&self) -> Vec<PeerConfig> {
         self.peers.read().clone()
@@ -343,38 +380,19 @@ impl MembershipApplier for ClusterMembershipManager {
         entry: &'a ConfigChangeEntry,
     ) -> MembershipFuture<'a> {
         Box::pin(async move {
-            let old_peers = self.peers.read().clone();
-            let mut new_peers = entry.peers.clone();
-            normalize_peers(&mut new_peers);
+            let reason = format!("{:?}", entry.change);
+            self.apply_peers_inner(index, &entry.peers, &reason).await
+        })
+    }
 
-            persist_membership(Arc::clone(&self.meta_kv), new_peers.clone(), Some(index)).await?;
-            *self.peers.write() = new_peers.clone();
-
-            let new_ids: HashSet<u64> = new_peers.iter().map(|p| p.id).collect();
-            for peer in &new_peers {
-                if peer.id != self.local_node_id {
-                    self.transport.add_or_update_peer(peer.id, peer.addr).await;
-                }
-            }
-            for old in &old_peers {
-                if old.id != self.local_node_id && !new_ids.contains(&old.id) {
-                    self.transport.remove_peer(old.id).await;
-                }
-            }
-
-            let new_peer_ids: Vec<u64> = new_peers.iter().map(|p| p.id).collect();
-            for handle in self.shard_groups.values() {
-                handle.update_peers(new_peer_ids.clone()).await;
-            }
-
-            info!(
-                node_id = self.local_node_id,
-                index,
-                change = ?entry.change,
-                peer_count = new_peers.len(),
-                "applied dynamic cluster membership change"
-            );
-            Ok(())
+    fn apply_snapshot_membership<'a>(
+        &'a self,
+        index: u64,
+        peers: &'a [PeerConfig],
+    ) -> MembershipFuture<'a> {
+        Box::pin(async move {
+            self.apply_peers_inner(index, peers, "InstallSnapshot")
+                .await
         })
     }
 }
