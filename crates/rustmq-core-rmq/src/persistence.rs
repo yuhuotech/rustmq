@@ -21,6 +21,7 @@ pub const PREFIX_BINDING: &[u8] = b"binding/";
 pub const PREFIX_DELAYED: &[u8] = b"delayed/";
 pub const PREFIX_QMSG: &[u8] = b"qmsg/";
 pub const PREFIX_STREAM_OFFSET: &[u8] = b"soff/";
+pub const PREFIX_STREAM_PUB_SEQ: &[u8] = b"spubseq/";
 
 /// Lightweight index pointer persisted in `KvNamespace::RabbitMqQueueState`.
 /// Full message properties + body live in `SegmentLog` at `log_offset`.
@@ -230,6 +231,23 @@ pub fn key_stream_offset_prefix(vhost: &str, queue: &str) -> Vec<u8> {
 pub fn key_stream_offset(vhost: &str, queue: &str, reference: &str) -> Vec<u8> {
     let mut k = key_stream_offset_prefix(vhost, queue);
     k.extend_from_slice(reference.as_bytes());
+    k
+}
+
+pub fn key_stream_pub_seq_prefix(vhost: &str, queue: &str) -> Vec<u8> {
+    let mut k =
+        Vec::with_capacity(PREFIX_STREAM_PUB_SEQ.len() + vhost.len() + 1 + queue.len() + 1);
+    k.extend_from_slice(PREFIX_STREAM_PUB_SEQ);
+    k.extend_from_slice(vhost.as_bytes());
+    k.push(0);
+    k.extend_from_slice(queue.as_bytes());
+    k.push(0);
+    k
+}
+
+pub fn key_stream_pub_seq(vhost: &str, queue: &str, publisher_ref: &str) -> Vec<u8> {
+    let mut k = key_stream_pub_seq_prefix(vhost, queue);
+    k.extend_from_slice(publisher_ref.as_bytes());
     k
 }
 

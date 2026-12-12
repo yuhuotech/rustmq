@@ -971,3 +971,152 @@ async fn passwordless_user_cannot_login_with_empty_password_and_user_id_spoofing
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn passive_declare_internal_exchange_and_exclusive_queue_authorization() {
+    let dir = tempdir().unwrap();
+    let (storage, broker) = open_test_broker(dir.path());
+
+    let (admin_conn, _admin_ch, _rx) = register_and_open_channel(&broker, "/", "guest");
+    broker
+        .declare_exchange(
+            Some("guest"),
+            "/",
+            "internal.ex",
+            ExchangeDeclareOptions {
+                exchange_type: "direct".into(),
+                internal: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker
+        .declare_queue(
+            Some(admin_conn),
+            Some("guest"),
+            "/",
+            "secret.q",
+            QueueDeclareOptions::default(),
+        )
+        .unwrap();
+    broker
+        .declare_queue(
+            Some(admin_conn),
+            Some("guest"),
+            "/",
+            "excl.q",
+            QueueDeclareOptions {
+                exclusive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // User with vhost entry but zero resource permissions.
+    broker
+        .put_user("norights", Some("pw"), None, Vec::new())
+        .unwrap();
+    broker
+        .set_permission(PermissionMeta {
+            user: "norights".into(),
+            vhost: "/".into(),
+            configure: "^$".into(),
+            write: "^$".into(),
+            read: "^$".into(),
+        })
+        .unwrap();
+
+    let (low_conn, _, _) = register_and_open_channel(&broker, "/", "norights");
+    assert_eq!(
+        broker
+            .declare_queue(
+                Some(low_conn),
+                Some("norights"),
+                "/",
+                "secret.q",
+                QueueDeclareOptions {
+                    passive: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .code,
+        reply_code::ACCESS_REFUSED
+    );
+    assert_eq!(
+        broker
+            .declare_queue(
+                Some(low_conn),
+                Some("norights"),
+                "/",
+                "secret.q",
+                QueueDeclareOptions::default(),
+            )
+            .unwrap_err()
+            .code,
+        reply_code::ACCESS_REFUSED
+    );
+    assert_eq!(
+        broker
+            .declare_exchange_for_conn(
+                Some(low_conn),
+                Some("norights"),
+                "/",
+                "internal.ex",
+                ExchangeDeclareOptions {
+                    passive: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .code,
+        reply_code::ACCESS_REFUSED
+    );
+    assert_eq!(
+        broker
+            .declare_exchange_for_conn(
+                Some(low_conn),
+                Some("norights"),
+                "/",
+                "internal.ex",
+                ExchangeDeclareOptions {
+                    exchange_type: "direct".into(),
+                    internal: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .code,
+        reply_code::ACCESS_REFUSED
+    );
+
+    // management_publish must reject internal exchanges.
+    let err = broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: "internal.ex".into(),
+                routing_key: "k".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"nope"),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, reply_code::ACCESS_REFUSED);
+
+    // management_get_messages must reject exclusive queues owned by an active connection.
+    let get_err = broker
+        .management_get_messages("guest", "/", "excl.q", 1, true, false)
+        .await
+        .unwrap_err();
+    assert_eq!(get_err.code, reply_code::RESOURCE_LOCKED);
+
+    broker.close_connection(low_conn);
+    broker.close_connection(admin_conn);
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

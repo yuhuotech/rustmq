@@ -1111,3 +1111,113 @@ async fn keep_alive_watchdog_disconnects_idle_client_and_publishes_will() {
 
     env.shutdown().await;
 }
+
+#[tokio::test]
+async fn mqtt_unauthorized_retained_publish_and_cross_user_takeover_rejected() {
+    let env = TestMqttEnv::start().await;
+    let v = ProtocolVersion::V311;
+
+    env.broker
+        .put_user("alice", Some("apw"), None, Vec::new())
+        .unwrap();
+    env.broker
+        .set_permission(PermissionMeta {
+            user: "alice".into(),
+            vhost: "/".into(),
+            configure: ".*".into(),
+            write: ".*".into(),
+            read: ".*".into(),
+        })
+        .unwrap();
+
+    env.broker
+        .put_user("mallory", Some("mpw"), None, Vec::new())
+        .unwrap();
+    env.broker
+        .set_permission(PermissionMeta {
+            user: "mallory".into(),
+            vhost: "/".into(),
+            configure: "^$".into(),
+            write: "^$".into(),
+            read: "^$".into(),
+        })
+        .unwrap();
+
+    // Alice connects persistently with client_id = "device-1" and publishes a retained message.
+    let mut alice_conn = connect_pkt(v, "device-1", false);
+    alice_conn.username = Some("alice".into());
+    alice_conn.password = Some(Bytes::from_static(b"apw"));
+    let (mut alice, ack) = MqttTestClient::connect(env.addr, alice_conn).await;
+    assert_eq!(ack.code, connack_v3::ACCEPTED);
+
+    alice
+        .send(&MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtLeastOnce,
+            retain: true,
+            topic: "sensors/temp".into(),
+            packet_id: Some(1),
+            properties: MqttProperties::default(),
+            payload: Bytes::from_static(b"21C"),
+        }))
+        .await;
+    assert!(matches!(alice.recv().await, MqttPacket::PubAck(_)));
+
+    // Mallory (no write permission on amq.topic) tries to overwrite the retained message.
+    let mut mal_pub = connect_pkt(v, "mallory-pub", true);
+    mal_pub.username = Some("mallory".into());
+    mal_pub.password = Some(Bytes::from_static(b"mpw"));
+    let (mut mal, ack) = MqttTestClient::connect(env.addr, mal_pub).await;
+    assert_eq!(ack.code, connack_v3::ACCEPTED);
+    mal.send(&MqttPacket::Publish(PublishPacket {
+        dup: false,
+        qos: QoS::AtMostOnce,
+        retain: true,
+        topic: "sensors/temp".into(),
+        packet_id: None,
+        properties: MqttProperties::default(),
+        payload: Bytes::from_static(b"HACKED"),
+    }))
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // A fresh authorized observer subscribing to "sensors/temp" must still receive "21C", not "HACKED".
+    let (mut observer, ack) =
+        MqttTestClient::connect(env.addr, connect_pkt(v, "retained-observer", true)).await;
+    assert_eq!(ack.code, connack_v3::ACCEPTED);
+    observer
+        .send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple("sensors/temp", QoS::AtMostOnce)],
+        }))
+        .await;
+    assert!(matches!(observer.recv().await, MqttPacket::SubAck(_)));
+    match observer.recv().await {
+        MqttPacket::Publish(p) => {
+            assert_eq!(
+                p.payload,
+                Bytes::from_static(b"21C"),
+                "unauthorized user must not overwrite retained message"
+            );
+        }
+        other => panic!("expected retained PUBLISH, got {other:?}"),
+    }
+
+    // Mallory tries to hijack/kick Alice's client_id "device-1" (clean_session=true).
+    let mut mal_hijack = connect_pkt(v, "device-1", true);
+    mal_hijack.username = Some("mallory".into());
+    mal_hijack.password = Some(Bytes::from_static(b"mpw"));
+    let (_, hijack_ack) = MqttTestClient::connect(env.addr, mal_hijack).await;
+    assert_eq!(
+        hijack_ack.code,
+        connack_v3::NOT_AUTHORIZED,
+        "different user must not be allowed to hijack or wipe another user's client_id"
+    );
+
+    // Verify Alice's connection is still alive (PINGREQ -> PINGRESP).
+    alice.send(&MqttPacket::PingReq).await;
+    assert_eq!(alice.recv().await, MqttPacket::PingResp);
+
+    env.shutdown().await;
+}

@@ -24,8 +24,9 @@ use crate::error::{AmqpError, RmqResult, reply_code};
 use crate::persistence::{
     PersistedDelayedEntry, PersistedQueueEntry, decode_log_payload, del_meta_op, del_qmsg_op,
     encode_log_payload, key_binding, key_delayed, key_exchange, key_param, key_perm, key_policy,
-    key_qmsg, key_qmsg_prefix, key_queue, key_stream_offset, key_stream_offset_prefix, key_user,
-    key_vhost, load_log_payload, put_meta_op, put_qmsg_op, recover_all,
+    key_qmsg, key_qmsg_prefix, key_queue, key_stream_offset, key_stream_offset_prefix,
+    key_stream_pub_seq, key_stream_pub_seq_prefix, key_user, key_vhost, load_log_payload,
+    put_meta_op, put_qmsg_op, recover_all,
 };
 use crate::queue::{
     ConsumerEntry, EffectiveQueueLimits, InMemoryPayload, MessageStorage, QueueItem, QueueRuntime,
@@ -374,6 +375,47 @@ impl BrokerState {
             };
         }
         self.check_permission(user, vhost, resource, kind, class_id, method_id)
+    }
+
+    fn check_conn_any_permission(
+        &self,
+        conn_id: Option<u64>,
+        user: Option<&str>,
+        vhost: &str,
+        resource: &str,
+        reply: (u16, u16),
+    ) -> RmqResult<()> {
+        if user.is_none() {
+            return Ok(());
+        }
+        let read_err = match self.check_conn_permission(
+            conn_id,
+            user,
+            vhost,
+            resource,
+            PermissionKind::Read,
+            reply,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        if self
+            .check_conn_permission(conn_id, user, vhost, resource, PermissionKind::Write, reply)
+            .is_ok()
+            || self
+                .check_conn_permission(
+                    conn_id,
+                    user,
+                    vhost,
+                    resource,
+                    PermissionKind::Configure,
+                    reply,
+                )
+                .is_ok()
+        {
+            return Ok(());
+        }
+        Err(read_err)
     }
 
     fn check_user_meta_permission(
@@ -1291,6 +1333,52 @@ impl RabbitMqBroker {
         state.check_user_meta_permission(user, vhost, resource, kind, class_id, method_id)
     }
 
+    pub fn check_user_any_permission(
+        &self,
+        user: &UserMeta,
+        vhost: &str,
+        resource: &str,
+        class_id: u16,
+        method_id: u16,
+    ) -> RmqResult<()> {
+        let state = self.state.lock();
+        let read_err = match state.check_user_meta_permission(
+            user,
+            vhost,
+            resource,
+            PermissionKind::Read,
+            class_id,
+            method_id,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        if state
+            .check_user_meta_permission(
+                user,
+                vhost,
+                resource,
+                PermissionKind::Write,
+                class_id,
+                method_id,
+            )
+            .is_ok()
+            || state
+                .check_user_meta_permission(
+                    user,
+                    vhost,
+                    resource,
+                    PermissionKind::Configure,
+                    class_id,
+                    method_id,
+                )
+                .is_ok()
+        {
+            return Ok(());
+        }
+        Err(read_err)
+    }
+
     pub fn user_has_vhost_access(&self, username: &str, vhost: &str) -> RmqResult<()> {
         let state = self.state.lock();
         if !state.vhosts.contains_key(vhost) {
@@ -2193,6 +2281,7 @@ impl RabbitMqBroker {
             }
 
             if opts.passive {
+                state.check_conn_any_permission(conn_id, user, vhost, name, (40, 10))?;
                 if !state.exchanges.contains_key(&(vhost.to_owned(), name.to_owned())) {
                     return Err(AmqpError::not_found(
                         40,
@@ -2202,6 +2291,15 @@ impl RabbitMqBroker {
                 }
                 return Ok(());
             }
+
+            state.check_conn_permission(
+                conn_id,
+                user,
+                vhost,
+                name,
+                PermissionKind::Configure,
+                (40, 10),
+            )?;
 
             let Some(ex_type) = ExchangeType::parse(&opts.exchange_type) else {
                 return Err(AmqpError::command_invalid(
@@ -2523,6 +2621,7 @@ impl RabbitMqBroker {
             };
 
             if opts.passive {
+                state.check_conn_any_permission(conn_id, user, vhost, &queue_name, (50, 10))?;
                 let Some(q) = state
                     .queues
                     .get(&(vhost.to_owned(), queue_name.clone()))
@@ -2557,6 +2656,15 @@ impl RabbitMqBroker {
                     consumer_count: q.consumers.len() as u32,
                 });
             }
+
+            state.check_conn_permission(
+                conn_id,
+                user,
+                vhost,
+                &queue_name,
+                PermissionKind::Configure,
+                (50, 10),
+            )?;
 
             // Validate queue arguments.
             let queue_type = match opts
@@ -2890,15 +2998,19 @@ impl RabbitMqBroker {
             }
         }
         if q.meta.queue_type == QueueType::Stream {
-            let soff_prefix = key_stream_offset_prefix(vhost, name);
-            for (k, _) in self
-                .kv
-                .scan_prefix(KvNamespace::RabbitMqQueueState, &soff_prefix)?
-            {
-                kv_ops.push(KvBatchOp::Delete {
-                    namespace: KvNamespace::RabbitMqQueueState,
-                    key: k,
-                });
+            for prefix in [
+                key_stream_offset_prefix(vhost, name),
+                key_stream_pub_seq_prefix(vhost, name),
+            ] {
+                for (k, _) in self
+                    .kv
+                    .scan_prefix(KvNamespace::RabbitMqQueueState, &prefix)?
+                {
+                    kv_ops.push(KvBatchOp::Delete {
+                        namespace: KvNamespace::RabbitMqQueueState,
+                        key: k,
+                    });
+                }
             }
             if let Some(slog) = self
                 .streams
@@ -3099,6 +3211,7 @@ impl RabbitMqBroker {
     ) -> RmqResult<()> {
         validate_no_nul("vhost name", vhost, 60, 80)?;
         validate_no_nul("stream name", queue, 60, 80)?;
+        validate_no_nul("stream offset reference", reference, 60, 80)?;
         let _ = self.get_stream_log(vhost, queue, 60, 80)?;
         let key = key_stream_offset(vhost, queue, reference);
         self.kv
@@ -3114,6 +3227,7 @@ impl RabbitMqBroker {
     ) -> RmqResult<Option<u64>> {
         validate_no_nul("vhost name", vhost, 60, 80)?;
         validate_no_nul("stream name", queue, 60, 80)?;
+        validate_no_nul("stream offset reference", reference, 60, 80)?;
         let _ = self.get_stream_log(vhost, queue, 60, 80)?;
         let key = key_stream_offset(vhost, queue, reference);
         let Some(raw) = self.kv.get(KvNamespace::RabbitMqQueueState, &key)? else {
@@ -3126,6 +3240,46 @@ impl RabbitMqBroker {
             raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
         ]);
         Ok(Some(offset))
+    }
+
+    pub fn stream_store_publisher_seq(
+        &self,
+        vhost: &str,
+        queue: &str,
+        publisher_ref: &str,
+        seq: u64,
+    ) -> RmqResult<()> {
+        validate_no_nul("vhost name", vhost, 60, 80)?;
+        validate_no_nul("stream name", queue, 60, 80)?;
+        validate_no_nul("publisher reference", publisher_ref, 60, 80)?;
+        let _ = self.get_stream_log(vhost, queue, 60, 80)?;
+        let key = key_stream_pub_seq(vhost, queue, publisher_ref);
+        self.kv
+            .put(KvNamespace::RabbitMqQueueState, &key, &seq.to_be_bytes())?;
+        Ok(())
+    }
+
+    pub fn stream_query_publisher_seq(
+        &self,
+        vhost: &str,
+        queue: &str,
+        publisher_ref: &str,
+    ) -> RmqResult<Option<u64>> {
+        validate_no_nul("vhost name", vhost, 60, 80)?;
+        validate_no_nul("stream name", queue, 60, 80)?;
+        validate_no_nul("publisher reference", publisher_ref, 60, 80)?;
+        let _ = self.get_stream_log(vhost, queue, 60, 80)?;
+        let key = key_stream_pub_seq(vhost, queue, publisher_ref);
+        let Some(raw) = self.kv.get(KvNamespace::RabbitMqQueueState, &key)? else {
+            return Ok(None);
+        };
+        if raw.len() != 8 {
+            return Ok(None);
+        }
+        let seq = u64::from_be_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]);
+        Ok(Some(seq))
     }
 
     pub fn stream_subscribe_notify(&self, vhost: &str, queue: &str) -> RmqResult<Arc<Notify>> {
@@ -4268,6 +4422,26 @@ impl RabbitMqBroker {
                     format!("NOT_FOUND - vhost '{vhost}' not found"),
                 ));
             }
+            let Some(ex) = state.exchanges.get(&(vhost.to_owned(), req.exchange.clone())) else {
+                return Err(AmqpError::not_found(
+                    60,
+                    40,
+                    format!(
+                        "NOT_FOUND - no exchange '{}' in vhost '{vhost}'",
+                        req.exchange
+                    ),
+                ));
+            };
+            if ex.meta.internal {
+                return Err(AmqpError::access_refused(
+                    60,
+                    40,
+                    format!(
+                        "ACCESS_REFUSED - cannot publish to internal exchange '{}'",
+                        req.exchange
+                    ),
+                ));
+            }
             if !req.exchange.is_empty() {
                 state.check_permission(
                     Some(user),
@@ -4307,6 +4481,26 @@ impl RabbitMqBroker {
                     60,
                     40,
                     format!("NOT_FOUND - vhost '{vhost}' not found"),
+                ));
+            }
+            let Some(ex) = state.exchanges.get(&(vhost.to_owned(), req.exchange.clone())) else {
+                return Err(AmqpError::not_found(
+                    60,
+                    40,
+                    format!(
+                        "NOT_FOUND - no exchange '{}' in vhost '{vhost}'",
+                        req.exchange
+                    ),
+                ));
+            };
+            if ex.meta.internal {
+                return Err(AmqpError::access_refused(
+                    60,
+                    40,
+                    format!(
+                        "ACCESS_REFUSED - cannot publish to internal exchange '{}'",
+                        req.exchange
+                    ),
                 ));
             }
             let target = if !req.exchange.is_empty() {
@@ -5126,6 +5320,13 @@ impl RabbitMqBroker {
             let mut to_requeue = Vec::new();
 
             if let Some(q) = state.queues.get_mut(&(vhost.to_owned(), queue.to_owned())) {
+                if q.meta.exclusive {
+                    return Err(AmqpError::resource_locked(
+                        60,
+                        70,
+                        format!("RESOURCE_LOCKED - cannot get from exclusive queue '{queue}'"),
+                    ));
+                }
                 if q.meta.queue_type == QueueType::Stream {
                     if let Some(slog) = self
                         .streams

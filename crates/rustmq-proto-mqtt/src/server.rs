@@ -81,12 +81,14 @@ enum OutboundQos2State {
 
 #[derive(Debug, Clone, Default)]
 struct PersistentSession {
+    owner_user: String,
     subscriptions: HashMap<String, SubscriptionEntry>,
     inbound_qos2: HashMap<u16, PendingInboundQos2>,
 }
 
 struct ActiveClientEntry {
     token: u64,
+    owner_user: String,
     kick_tx: watch::Sender<bool>,
 }
 
@@ -147,17 +149,38 @@ impl MqttServerState {
         &self,
         vhost: &str,
         client_id: &str,
-    ) -> (u64, watch::Receiver<bool>) {
+        username: &str,
+    ) -> std::result::Result<(u64, watch::Receiver<bool>), ()> {
+        let key = (vhost.to_owned(), client_id.to_owned());
+        if let Some(saved) = self.sessions.get(&key)
+            && !saved.owner_user.is_empty()
+            && saved.owner_user != username
+        {
+            return Err(());
+        }
         let token = self.next_session_token.fetch_add(1, Ordering::Relaxed) + 1;
         let (kick_tx, kick_rx) = watch::channel(false);
-        let key = (vhost.to_owned(), client_id.to_owned());
-        if let Some(prev) = self
-            .active_clients
-            .insert(key, ActiveClientEntry { token, kick_tx })
-        {
-            let _ = prev.kick_tx.send(true);
+        match self.active_clients.entry(key) {
+            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                if occ.get().owner_user != username {
+                    return Err(());
+                }
+                let prev = occ.insert(ActiveClientEntry {
+                    token,
+                    owner_user: username.to_owned(),
+                    kick_tx,
+                });
+                let _ = prev.kick_tx.send(true);
+            }
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                vac.insert(ActiveClientEntry {
+                    token,
+                    owner_user: username.to_owned(),
+                    kick_tx,
+                });
+            }
         }
-        (token, kick_rx)
+        Ok((token, kick_rx))
     }
 
     /// Remove our active entry only if no newer connection replaced it.
@@ -380,8 +403,18 @@ where
     let username = user_meta.name;
     let user_jwt = user_meta.jwt;
 
-    // 4. Register active client (triggers takeover kick if same client_id is already connected).
-    let (session_token, mut kick_rx) = state.register_active_client(&vhost, &client_id);
+    // 4. Register active client (rejects cross-user client_id hijack; kicks only same-user duplicates).
+    let Ok((session_token, mut kick_rx)) =
+        state.register_active_client(&vhost, &client_id, &username)
+    else {
+        let code = if version.is_v5() {
+            reason_v5::NOT_AUTHORIZED
+        } else {
+            connack_v3::NOT_AUTHORIZED
+        };
+        let _ = send_connack(&mut stream, version, false, code, MqttProperties::default()).await;
+        return Ok(());
+    };
 
     // Register connection & channel 1 inside RabbitMqBroker.
     let mut client_props = FieldTable::new();
@@ -753,6 +786,7 @@ where
             state.sessions.insert(
                 (vhost.clone(), client_id.clone()),
                 PersistentSession {
+                    owner_user: username.clone(),
                     subscriptions: durable_subs,
                     inbound_qos2: session.inbound_qos2,
                 },
@@ -1378,6 +1412,7 @@ impl MqttSession {
         self.state.sessions.insert(
             (self.vhost.clone(), self.client_id.clone()),
             PersistentSession {
+                owner_user: self.username.clone(),
                 subscriptions: durable_subs,
                 inbound_qos2: self.inbound_qos2.clone(),
             },
@@ -1417,18 +1452,6 @@ impl MqttSession {
         properties: MqttProperties,
         tag_origin_conn: bool,
     ) -> Result<()> {
-        if retain {
-            self.state.set_retained(
-                &self.vhost,
-                RetainedMessage {
-                    topic: topic.to_owned(),
-                    payload: payload.clone(),
-                    qos,
-                    properties: properties.clone(),
-                },
-            );
-        }
-
         let routing_key = mqtt_topic_to_amqp_routing_key(topic);
         let basic_props = mqtt_to_amqp_properties(
             topic,
@@ -1448,11 +1471,25 @@ impl MqttSession {
                     mandatory: false,
                     immediate: false,
                     properties: basic_props,
-                    body: payload,
+                    body: payload.clone(),
                 },
             )
             .await
-            .map_err(|e| RustMqError::Protocol(e.to_string()))
+            .map_err(|e| RustMqError::Protocol(e.to_string()))?;
+
+        // Update retained store only after the broker authorized and accepted the publish.
+        if retain {
+            self.state.set_retained(
+                &self.vhost,
+                RetainedMessage {
+                    topic: topic.to_owned(),
+                    payload,
+                    qos,
+                    properties,
+                },
+            );
+        }
+        Ok(())
     }
 
     async fn handle_broker_delivery<W: AsyncWrite + Unpin>(

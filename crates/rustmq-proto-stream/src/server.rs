@@ -8,7 +8,8 @@ use bytes::Bytes;
 use rustmq_common::{Result, RustMqError};
 use rustmq_core_rmq::{
     AmqpError, BasicProperties, BindingDestinationType, ExchangeDeclareOptions, FieldTable,
-    FieldValue, QueueDeclareOptions, QueueType, RabbitMqBroker, StreamEntry, UserMeta, reply_code,
+    FieldValue, PermissionKind, QueueDeclareOptions, QueueType, RabbitMqBroker, StreamEntry,
+    UserMeta, reply_code,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::net::TcpListener;
@@ -36,8 +37,8 @@ const UNBOUNDED_CHUNK_BUDGET: usize = 1_048_576;
 /// Outbound per-connection frame queue capacity.
 const OUTBOUND_QUEUE_CAP: usize = 512;
 
-/// Reserved KV reference prefix used to persist publisher sequences inside the stream's offset namespace.
-const PUB_SEQ_REF_PREFIX: &str = "\0__rmq_pub_seq__:";
+/// Maximum consecutive failed SASL authentications permitted per connection.
+const MAX_FAILED_AUTH_ATTEMPTS: u8 = 5;
 
 /// Configuration for the RabbitMQ Stream Binary Protocol TCP server (default port `5552`).
 #[derive(Debug, Clone)]
@@ -232,6 +233,7 @@ struct ConnectionState {
     config: StreamServerConfig,
     outbound_tx: mpsc::Sender<Bytes>,
     authenticated_user: Option<UserMeta>,
+    failed_auth_attempts: u8,
     vhost: Option<String>,
     negotiated_frame_max: u32,
     negotiated_heartbeat_secs: u32,
@@ -240,6 +242,50 @@ struct ConnectionState {
 }
 
 impl ConnectionState {
+    fn check_perm(
+        &self,
+        vhost: &str,
+        resource: &str,
+        kind: PermissionKind,
+    ) -> std::result::Result<(), ResponseCode> {
+        let Some(user) = self.authenticated_user.as_ref() else {
+            return Err(ResponseCode::AccessRefused);
+        };
+        self.broker
+            .check_user_permission(user, vhost, resource, kind, 60, 0)
+            .map_err(|e| map_amqp_error(&e))
+    }
+
+    fn check_any_perm(&self, vhost: &str, resource: &str) -> std::result::Result<(), ResponseCode> {
+        let Some(user) = self.authenticated_user.as_ref() else {
+            return Err(ResponseCode::AccessRefused);
+        };
+        self.broker
+            .check_user_any_permission(user, vhost, resource, 60, 0)
+            .map_err(|e| map_amqp_error(&e))
+    }
+
+    fn check_read_or_write(
+        &self,
+        vhost: &str,
+        resource: &str,
+    ) -> std::result::Result<(), ResponseCode> {
+        let Some(user) = self.authenticated_user.as_ref() else {
+            return Err(ResponseCode::AccessRefused);
+        };
+        if self
+            .broker
+            .check_user_permission(user, vhost, resource, PermissionKind::Read, 60, 0)
+            .is_ok()
+            || self
+                .broker
+                .check_user_permission(user, vhost, resource, PermissionKind::Write, 60, 0)
+                .is_ok()
+        {
+            return Ok(());
+        }
+        Err(ResponseCode::AccessRefused)
+    }
     async fn send(&self, cmd: &StreamCommand) -> Result<()> {
         let framed = encode_framed_command(cmd)?;
         self.outbound_tx
@@ -310,6 +356,7 @@ where
         config,
         outbound_tx,
         authenticated_user: None,
+        failed_auth_attempts: 0,
         vhost: None,
         negotiated_frame_max: initial_frame_max,
         negotiated_heartbeat_secs: initial_heartbeat,
@@ -501,6 +548,7 @@ async fn dispatch_command(conn: &mut ConnectionState, cmd: StreamCommand) -> Res
             };
 
             if let Some(user_meta) = conn.broker.authenticate(username, password) {
+                conn.failed_auth_attempts = 0;
                 conn.authenticated_user = Some(user_meta);
                 conn.send(&StreamCommand::SaslAuthenticateResponse {
                     correlation_id,
@@ -515,12 +563,16 @@ async fn dispatch_command(conn: &mut ConnectionState, cmd: StreamCommand) -> Res
                 })
                 .await?;
             } else {
+                conn.failed_auth_attempts = conn.failed_auth_attempts.saturating_add(1);
                 conn.send(&StreamCommand::SaslAuthenticateResponse {
                     correlation_id,
                     code: ResponseCode::AuthenticationFailure,
                     sasl_opaque_data: None,
                 })
                 .await?;
+                if conn.failed_auth_attempts >= MAX_FAILED_AUTH_ATTEMPTS {
+                    return Ok(ContinueAction::Close);
+                }
             }
         }
         StreamCommand::TuneResponse {
@@ -758,18 +810,26 @@ async fn dispatch_command(conn: &mut ConnectionState, cmd: StreamCommand) -> Res
             stream,
             offset,
         } => {
-            if let Some(vhost) = conn.vhost.as_deref()
-                && let Err(e) = conn
+            if let Some(vhost) = conn.vhost.as_deref() {
+                if conn.check_read_or_write(vhost, &stream).is_err() {
+                    debug!(
+                        peer = %conn.peer_addr,
+                        stream = %stream,
+                        reference = %reference,
+                        "StoreOffset refused due to missing stream permission"
+                    );
+                } else if let Err(e) = conn
                     .broker
                     .stream_store_offset(vhost, &stream, &reference, offset)
-            {
-                debug!(
-                    peer = %conn.peer_addr,
-                    stream = %stream,
-                    reference = %reference,
-                    error = %e,
-                    "StoreOffset ignored error"
-                );
+                {
+                    debug!(
+                        peer = %conn.peer_addr,
+                        stream = %stream,
+                        reference = %reference,
+                        error = %e,
+                        "StoreOffset ignored error"
+                    );
+                }
             }
         }
         StreamCommand::QueryOffset {
@@ -889,6 +949,9 @@ fn handle_create_stream(
     if stream.is_empty() {
         return ResponseCode::PreconditionFailed;
     }
+    if let Err(code) = conn.check_perm(vhost, stream, PermissionKind::Configure) {
+        return code;
+    }
 
     let field_args = match build_stream_queue_arguments(arguments) {
         Ok(args) => args,
@@ -916,16 +979,7 @@ fn handle_create_stream(
         arguments: field_args,
     };
 
-    match conn
-        .broker
-        .declare_queue(
-            None,
-            conn.authenticated_user.as_ref().map(|u| u.name.as_str()),
-            vhost,
-            stream,
-            opts,
-        )
-    {
+    match conn.broker.declare_queue(None, None, vhost, stream, opts) {
         Ok(_) => ResponseCode::Ok,
         Err(e) => map_amqp_error(&e),
     }
@@ -935,20 +989,18 @@ fn handle_delete_stream(conn: &ConnectionState, stream: &str) -> ResponseCode {
     let Some(vhost) = conn.vhost.as_deref() else {
         return ResponseCode::AccessRefused;
     };
+    if let Err(code) = conn.check_perm(vhost, stream, PermissionKind::Configure) {
+        return code;
+    }
 
     if let Err(e) = conn.broker.stream_info(vhost, stream) {
         return map_amqp_error(&e);
     }
 
-    match conn.broker.delete_queue(
-        None,
-        conn.authenticated_user.as_ref().map(|u| u.name.as_str()),
-        vhost,
-        stream,
-        false,
-        false,
-        true,
-    ) {
+    match conn
+        .broker
+        .delete_queue(None, None, vhost, stream, false, false, true)
+    {
         Ok(_) => ResponseCode::Ok,
         Err(e) => map_amqp_error(&e),
     }
@@ -979,6 +1031,15 @@ fn handle_metadata(
 
     let mut out = Vec::with_capacity(requested_streams.len());
     for stream in requested_streams {
+        if let Err(code) = conn.check_any_perm(vhost, stream) {
+            out.push(StreamMetadata {
+                stream: stream.clone(),
+                code,
+                leader_ref: u16::MAX,
+                replica_refs: Vec::new(),
+            });
+            continue;
+        }
         match conn.broker.stream_info(vhost, stream) {
             Ok(_) => out.push(StreamMetadata {
                 stream: stream.clone(),
@@ -1013,6 +1074,9 @@ fn handle_declare_publisher(
     let Some(vhost) = conn.vhost.as_deref() else {
         return ResponseCode::AccessRefused;
     };
+    if let Err(code) = conn.check_perm(vhost, &stream, PermissionKind::Write) {
+        return code;
+    }
     if conn.publishers.contains_key(&publisher_id) {
         return ResponseCode::PreconditionFailed;
     }
@@ -1071,17 +1135,28 @@ async fn handle_publish(
             .await;
     };
 
-    let has_ref = !publisher.reference.is_empty();
-    let seq_ref = if has_ref {
-        Some(publisher_seq_reference(&publisher.reference))
-    } else {
-        None
-    };
+    if let Err(code) = conn.check_perm(vhost, &publisher.stream, PermissionKind::Write) {
+        let errors = messages
+            .into_iter()
+            .map(|m| PublishErrorEntry {
+                publishing_id: m.publishing_id,
+                code,
+            })
+            .collect();
+        return conn
+            .send(&StreamCommand::PublishError {
+                publisher_id,
+                errors,
+            })
+            .await;
+    }
 
-    let mut last_seq: Option<u64> = if let Some(ref key) = seq_ref {
+    let has_ref = !publisher.reference.is_empty();
+
+    let mut last_seq: Option<u64> = if has_ref {
         match conn
             .broker
-            .stream_query_offset(vhost, &publisher.stream, key)
+            .stream_query_publisher_seq(vhost, &publisher.stream, &publisher.reference)
         {
             Ok(seq) => seq,
             Err(e) => {
@@ -1145,10 +1220,13 @@ async fn handle_publish(
     }
 
     if seq_dirty
-        && let (Some(key), Some(seq)) = (seq_ref.as_deref(), last_seq)
-        && let Err(e) = conn
-            .broker
-            .stream_store_offset(vhost, &publisher.stream, key, seq)
+        && let Some(seq) = last_seq
+        && let Err(e) = conn.broker.stream_store_publisher_seq(
+            vhost,
+            &publisher.stream,
+            &publisher.reference,
+            seq,
+        )
     {
         warn!(
             peer = %conn.peer_addr,
@@ -1184,6 +1262,9 @@ fn handle_query_publisher_sequence(
     let Some(vhost) = conn.vhost.as_deref() else {
         return (ResponseCode::AccessRefused, 0);
     };
+    if let Err(code) = conn.check_perm(vhost, stream, PermissionKind::Write) {
+        return (code, 0);
+    }
     if publisher_reference.is_empty() {
         return match conn.broker.stream_info(vhost, stream) {
             Ok(_) => (ResponseCode::Ok, 0),
@@ -1191,8 +1272,10 @@ fn handle_query_publisher_sequence(
         };
     }
 
-    let seq_ref = publisher_seq_reference(publisher_reference);
-    match conn.broker.stream_query_offset(vhost, stream, &seq_ref) {
+    match conn
+        .broker
+        .stream_query_publisher_seq(vhost, stream, publisher_reference)
+    {
         Ok(Some(seq)) => (ResponseCode::Ok, seq),
         Ok(None) => (ResponseCode::Ok, 0),
         Err(e) => (map_amqp_error(&e), 0),
@@ -1216,6 +1299,15 @@ async fn handle_subscribe(
             })
             .await;
     };
+
+    if let Err(code) = conn.check_perm(&vhost, &stream, PermissionKind::Read) {
+        return conn
+            .send(&StreamCommand::SubscribeResponse {
+                correlation_id,
+                code,
+            })
+            .await;
+    }
 
     if conn.subscriptions.contains_key(&subscription_id) {
         return conn
@@ -1402,6 +1494,9 @@ fn handle_query_offset(
     let Some(vhost) = conn.vhost.as_deref() else {
         return (ResponseCode::AccessRefused, 0);
     };
+    if let Err(code) = conn.check_perm(vhost, stream, PermissionKind::Read) {
+        return (code, 0);
+    }
     match conn.broker.stream_query_offset(vhost, stream, reference) {
         Ok(Some(offset)) => (ResponseCode::Ok, offset),
         Ok(None) => (ResponseCode::NoOffset, 0),
@@ -1417,6 +1512,9 @@ fn handle_route(
     let Some(vhost) = conn.vhost.as_deref() else {
         return (ResponseCode::AccessRefused, Vec::new());
     };
+    if let Err(code) = conn.check_any_perm(vhost, super_stream) {
+        return (code, Vec::new());
+    }
     if conn.broker.get_exchange(vhost, super_stream).is_none() {
         return (ResponseCode::StreamDoesNotExist, Vec::new());
     }
@@ -1452,6 +1550,9 @@ fn handle_partitions(conn: &ConnectionState, super_stream: &str) -> (ResponseCod
     let Some(vhost) = conn.vhost.as_deref() else {
         return (ResponseCode::AccessRefused, Vec::new());
     };
+    if let Err(code) = conn.check_any_perm(vhost, super_stream) {
+        return (code, Vec::new());
+    }
     if conn.broker.get_exchange(vhost, super_stream).is_none() {
         return (ResponseCode::StreamDoesNotExist, Vec::new());
     }
@@ -1485,6 +1586,9 @@ fn handle_stream_stats(conn: &ConnectionState, stream: &str) -> (ResponseCode, V
     let Some(vhost) = conn.vhost.as_deref() else {
         return (ResponseCode::AccessRefused, Vec::new());
     };
+    if let Err(code) = conn.check_perm(vhost, stream, PermissionKind::Read) {
+        return (code, Vec::new());
+    }
     match conn.broker.stream_info(vhost, stream) {
         Ok(info) => {
             let first = i64::try_from(info.first_offset).unwrap_or(i64::MAX);
@@ -1519,9 +1623,30 @@ fn handle_create_super_stream(
         return ResponseCode::PreconditionFailed;
     }
 
+    // Verify all required permissions up front before mutating any broker metadata.
+    if let Err(code) = conn.check_perm(vhost, name, PermissionKind::Configure) {
+        return code;
+    }
+    if let Err(code) = conn.check_perm(vhost, name, PermissionKind::Read) {
+        return code;
+    }
+    for part in partitions {
+        if let Err(code) = conn.check_perm(vhost, part, PermissionKind::Configure) {
+            return code;
+        }
+        if let Err(code) = conn.check_perm(vhost, part, PermissionKind::Write) {
+            return code;
+        }
+    }
+
+    let field_args = match build_stream_queue_arguments(arguments) {
+        Ok(a) => a,
+        Err(code) => return code,
+    };
+
     let already_exists = conn.broker.get_exchange(vhost, name).is_some();
     if let Err(e) = conn.broker.declare_exchange(
-        conn.authenticated_user.as_ref().map(|u| u.name.as_str()),
+        None,
         vhost,
         name,
         ExchangeDeclareOptions {
@@ -1536,11 +1661,6 @@ fn handle_create_super_stream(
         return map_amqp_error(&e);
     }
 
-    let field_args = match build_stream_queue_arguments(arguments) {
-        Ok(a) => a,
-        Err(code) => return code,
-    };
-
     for (idx, (part, key)) in partitions.iter().zip(binding_keys.iter()).enumerate() {
         let q_opts = QueueDeclareOptions {
             passive: false,
@@ -1549,13 +1669,7 @@ fn handle_create_super_stream(
             auto_delete: false,
             arguments: field_args.clone(),
         };
-        if let Err(e) = conn.broker.declare_queue(
-            None,
-            conn.authenticated_user.as_ref().map(|u| u.name.as_str()),
-            vhost,
-            part,
-            q_opts,
-        ) {
+        if let Err(e) = conn.broker.declare_queue(None, None, vhost, part, q_opts) {
             return map_amqp_error(&e);
         }
         let mut bind_args = FieldTable::new();
@@ -1563,15 +1677,10 @@ fn handle_create_super_stream(
             "x-stream-partition-order".into(),
             FieldValue::LongLongInt(idx as i64),
         );
-        if let Err(e) = conn.broker.bind_queue(
-            None,
-            conn.authenticated_user.as_ref().map(|u| u.name.as_str()),
-            vhost,
-            part,
-            name,
-            key,
-            bind_args,
-        ) {
+        if let Err(e) = conn
+            .broker
+            .bind_queue(None, None, vhost, part, name, key, bind_args)
+        {
             return map_amqp_error(&e);
         }
     }
@@ -1587,10 +1696,17 @@ fn handle_delete_super_stream(conn: &ConnectionState, name: &str) -> ResponseCod
     let Some(vhost) = conn.vhost.as_deref() else {
         return ResponseCode::AccessRefused;
     };
+    if name.is_empty() || name.starts_with("amq.") {
+        return ResponseCode::AccessRefused;
+    }
+    if let Err(code) = conn.check_perm(vhost, name, PermissionKind::Configure) {
+        return code;
+    }
     if conn.broker.get_exchange(vhost, name).is_none() {
         return ResponseCode::StreamDoesNotExist;
     }
-    let parts: Vec<String> = conn
+
+    let bound_queues: Vec<String> = conn
         .broker
         .list_explicit_bindings(Some(vhost))
         .into_iter()
@@ -1598,27 +1714,31 @@ fn handle_delete_super_stream(conn: &ConnectionState, name: &str) -> ResponseCod
         .map(|b| b.destination)
         .collect();
 
-    for part in parts {
-        let _ = conn.broker.delete_queue(
-            None,
-            conn.authenticated_user.as_ref().map(|u| u.name.as_str()),
-            vhost,
-            &part,
-            false,
-            false,
-            false,
-        );
+    // Only delete stream-type partition queues, and authorize every partition before deleting any.
+    let mut stream_parts = Vec::with_capacity(bound_queues.len());
+    for qname in bound_queues {
+        let Some(stats) = conn.broker.get_queue_stats(vhost, &qname) else {
+            continue;
+        };
+        if stats.meta.queue_type != QueueType::Stream {
+            return ResponseCode::PreconditionFailed;
+        }
+        if let Err(code) = conn.check_perm(vhost, &qname, PermissionKind::Configure) {
+            return code;
+        }
+        stream_parts.push(qname);
     }
 
-    match conn
-        .broker
-        .delete_exchange(
-            conn.authenticated_user.as_ref().map(|u| u.name.as_str()),
-            vhost,
-            name,
-            false,
-        )
-    {
+    for part in stream_parts {
+        if let Err(e) = conn
+            .broker
+            .delete_queue(None, None, vhost, &part, false, false, false)
+        {
+            return map_amqp_error(&e);
+        }
+    }
+
+    match conn.broker.delete_exchange(None, vhost, name, false) {
         Ok(true) => ResponseCode::Ok,
         Ok(false) => ResponseCode::StreamDoesNotExist,
         Err(e) => map_amqp_error(&e),
@@ -1640,14 +1760,18 @@ fn server_peer_properties() -> Vec<(String, String)> {
 
 fn parse_sasl_plain(opaque: &[u8]) -> std::result::Result<(&str, &str), ResponseCode> {
     let mut parts = opaque.split(|&b| b == 0);
-    let _authzid = parts.next().ok_or(ResponseCode::SaslError)?;
+    let authzid_bytes = parts.next().ok_or(ResponseCode::SaslError)?;
     let user_bytes = parts.next().ok_or(ResponseCode::SaslError)?;
     let pass_bytes = parts.next().ok_or(ResponseCode::SaslError)?;
     if parts.next().is_some() {
         return Err(ResponseCode::SaslError);
     }
+    let authzid = std::str::from_utf8(authzid_bytes).map_err(|_| ResponseCode::SaslError)?;
     let user = std::str::from_utf8(user_bytes).map_err(|_| ResponseCode::SaslError)?;
     let pass = std::str::from_utf8(pass_bytes).map_err(|_| ResponseCode::SaslError)?;
+    if !authzid.is_empty() && authzid != user {
+        return Err(ResponseCode::AuthenticationFailure);
+    }
     Ok((user, pass))
 }
 
@@ -1670,13 +1794,6 @@ async fn build_heartbeat_interval(heartbeat_secs: u32) -> Option<tokio::time::In
     // Consume the immediate first tick so heartbeats fire after one full period.
     iv.tick().await;
     Some(iv)
-}
-
-fn publisher_seq_reference(publisher_ref: &str) -> String {
-    let mut s = String::with_capacity(PUB_SEQ_REF_PREFIX.len() + publisher_ref.len());
-    s.push_str(PUB_SEQ_REF_PREFIX);
-    s.push_str(publisher_ref);
-    s
 }
 
 fn build_stream_queue_arguments(

@@ -6,7 +6,10 @@ use std::time::Duration;
 use bytes::{BufMut, Bytes, BytesMut};
 use rustmq_common::ByteSize;
 use rustmq_config::RustMqConfig;
-use rustmq_core_rmq::{BasicProperties, RabbitMqBroker, StreamEntry, StreamOffsetSpec};
+use rustmq_core_rmq::{
+    BasicProperties, ExchangeDeclareOptions, FieldTable, PermissionMeta, QueueDeclareOptions,
+    RabbitMqBroker, StreamEntry, StreamOffsetSpec,
+};
 use rustmq_proto_stream::{
     BrokerInfo, CommandVersion, DEFAULT_OSIRIS_EPOCH, OSIRIS_CHUNK_TYPE_USER, OSIRIS_HEADER_LEN,
     OSIRIS_MAGIC_VERSION, PROTOCOL_VERSION_1, PROTOCOL_VERSION_2, PublishErrorEntry,
@@ -1737,6 +1740,255 @@ async fn live_tcp_super_stream_route_partitions_stats_and_frame_too_large() {
     assert_eq!(
         encode_framed_command(&sample).unwrap(),
         frame_bytes(&encode_command(&sample).unwrap()).unwrap()
+    );
+
+    let _ = shutdown_tx.send(true);
+    server_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn stream_per_resource_authorization_pubseq_isolation_and_delete_super_stream_safety() {
+    let dir = tempdir().unwrap();
+    let (addr, _storage, broker, shutdown_tx, server_handle) =
+        start_test_server(dir.path(), 1_048_576, 0).await;
+
+    // Create two streams as guest, plus a classic queue bound to amq.direct and a custom exchange.
+    let mut admin = TcpStream::connect(addr).await.unwrap();
+    handshake_and_open(&mut admin, "guest", "guest", "/", 1_048_576, 0).await;
+    for (cid, name) in [(1, "allowed.s"), (2, "secret.s")] {
+        send_cmd(
+            &mut admin,
+            &StreamCommand::Create {
+                correlation_id: cid,
+                stream: name.into(),
+                arguments: vec![],
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_cmd(&mut admin).await,
+            StreamCommand::CreateResponse {
+                correlation_id: cid,
+                code: ResponseCode::Ok,
+            }
+        );
+    }
+
+    broker
+        .declare_queue(None, None, "/", "victim.classic", QueueDeclareOptions::default())
+        .unwrap();
+    broker
+        .bind_queue(
+            None,
+            None,
+            "/",
+            "victim.classic",
+            "amq.direct",
+            "k",
+            FieldTable::new(),
+        )
+        .unwrap();
+    broker
+        .declare_exchange(
+            None,
+            "/",
+            "custom.ex",
+            ExchangeDeclareOptions {
+                exchange_type: "direct".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker
+        .bind_queue(
+            None,
+            None,
+            "/",
+            "victim.classic",
+            "custom.ex",
+            "k",
+            FieldTable::new(),
+        )
+        .unwrap();
+
+    // Provision a read-only user restricted to "^allowed\\..*" and a write-only user restricted to "^allowed\\..*".
+    broker
+        .put_user("reader", Some("rpass"), None, Vec::new())
+        .unwrap();
+    broker
+        .set_permission(PermissionMeta {
+            user: "reader".into(),
+            vhost: "/".into(),
+            configure: "^$".into(),
+            write: "^$".into(),
+            read: "^allowed\\..*".into(),
+        })
+        .unwrap();
+    broker
+        .put_user("writer", Some("wpass"), None, Vec::new())
+        .unwrap();
+    broker
+        .set_permission(PermissionMeta {
+            user: "writer".into(),
+            vhost: "/".into(),
+            configure: "^$".into(),
+            write: "^allowed\\..*".into(),
+            read: "^$".into(),
+        })
+        .unwrap();
+
+    // 1) DeleteSuperStream on built-in exchange must fail and MUST NOT delete bound classic queues.
+    send_cmd(
+        &mut admin,
+        &StreamCommand::DeleteSuperStream {
+            correlation_id: 10,
+            name: "amq.direct".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut admin).await,
+        StreamCommand::DeleteSuperStreamResponse {
+            correlation_id: 10,
+            code: ResponseCode::AccessRefused,
+        }
+    );
+    assert!(
+        broker.get_queue_stats("/", "victim.classic").is_some(),
+        "DeleteSuperStream on amq.direct must not delete bound classic queue"
+    );
+
+    // 2) Reader cannot DeclarePublisher, Subscribe to secret.s, or QueryPublisherSequence.
+    let mut reader = TcpStream::connect(addr).await.unwrap();
+    handshake_and_open(&mut reader, "reader", "rpass", "/", 1_048_576, 0).await;
+
+    send_cmd(
+        &mut reader,
+        &StreamCommand::DeclarePublisher {
+            correlation_id: 20,
+            publisher_id: 1,
+            publisher_reference: "bad-pub".into(),
+            stream: "allowed.s".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut reader).await,
+        StreamCommand::DeclarePublisherResponse {
+            correlation_id: 20,
+            code: ResponseCode::AccessRefused,
+        }
+    );
+
+    send_cmd(
+        &mut reader,
+        &StreamCommand::Subscribe {
+            correlation_id: 21,
+            subscription_id: 1,
+            stream: "secret.s".into(),
+            offset: StreamOffsetSpec::First,
+            credit: 1,
+            properties: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut reader).await,
+        StreamCommand::SubscribeResponse {
+            correlation_id: 21,
+            code: ResponseCode::AccessRefused,
+        }
+    );
+
+    send_cmd(
+        &mut reader,
+        &StreamCommand::Metadata {
+            correlation_id: 22,
+            streams: vec!["allowed.s".into(), "secret.s".into()],
+        },
+    )
+    .await;
+    match recv_cmd(&mut reader).await {
+        StreamCommand::MetadataResponse { streams, .. } => {
+            assert_eq!(streams[0].code, ResponseCode::Ok);
+            assert_eq!(streams[1].code, ResponseCode::AccessRefused);
+        }
+        other => panic!("expected MetadataResponse, got {other:?}"),
+    }
+
+    send_cmd(
+        &mut reader,
+        &StreamCommand::DeleteSuperStream {
+            correlation_id: 23,
+            name: "custom.ex".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut reader).await,
+        StreamCommand::DeleteSuperStreamResponse {
+            correlation_id: 23,
+            code: ResponseCode::AccessRefused,
+        }
+    );
+    assert!(
+        broker.get_queue_stats("/", "victim.classic").is_some(),
+        "unauthorized DeleteSuperStream must not delete bound queues"
+    );
+
+    // 3) Reader attempting to poison publisher deduplication sequence via StoreOffset must fail/have no effect.
+    send_cmd(
+        &mut reader,
+        &StreamCommand::StoreOffset {
+            reference: "\0__rmq_pub_seq__:legit-pub".into(),
+            stream: "allowed.s".into(),
+            offset: 999_999,
+        },
+    )
+    .await;
+
+    // 4) Writer CAN DeclarePublisher, QueryPublisherSequence (sees 0, NOT 999_999!), Publish to allowed.s,
+    //    and CANNOT Subscribe to allowed.s.
+    let mut writer = TcpStream::connect(addr).await.unwrap();
+    handshake_and_open(&mut writer, "writer", "wpass", "/", 1_048_576, 0).await;
+
+    send_cmd(
+        &mut writer,
+        &StreamCommand::QueryPublisherSequence {
+            correlation_id: 30,
+            publisher_reference: "legit-pub".into(),
+            stream: "allowed.s".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut writer).await,
+        StreamCommand::QueryPublisherSequenceResponse {
+            correlation_id: 30,
+            code: ResponseCode::Ok,
+            sequence: 0,
+        },
+        "StoreOffset must not be able to poison publisher deduplication sequences"
+    );
+
+    send_cmd(
+        &mut writer,
+        &StreamCommand::Subscribe {
+            correlation_id: 31,
+            subscription_id: 1,
+            stream: "allowed.s".into(),
+            offset: StreamOffsetSpec::First,
+            credit: 1,
+            properties: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut writer).await,
+        StreamCommand::SubscribeResponse {
+            correlation_id: 31,
+            code: ResponseCode::AccessRefused,
+        }
     );
 
     let _ = shutdown_tx.send(true);
