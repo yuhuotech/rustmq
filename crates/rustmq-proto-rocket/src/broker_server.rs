@@ -104,11 +104,12 @@ async fn start_broker_remoting_inner(
                     }
                     Err(e) => {
                         warn!(error = %e, "Broker Remoting accept error");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
             }
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
                     break;
                 }
             }
@@ -279,11 +280,21 @@ async fn handle_broker_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
     let mut long_poll_tasks: Vec<JoinHandle<()>> = Vec::new();
     let mut work_tasks: Vec<JoinHandle<()>> = Vec::new();
 
+    let mut conn_err: Option<rustmq_common::RustMqError> = None;
     loop {
+        if *shutdown.borrow() {
+            break;
+        }
         let cmd_opt = tokio::select! {
-            res = read_command(&mut reader) => res?,
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            res = read_command(&mut reader) => match res {
+                Ok(cmd) => cmd,
+                Err(e) => {
+                    conn_err = Some(e);
+                    break;
+                }
+            },
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
                     break;
                 }
                 continue;
@@ -350,7 +361,11 @@ async fn handle_broker_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
     tx_ctx.cleanup(&broker);
     drop(outbound_tx);
     let _ = writer_task.await;
-    Ok(())
+    if let Some(e) = conn_err {
+        Err(e)
+    } else {
+        Ok(())
+    }
 }
 
 fn authorize_broker_command(broker: &RocketMqBroker, cmd: &RemotingCommand) -> BrokerResult<()> {
@@ -1141,11 +1156,11 @@ async fn handle_end_transaction(
     let tran_state_table_offset = ext
         .get("tranStateTableOffset")
         .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
+        .unwrap_or(-1);
     let commit_log_offset = ext
         .get("commitLogOffset")
         .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
+        .unwrap_or(-1);
     let raw_state = ext
         .get("commitOrRollback")
         .and_then(|v| v.parse::<i32>().ok())

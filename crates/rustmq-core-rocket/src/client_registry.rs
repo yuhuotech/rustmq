@@ -108,11 +108,13 @@ impl ClientRegistry {
         producer_group: Option<&str>,
         consumer_group: Option<&str>,
     ) {
+        let unregister_all = producer_group.is_none() && consumer_group.is_none();
+
         if let Some(pg) = producer_group {
             if let Some(mut map) = self.producers.get_mut(pg) {
                 map.remove(client_id);
             }
-        } else {
+        } else if unregister_all {
             for mut map in self.producers.iter_mut() {
                 map.remove(client_id);
             }
@@ -122,15 +124,16 @@ impl ClientRegistry {
             if let Some(mut state) = self.consumers.get_mut(cg) {
                 state.clients.remove(client_id);
             }
-        } else {
+            // Only release MQ locks belonging to the unregistered consumer group.
+            self.mq_locks
+                .retain(|(g, _), lock| !(g == cg && lock.client_id == client_id));
+        } else if unregister_all {
             for mut state in self.consumers.iter_mut() {
                 state.clients.remove(client_id);
             }
+            self.mq_locks
+                .retain(|_, lock| lock.client_id != client_id);
         }
-
-        // Release any MQ locks held by this client.
-        self.mq_locks
-            .retain(|_, lock| lock.client_id != client_id);
     }
 
     /// Returns sorted active consumer client IDs for a consumer group (`GET_CONSUMER_LIST_BY_GROUP`).
@@ -215,12 +218,8 @@ impl ClientRegistry {
     pub fn unlock_batch_mq(&self, group: &str, client_id: &str, mqs: &[MessageQueue]) {
         for mq in mqs {
             let key = (group.to_string(), mq.clone());
-            if let Some(existing) = self.mq_locks.get(&key)
-                && existing.client_id != client_id
-            {
-                continue;
-            }
-            self.mq_locks.remove(&key);
+            self.mq_locks
+                .remove_if(&key, |_, existing| existing.client_id == client_id);
         }
     }
 

@@ -1300,3 +1300,304 @@ async fn topic_dot_group_slash_property_delimiters_and_pop_tx_ownership_enforced
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn rocket_core_tx_id_lookup_multi_topic_pop_retry_client_registry_reset_and_delete() {
+    use rustmq_core_rocket::constants::PROPERTY_TRANSACTION_PREPARED;
+    use rustmq_core_rocket::types::{
+        ClientHeartbeat, ConsumerGroupHeartbeat, MessageQueue, SubscriptionData,
+    };
+
+    let dir = tempdir().unwrap();
+    let cfg = make_test_config(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    // 1) Half tx #1 sits at commit_log_offset 0; end_transaction targeting tx #2 by transaction_id
+    //    (with commit_log_offset=0) MUST commit tx #2, NOT tx #1!
+    let mut tx_props = BTreeMap::new();
+    tx_props.insert(PROPERTY_TRANSACTION_PREPARED.into(), "true".into());
+    let half1 = broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-tx".into(),
+            topic: "tx-topic-1".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: SYS_FLAG_TRANSACTION_PREPARED_TYPE,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"tx1-body"),
+            properties: tx_props.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(half1.commit_log_offset, 0);
+
+    let half2 = broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-tx".into(),
+            topic: "tx-topic-2".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: SYS_FLAG_TRANSACTION_PREPARED_TYPE,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"tx2-body"),
+            properties: tx_props,
+        })
+        .await
+        .unwrap();
+    assert!(half2.commit_log_offset > 0);
+
+    broker
+        .end_transaction(EndTransactionRequest {
+            producer_group: "pg-tx".into(),
+            tran_state_table_offset: -1,
+            commit_log_offset: 0,
+            commit_or_rollback: TransactionCommitState::Commit,
+            from_transaction_check: false,
+            msg_id: Some(half2.msg_id.clone()),
+            transaction_id: half2.transaction_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        broker.get_max_offset("tx-topic-2", 0),
+        1,
+        "tx #2 must be committed when targeted by transaction_id/msg_id"
+    );
+    assert_eq!(
+        broker.get_max_offset("tx-topic-1", 0),
+        0,
+        "tx #1 at commit_log_offset=0 must NOT be mistakenly committed"
+    );
+
+    // 2) Multi-topic Pop retry: popping topic-a from %RETRY%{group} must NOT skip topic-b's retries!
+    for (topic, body) in [("multi-a", &b"body-a"[..]), ("multi-b", &b"body-b"[..])] {
+        broker
+            .put_message(PutMessageRequest {
+                producer_group: "pg-m".into(),
+                topic: topic.into(),
+                default_topic: None,
+                default_topic_queue_nums: None,
+                queue_id: Some(0),
+                sys_flag: 0,
+                flag: 0,
+                born_timestamp: now_millis() as i64,
+                born_host: born_addr(),
+                reconsume_times: 0,
+                body: Bytes::copy_from_slice(body),
+                properties: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+    }
+    // Pop multi-b FIRST so its retry checkpoint expires FIRST and lands at offset 0 of %RETRY%cg-multi!
+    let pb = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-multi".into(),
+            topic: "multi-b".into(),
+            queue_id: 0,
+            max_msg_nums: 4,
+            invisible_time_ms: 100,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pb.items.len(), 1);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let pa = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-multi".into(),
+            topic: "multi-a".into(),
+            queue_id: 0,
+            max_msg_nums: 4,
+            invisible_time_ms: 100,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pa.items.len(), 1);
+
+    // Wait for both checkpoints to revive into %RETRY%cg-multi (multi-b at offset 0, multi-a at offset 1).
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    // Pop multi-a first, then pop multi-b: BOTH must receive their retried messages!
+    let ra = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-multi".into(),
+            topic: "multi-a".into(),
+            queue_id: 0,
+            max_msg_nums: 4,
+            invisible_time_ms: 5_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ra.items.len(), 1, "multi-a must receive its revived retry");
+    assert_eq!(ra.items[0].message.body, Bytes::from_static(b"body-a"));
+
+    let rb = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-multi".into(),
+            topic: "multi-b".into(),
+            queue_id: 0,
+            max_msg_nums: 4,
+            invisible_time_ms: 5_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        rb.items.len(),
+        1,
+        "multi-b retry must NOT be skipped when multi-a scanned %RETRY%cg-multi"
+    );
+    assert_eq!(rb.items[0].message.body, Bytes::from_static(b"body-b"));
+
+    // 3) reset_consumer_offset must also reset pop_offsets so Pop consumers re-read from 0.
+    broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-r".into(),
+            topic: "reset-pop".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"reset-me"),
+            properties: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    let p1 = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-reset".into(),
+            topic: "reset-pop".into(),
+            queue_id: 0,
+            max_msg_nums: 4,
+            invisible_time_ms: 5_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(p1.items.len(), 1);
+    broker
+        .ack_message("cg-reset", "reset-pop", &p1.items[0].receipt_handle)
+        .unwrap();
+    broker
+        .reset_consumer_offset("cg-reset", "reset-pop", 0)
+        .unwrap();
+    let p2 = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-reset".into(),
+            topic: "reset-pop".into(),
+            queue_id: 0,
+            max_msg_nums: 4,
+            invisible_time_ms: 5_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        p2.items.len(),
+        1,
+        "reset_consumer_offset must reset pop_offsets as well as pull offsets"
+    );
+
+    // 4) unregister_client with producer_group=Some, consumer_group=None must NOT drop consumer group or MQ locks.
+    let mq = MessageQueue {
+        topic: "reset-pop".into(),
+        broker_name: broker.broker_name().into(),
+        queue_id: 0,
+    };
+    broker.record_heartbeat(&ClientHeartbeat {
+        client_id: "shared-cid".into(),
+        client_addr: "127.0.0.1:40001".into(),
+        language: "RUST".into(),
+        version: 1,
+        producer_groups: vec!["pg-only".into()],
+        consumer_groups: vec![ConsumerGroupHeartbeat {
+            group_name: "cg-keep".into(),
+            consume_type: "CONSUME_PASSIVELY".into(),
+            message_model: "CLUSTERING".into(),
+            consume_from_where: "CONSUME_FROM_LAST_OFFSET".into(),
+            subscriptions: vec![SubscriptionData {
+                topic: "reset-pop".into(),
+                sub_string: "*".into(),
+                expression_type: "TAG".into(),
+                tags_set: std::collections::HashSet::new(),
+                code_set: std::collections::HashSet::new(),
+                sub_version: 1,
+            }],
+        }],
+    });
+    let locked = broker.lock_batch_mq("cg-keep", "shared-cid", std::slice::from_ref(&mq));
+    assert!(locked.contains(&mq));
+    broker.unregister_client("shared-cid", Some("pg-only"), None);
+    assert!(
+        broker
+            .consumer_ids_by_group("cg-keep")
+            .contains(&"shared-cid".to_string()),
+        "unregistering only producer group must keep consumer group registration intact"
+    );
+    let steal = broker.lock_batch_mq("cg-keep", "other-cid", std::slice::from_ref(&mq));
+    assert!(
+        steal.is_empty(),
+        "unregistering only producer group must NOT release consumer MQ locks"
+    );
+
+    // 5) delete_topic removes consumequeue directory, and autoCreateSubscriptionGroup=false blocks unknown Pop group.
+    let cq_dir = cfg.rocketmq_data_dir().join("consumequeue").join("reset-pop");
+    assert!(cq_dir.exists());
+    broker.delete_topic("reset-pop").unwrap();
+    assert!(
+        !cq_dir.exists(),
+        "delete_topic must remove on-disk ConsumeQueue directory"
+    );
+
+    broker.update_broker_config(BTreeMap::from([(
+        "autoCreateSubscriptionGroup".into(),
+        "false".into(),
+    )]));
+    assert!(
+        broker
+            .pop_message(PopMessageRequest {
+                consumer_group: "never-created-cg".into(),
+                topic: "multi-a".into(),
+                queue_id: 0,
+                max_msg_nums: 1,
+                invisible_time_ms: 1_000,
+                poll_time_ms: 0,
+                filter: SubscriptionFilter::Tag("*".into()),
+                order: false,
+            })
+            .await
+            .is_err(),
+        "pop_message must fail when autoCreateSubscriptionGroup=false and group does not exist"
+    );
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

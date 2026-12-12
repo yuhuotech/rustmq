@@ -20,7 +20,8 @@ use rustmq_core_rocket::constants::{
     PROPERTY_TIMER_DEQUEUE_MS, PROPERTY_TIMER_ENQUEUE_MS, PROPERTY_TRANSACTION_ID,
     PROPERTY_TRANSACTION_PREPARED, PROPERTY_TRANSACTION_PREPARED_QUEUE_OFFSET,
     PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX, SYS_FLAG_COMPRESSED,
-    SYS_FLAG_TRANSACTION_PREPARED_TYPE, split_namespace,
+    SYS_FLAG_TRANSACTION_COMMIT_TYPE, SYS_FLAG_TRANSACTION_PREPARED_TYPE,
+    SYS_FLAG_TRANSACTION_TYPE_MASK, split_namespace,
 };
 use rustmq_core_rocket::{
     BrokerError, ClientHeartbeat, ConsumerGroupHeartbeat, EndTransactionRequest as CoreEndTxReq,
@@ -93,7 +94,10 @@ pub async fn start_grpc_proxy(
     };
 
     Server::builder()
-        .add_service(MessagingServiceServer::new(service))
+        .add_service(
+            MessagingServiceServer::new(service)
+                .max_decoding_message_size(64 * 1024 * 1024),
+        )
         .serve_with_incoming_shutdown(TcpListenerIncoming { listener }, async move {
             let _ = shutdown.wait_for(|v| *v).await;
         })
@@ -134,7 +138,10 @@ pub async fn start_grpc_proxy_tls(
     Server::builder()
         .tls_config(tls_config)
         .map_err(|e| RustMqError::Config(format!("invalid gRPC TLS config: {e}")))?
-        .add_service(MessagingServiceServer::new(service))
+        .add_service(
+            MessagingServiceServer::new(service)
+                .max_decoding_message_size(64 * 1024 * 1024),
+        )
         .serve_with_incoming_shutdown(TcpListenerIncoming { listener }, async move {
             let _ = shutdown.wait_for(|v| *v).await;
         })
@@ -1110,11 +1117,14 @@ fn message_ext_to_proto(
     let message_group = msg.properties.get(PROPERTY_SHARDING_KEY).cloned();
     let checksum = format!("{:08X}", crc32(&msg.body));
 
+    let tx_type = msg.sys_flag & SYS_FLAG_TRANSACTION_TYPE_MASK;
     let msg_type = if msg.properties.contains_key(PROPERTY_SHARDING_KEY) {
         MessageType::Fifo
     } else if msg.properties.contains_key(PROPERTY_TIMER_DELIVER_MS) {
         MessageType::Delay
-    } else if (msg.sys_flag & SYS_FLAG_TRANSACTION_PREPARED_TYPE) != 0 {
+    } else if tx_type == SYS_FLAG_TRANSACTION_COMMIT_TYPE
+        || tx_type == SYS_FLAG_TRANSACTION_PREPARED_TYPE
+    {
         MessageType::Transaction
     } else {
         MessageType::Normal

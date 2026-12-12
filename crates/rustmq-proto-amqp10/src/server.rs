@@ -332,6 +332,7 @@ pub async fn start_amqp10_server(
                     }
                     Err(e) => {
                         warn!(error = %e, "AMQP 1.0 accept failed");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
             }

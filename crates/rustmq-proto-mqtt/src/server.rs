@@ -261,6 +261,7 @@ pub async fn start_mqtt_server_with_state(
                     }
                     Err(e) => {
                         warn!(error = %e, "MQTT accept failed");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
             }

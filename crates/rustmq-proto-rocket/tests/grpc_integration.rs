@@ -1184,3 +1184,142 @@ async fn grpc_enforces_acl_and_strips_reserved_user_properties() {
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn grpc_committed_tx_reports_transaction_type_and_remoting_rejects_code_overflow() {
+    use rustmq_proto_rocket::{RemotingCommand, SerializeType};
+
+    // 1) RemotingCommand with SerializeType::RocketMq must reject code > i16::MAX instead of truncating.
+    let bad_cmd = RemotingCommand::new_request(70_000, 1, SerializeType::RocketMq);
+    assert!(
+        bad_cmd.encode_frame().is_err(),
+        "SerializeType::RocketMq must reject code outside i16 range instead of truncating"
+    );
+
+    // 2) Committed gRPC transaction message must report MessageType::Transaction on ReceiveMessage.
+    let dir = tempdir().unwrap();
+    let cfg = make_cfg(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_addr = listener.local_addr().unwrap();
+    broker.update_cluster_brokers(vec![ClusterBrokerEndpoint {
+        broker_name: broker.broker_name().to_string(),
+        broker_id: 0,
+        broker_addr: "127.0.0.1:10911".to_string(),
+        grpc_addr: grpc_addr.to_string(),
+    }]);
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(start_grpc_proxy(listener, Arc::clone(&broker), shutdown_rx));
+
+    let channel = Channel::from_shared(format!("http://{}", grpc_addr))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = MessagingServiceClient::new(channel);
+
+    let topic = Resource {
+        resource_namespace: String::new(),
+        name: "tx-type-topic".into(),
+    };
+    let group = Resource {
+        resource_namespace: String::new(),
+        name: "tx-type-cg".into(),
+    };
+    let route = client
+        .query_route(with_client_id(
+            QueryRouteRequest {
+                topic: Some(topic.clone()),
+                endpoints: None,
+            },
+            "tx-type-client",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mq0 = route.message_queues[0].clone();
+
+    let send = client
+        .send_message(with_client_id(
+            SendMessageRequest {
+                messages: vec![Message {
+                    topic: Some(topic.clone()),
+                    user_properties: HashMap::new(),
+                    system_properties: Some(SystemProperties {
+                        message_type: MessageType::Transaction as i32,
+                        ..Default::default()
+                    }),
+                    body: b"tx-payload".to_vec(),
+                }],
+            },
+            "tx-type-client",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(send.status.unwrap().code, Code::Ok as i32);
+    let entry = &send.entries[0];
+
+    let end = client
+        .end_transaction(with_client_id(
+            EndTransactionRequest {
+                topic: Some(topic.clone()),
+                message_id: entry.message_id.clone(),
+                transaction_id: entry.transaction_id.clone(),
+                resolution: TransactionResolution::Commit as i32,
+                source: TransactionSource::SourceClient as i32,
+                trace_context: String::new(),
+            },
+            "tx-type-client",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(end.status.unwrap().code, Code::Ok as i32);
+
+    let mut recv = client
+        .receive_message(with_client_id(
+            ReceiveMessageRequest {
+                group: Some(group),
+                message_queue: Some(mq0),
+                filter_expression: None,
+                batch_size: 4,
+                invisible_duration: Some(ProtoDuration {
+                    seconds: 10,
+                    nanos: 0,
+                }),
+                auto_renew: false,
+                long_polling_timeout: Some(ProtoDuration {
+                    seconds: 1,
+                    nanos: 0,
+                }),
+                attempt_id: None,
+            },
+            "tx-type-client",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+
+    let mut received_msg = None;
+    while let Some(item) = recv.message().await.unwrap() {
+        if let Some(receive_message_response::Content::Message(m)) = item.content {
+            received_msg = Some(m);
+            break;
+        }
+    }
+    let m = received_msg.expect("committed tx message must be delivered");
+    assert_eq!(
+        m.system_properties.unwrap().message_type,
+        MessageType::Transaction as i32,
+        "committed transaction message must report MessageType::Transaction"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

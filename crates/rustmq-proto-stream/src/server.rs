@@ -101,6 +101,7 @@ pub async fn start_stream_server(
                     }
                     Err(e) => {
                         warn!(error = %e, "RabbitMQ Stream accept failed");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
             }

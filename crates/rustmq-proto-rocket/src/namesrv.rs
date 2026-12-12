@@ -125,11 +125,12 @@ async fn start_namesrv_inner(
                     }
                     Err(e) => {
                         warn!(error = %e, "NameServer accept error");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     }
                 }
             }
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
                     break;
                 }
             }
@@ -157,8 +158,8 @@ async fn handle_namesrv_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 's
     loop {
         let cmd_opt = tokio::select! {
             res = read_command(&mut stream) => res?,
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
                     return Ok(());
                 }
                 continue;
@@ -285,12 +286,17 @@ fn handle_register_broker(broker: &RocketMqBroker, cmd: &RemotingCommand) -> Rem
         .get("brokerId")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
+    let grpc_addr = cmd
+        .ext_fields
+        .get("grpcAddr")
+        .cloned()
+        .unwrap_or_default();
     if !broker_addr.is_empty() {
         broker.register_external_broker(ClusterBrokerEndpoint {
             broker_name,
             broker_id,
-            broker_addr: broker_addr.clone(),
-            grpc_addr: broker_addr,
+            broker_addr,
+            grpc_addr,
         });
     }
     RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
@@ -399,6 +405,12 @@ fn handle_get_cluster_info(broker: &RocketMqBroker, cmd: &RemotingCommand) -> Re
 }
 
 fn handle_wipe_write_perm(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    if let Some(target_broker) = cmd.ext_fields.get("brokerName").filter(|s| !s.is_empty())
+        && target_broker != broker.broker_name()
+    {
+        return RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+            .with_ext("wipeTopicCount", "0");
+    }
     match broker.wipe_write_perm() {
         Ok(count) => RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
             .with_ext("wipeTopicCount", count.to_string()),

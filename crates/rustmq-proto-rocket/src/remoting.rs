@@ -378,15 +378,34 @@ impl RemotingCommand {
             ext_buf.extend_from_slice(vb);
         }
 
+        let code_i16 = i16::try_from(self.code).map_err(|_| {
+            RustMqError::Protocol(format!(
+                "RocketMQ binary header code {} exceeds i16 range",
+                self.code
+            ))
+        })?;
+        let version_i16 = i16::try_from(self.version).map_err(|_| {
+            RustMqError::Protocol(format!(
+                "RocketMQ binary header version {} exceeds i16 range",
+                self.version
+            ))
+        })?;
+        let remark_len = i32::try_from(remark_bytes.len()).map_err(|_| {
+            RustMqError::Protocol("RocketMQ binary header remark exceeds i32::MAX".into())
+        })?;
+        let ext_len = i32::try_from(ext_buf.len()).map_err(|_| {
+            RustMqError::Protocol("RocketMQ binary header extFields exceeds i32::MAX".into())
+        })?;
+
         let mut out = Vec::with_capacity(21 + remark_bytes.len() + ext_buf.len());
-        out.extend_from_slice(&(self.code as i16).to_be_bytes());
+        out.extend_from_slice(&code_i16.to_be_bytes());
         out.push(language_to_byte(&self.language));
-        out.extend_from_slice(&(self.version as i16).to_be_bytes());
+        out.extend_from_slice(&version_i16.to_be_bytes());
         out.extend_from_slice(&self.opaque.to_be_bytes());
         out.extend_from_slice(&self.flag.to_be_bytes());
-        out.extend_from_slice(&(remark_bytes.len() as i32).to_be_bytes());
+        out.extend_from_slice(&remark_len.to_be_bytes());
         out.extend_from_slice(remark_bytes);
-        out.extend_from_slice(&(ext_buf.len() as i32).to_be_bytes());
+        out.extend_from_slice(&ext_len.to_be_bytes());
         out.extend_from_slice(&ext_buf);
         Ok(out)
     }

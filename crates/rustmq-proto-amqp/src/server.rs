@@ -85,6 +85,7 @@ pub async fn start_amqp_server(
                     }
                     Err(e) => {
                         warn!(error = %e, "AMQP accept failed");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
             }
@@ -154,6 +155,7 @@ pub async fn start_amqps_server(
                     }
                     Err(e) => {
                         warn!(error = %e, "AMQPS accept failed");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
             }

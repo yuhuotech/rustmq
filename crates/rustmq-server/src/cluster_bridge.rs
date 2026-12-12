@@ -266,8 +266,8 @@ impl ClusterBridge {
                             }
                         }
                     }
-                    _ = apply_shutdown.changed() => {
-                        if *apply_shutdown.borrow() {
+                    res = apply_shutdown.changed() => {
+                        if res.is_err() || *apply_shutdown.borrow() {
                             break;
                         }
                     }
@@ -349,8 +349,8 @@ impl ClusterBridge {
                                 debug!(error = %e, "cluster RabbitMQ replication proposal deferred/failed");
                             }
                         }
-                        _ = prop_shutdown.changed() => {
-                            if *prop_shutdown.borrow() {
+                        res = prop_shutdown.changed() => {
+                            if res.is_err() || *prop_shutdown.borrow() {
                                 break;
                             }
                         }
@@ -413,8 +413,8 @@ impl ClusterBridge {
                                 debug!(error = %e, "cluster RocketMQ metadata proposal deferred/failed");
                             }
                         }
-                        _ = rprop_shutdown.changed() => {
-                            if *rprop_shutdown.borrow() {
+                        res = rprop_shutdown.changed() => {
+                            if res.is_err() || *rprop_shutdown.borrow() {
                                 break;
                             }
                         }
@@ -449,8 +449,8 @@ impl ClusterBridge {
                     }
                     tokio::select! {
                         _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
-                        _ = ann_shutdown.changed() => {
-                            if *ann_shutdown.borrow() {
+                        res = ann_shutdown.changed() => {
+                            if res.is_err() || *ann_shutdown.borrow() {
                                 break;
                             }
                         }

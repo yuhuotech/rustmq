@@ -1395,6 +1395,7 @@ pub async fn start_stomp_server(
                     }
                     Err(e) => {
                         warn!(error = %e, "STOMP accept failed");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
             }

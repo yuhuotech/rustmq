@@ -115,7 +115,7 @@ pub struct RocketMqBroker {
     namespace_isolation: AtomicBool,
     message_retention_hours: AtomicU64,
     retention_check_interval_secs: u64,
-    delay_levels: Vec<Duration>,
+    delay_levels: RwLock<Vec<Duration>>,
     delay_levels_str: RwLock<String>,
     consume_queue_dir: PathBuf,
     cq_entries_per_segment: u64,
@@ -232,7 +232,7 @@ impl RocketMqBroker {
             namespace_isolation: AtomicBool::new(cfg.rocketmq.namespace_isolation),
             message_retention_hours: AtomicU64::new(u64::from(cfg.rocketmq.message_retention_hours)),
             retention_check_interval_secs: cfg.storage.retention_check_interval_secs.max(1),
-            delay_levels,
+            delay_levels: RwLock::new(delay_levels),
             delay_levels_str: RwLock::new(cfg.rocketmq.delay_levels.clone()),
             consume_queue_dir,
             cq_entries_per_segment: storage_opts.cq_entries_per_segment.max(1),
@@ -376,14 +376,20 @@ impl RocketMqBroker {
     }
 
     /// Registers or updates an external broker endpoint (e.g. from NameServer `REGISTER_BROKER`).
-    pub fn register_external_broker(&self, endpoint: ClusterBrokerEndpoint) {
+    pub fn register_external_broker(&self, mut endpoint: ClusterBrokerEndpoint) {
         let mut brokers = self.cluster_brokers.write();
         if let Some(existing) = brokers
             .iter_mut()
             .find(|b| b.broker_name == endpoint.broker_name && b.broker_id == endpoint.broker_id)
         {
+            if endpoint.grpc_addr.is_empty() && !existing.grpc_addr.is_empty() {
+                endpoint.grpc_addr = existing.grpc_addr.clone();
+            }
             *existing = endpoint;
         } else {
+            if endpoint.grpc_addr.is_empty() {
+                endpoint.grpc_addr = endpoint.broker_addr.clone();
+            }
             brokers.push(endpoint);
         }
     }
@@ -813,6 +819,7 @@ impl RocketMqBroker {
     }
 
     fn delete_topic_inner(&self, topic: &str, emit_hook: bool) -> BrokerResult<bool> {
+        validate_topic_name(topic)?;
         if is_system_topic(topic) {
             return Err(BrokerError::NoPermission(format!(
                 "cannot delete system topic '{topic}'"
@@ -821,6 +828,33 @@ impl RocketMqBroker {
         let key = format!("{KV_PREFIX_TOPIC}{topic}");
         let existed = self.meta_kv.delete(KvNamespace::RocketMqMeta, key.as_bytes())?;
         self.topics.remove(topic);
+
+        // Remove in-memory ConsumeQueue handles & notifiers and reclaim on-disk CQ directory.
+        let cq_keys: Vec<(String, i32)> = self
+            .consume_queues
+            .iter()
+            .filter(|e| e.key().0 == topic)
+            .map(|e| e.key().clone())
+            .collect();
+        for k in cq_keys {
+            self.consume_queues.remove(&k);
+        }
+        let notifier_keys: Vec<(String, i32)> = self
+            .queue_notifiers
+            .iter()
+            .filter(|e| e.key().0 == topic)
+            .map(|e| e.key().clone())
+            .collect();
+        for k in notifier_keys {
+            if let Some((_, n)) = self.queue_notifiers.remove(&k) {
+                n.notify_waiters();
+            }
+        }
+        let topic_cq_dir = self.consume_queue_dir.join(topic);
+        if topic_cq_dir.exists() {
+            let _ = fs::remove_dir_all(&topic_cq_dir);
+        }
+
         if emit_hook {
             self.emit_meta_replication(RocketReplicatedCommand::DeleteTopic {
                 topic: topic.to_string(),
@@ -1431,6 +1465,7 @@ impl RocketMqBroker {
         };
 
         let notifier = self.get_or_create_notifier(&req.topic, req.queue_id);
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         loop {
             // Register notification BEFORE checking queue state to eliminate lost wakeups.
@@ -1444,6 +1479,9 @@ impl RocketMqBroker {
                     return Ok(attempt);
                 }
                 PullStatus::NoNewMsg => {
+                    if *shutdown_rx.borrow() {
+                        return Ok(attempt);
+                    }
                     let Some(dl) = deadline else {
                         return Ok(attempt);
                     };
@@ -1451,7 +1489,6 @@ impl RocketMqBroker {
                     if now >= dl {
                         return Ok(attempt);
                     }
-                    let mut shutdown_rx = self.shutdown_tx.subscribe();
                     tokio::select! {
                         () = notified => {
                             // New message arrived; immediately re-read!
@@ -1460,8 +1497,10 @@ impl RocketMqBroker {
                         () = tokio::time::sleep_until(dl) => {
                             return self.try_pull_once(&req, &compiled_filter);
                         }
-                        _ = shutdown_rx.changed() => {
-                            return Ok(attempt);
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                return Ok(attempt);
+                            }
                         }
                     }
                 }
@@ -1586,7 +1625,7 @@ impl RocketMqBroker {
     pub async fn pop_message(&self, req: PopMessageRequest) -> BrokerResult<PopMessageResult> {
         validate_topic_name(&req.topic)?;
         validate_group_name(&req.consumer_group)?;
-        let _ = self.ensure_subscription_group(&req.consumer_group);
+        self.ensure_subscription_group(&req.consumer_group)?;
 
         let compiled_filter = CompiledFilter::compile(&req.filter)?;
         let invisible_ms = req.invisible_time_ms.clamp(100, 43_200_000);
@@ -1598,6 +1637,7 @@ impl RocketMqBroker {
 
         let retry_t = retry_topic(&req.consumer_group);
         let retry_notifier = self.get_or_create_notifier(&retry_t, 0);
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         loop {
             let topic_cfg = self.get_topic(&req.topic);
@@ -1615,7 +1655,7 @@ impl RocketMqBroker {
             let result = self
                 .try_pop_once(&req, &compiled_filter, read_q_nums, invisible_ms)
                 .await?;
-            if !result.items.is_empty() {
+            if !result.items.is_empty() || *shutdown_rx.borrow() {
                 return Ok(result);
             }
 
@@ -1634,7 +1674,6 @@ impl RocketMqBroker {
             } else {
                 dl
             };
-            let mut shutdown_rx = self.shutdown_tx.subscribe();
             tokio::select! {
                 () = n_primary => continue,
                 () = n_retry => continue,
@@ -1644,7 +1683,11 @@ impl RocketMqBroker {
                     }
                     continue;
                 }
-                _ = shutdown_rx.changed() => return Ok(result),
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        return Ok(result);
+                    }
+                }
             }
         }
     }
@@ -1702,7 +1745,8 @@ impl RocketMqBroker {
         for qid in candidate_queues {
             if items.len() >= max_nums {
                 if let Some(cq) = self.get_existing_consume_queue(&req.topic, qid) {
-                    let cur = self.current_pop_offset(&req.consumer_group, &req.topic, qid, &cq);
+                    let cur =
+                        self.current_pop_offset(&req.consumer_group, &req.topic, &req.topic, qid, false, &cq);
                     total_rest += (cq.log.next_index() as i64 - cur).max(0);
                 }
                 continue;
@@ -1758,8 +1802,15 @@ impl RocketMqBroker {
         };
         let min_offset = cq.log.min_index() as i64;
         let max_offset = cq.log.next_index() as i64;
+        // For shared %RETRY%{group} queues, isolate the scan cursor per logical_topic so
+        // popping retries for topic A never skips retry messages belonging to topic B.
+        let pop_offset_topic = if is_retry_queue {
+            format!("{source_topic}#{logical_topic}")
+        } else {
+            source_topic.to_string()
+        };
         let initial_cursor = self
-            .current_pop_offset(group, source_topic, queue_id, &cq)
+            .current_pop_offset(group, &pop_offset_topic, source_topic, queue_id, is_retry_queue, &cq)
             .max(min_offset);
         let mut cursor = initial_cursor;
         if cursor >= max_offset {
@@ -1885,7 +1936,7 @@ impl RocketMqBroker {
 
         if cursor != initial_cursor || !batch_ops.is_empty() {
             // Persist updated pop cursor + checkpoints atomically in redb.
-            let pop_off_key = format!("{KV_PREFIX_POP_OFFSET}{group}/{source_topic}/{queue_id}");
+            let pop_off_key = format!("{KV_PREFIX_POP_OFFSET}{group}/{pop_offset_topic}/{queue_id}");
             batch_ops.push(KvBatchOp::Put {
                 namespace: KvNamespace::RocketMqMeta,
                 key: pop_off_key.into_bytes(),
@@ -1894,7 +1945,7 @@ impl RocketMqBroker {
             self.meta_kv.write_batch(&batch_ops)?;
 
             self.pop_offsets
-                .insert((group.to_string(), source_topic.to_string(), queue_id), cursor);
+                .insert((group.to_string(), pop_offset_topic, queue_id), cursor);
             for (mg, handle) in acquired_fifo_locks {
                 self.pop_fifo_locks.insert(
                     (group.to_string(), logical_topic.to_string(), mg),
@@ -1935,17 +1986,21 @@ impl RocketMqBroker {
     fn current_pop_offset(
         &self,
         group: &str,
+        pop_offset_topic: &str,
         source_topic: &str,
         queue_id: i32,
+        is_retry_queue: bool,
         cq: &ConsumeQueueHandle,
     ) -> i64 {
         if let Some(off) = self
             .pop_offsets
-            .get(&(group.to_string(), source_topic.to_string(), queue_id))
+            .get(&(group.to_string(), pop_offset_topic.to_string(), queue_id))
         {
             return *off;
         }
-        if let Some(off) = self.query_consumer_offset(group, source_topic, queue_id) {
+        if !is_retry_queue
+            && let Some(off) = self.query_consumer_offset(group, source_topic, queue_id)
+        {
             return off;
         }
         cq.log.min_index() as i64
@@ -1983,26 +2038,34 @@ impl RocketMqBroker {
         }
 
         let ck_key = format!("{KV_PREFIX_POP_CK}{receipt_handle}");
-        self.meta_kv
-            .delete(KvNamespace::RocketMqMeta, ck_key.as_bytes())?;
+        if let Err(e) = self
+            .meta_kv
+            .delete(KvNamespace::RocketMqMeta, ck_key.as_bytes())
+        {
+            self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
+            return Err(e.into());
+        }
 
         self.release_fifo_lock(&ck);
 
-        // Advance committed consumer offset watermark if no older checkpoint remains in flight.
-        let has_older_inflight = self.pop_checkpoints.iter().any(|e| {
-            let v = e.value();
-            v.group == ck.group
-                && v.source_topic == ck.source_topic
-                && v.queue_id == ck.queue_id
-                && v.queue_offset < ck.queue_offset
-        });
-        if !has_older_inflight {
-            let next = ck.queue_offset + 1;
-            let cur = self
-                .query_consumer_offset(&ck.group, &ck.source_topic, ck.queue_id)
-                .unwrap_or(0);
-            if next > cur {
-                let _ = self.update_consumer_offset(&ck.group, &ck.source_topic, ck.queue_id, next);
+        // Advance committed consumer offset watermark for primary topics if no older checkpoint remains.
+        if ck.source_topic == ck.topic {
+            let has_older_inflight = self.pop_checkpoints.iter().any(|e| {
+                let v = e.value();
+                v.group == ck.group
+                    && v.source_topic == ck.source_topic
+                    && v.queue_id == ck.queue_id
+                    && v.queue_offset < ck.queue_offset
+            });
+            if !has_older_inflight {
+                let next = ck.queue_offset + 1;
+                let cur = self
+                    .query_consumer_offset(&ck.group, &ck.source_topic, ck.queue_id)
+                    .unwrap_or(0);
+                if next > cur {
+                    let _ =
+                        self.update_consumer_offset(&ck.group, &ck.source_topic, ck.queue_id, next);
+                }
             }
         }
         Ok(())
@@ -2021,13 +2084,14 @@ impl RocketMqBroker {
                 "change_invisible_duration requires non-empty group and topic".into(),
             ));
         }
-        let Some((_, mut ck)) = self.pop_checkpoints.remove(receipt_handle) else {
+        let Some((_, orig_ck)) = self.pop_checkpoints.remove(receipt_handle) else {
             return Err(BrokerError::InvalidReceiptHandle(format!(
                 "receipt handle not found or expired: '{receipt_handle}'"
             )));
         };
-        if ck.group != group || (ck.topic != topic && ck.source_topic != topic) {
-            self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
+        if orig_ck.group != group || (orig_ck.topic != topic && orig_ck.source_topic != topic) {
+            self.pop_checkpoints
+                .insert(orig_ck.receipt_handle.clone(), orig_ck);
             return Err(BrokerError::InvalidReceiptHandle(
                 "receipt handle group/topic mismatch".into(),
             ));
@@ -2038,18 +2102,26 @@ impl RocketMqBroker {
         let new_nonce = Uuid::new_v4().simple().to_string();
         let new_handle = format!(
             "{now} {bounded} 0 {} {} {} {new_nonce}",
-            self.broker_name, ck.queue_id, ck.queue_offset
+            self.broker_name, orig_ck.queue_id, orig_ck.queue_offset
         );
         let old_key = format!("{KV_PREFIX_POP_CK}{receipt_handle}");
         let new_key = format!("{KV_PREFIX_POP_CK}{new_handle}");
 
+        let mut ck = orig_ck.clone();
         ck.receipt_handle = new_handle.clone();
         ck.pop_time_ms = now;
         ck.invisible_time_ms = bounded;
         ck.expire_at_ms = now.saturating_add(bounded);
 
-        let raw = serde_json::to_vec(&ck).map_err(|e| BrokerError::Internal(e.to_string()))?;
-        self.meta_kv.write_batch(&[
+        let raw = match serde_json::to_vec(&ck) {
+            Ok(v) => v,
+            Err(e) => {
+                self.pop_checkpoints
+                    .insert(orig_ck.receipt_handle.clone(), orig_ck);
+                return Err(BrokerError::Internal(e.to_string()));
+            }
+        };
+        if let Err(e) = self.meta_kv.write_batch(&[
             KvBatchOp::Delete {
                 namespace: KvNamespace::RocketMqMeta,
                 key: old_key.into_bytes(),
@@ -2059,7 +2131,11 @@ impl RocketMqBroker {
                 key: new_key.into_bytes(),
                 value: raw,
             },
-        ])?;
+        ]) {
+            self.pop_checkpoints
+                .insert(orig_ck.receipt_handle.clone(), orig_ck);
+            return Err(e.into());
+        }
         if let Some(ref mg) = ck.message_group {
             self.pop_fifo_locks.insert(
                 (ck.group.clone(), ck.topic.clone(), mg.clone()),
@@ -2093,15 +2169,36 @@ impl RocketMqBroker {
                 "receipt handle group/topic mismatch".into(),
             ));
         }
-        let ck_key = format!("{KV_PREFIX_POP_CK}{receipt_handle}");
-        self.meta_kv
-            .delete(KvNamespace::RocketMqMeta, ck_key.as_bytes())?;
 
-        self.release_fifo_lock(&ck);
-
-        let orig = self.read_message_at(ck.commit_log_offset, Some(ck.queue_offset))?;
-        self.write_to_dlq(group, topic, orig, ck.reconsume_times + 1)
+        // Write DLQ message BEFORE deleting the checkpoint from meta_kv so a failure cannot
+        // lose the message or deadlock its FIFO lock.
+        let orig = match self.read_message_at(ck.commit_log_offset, Some(ck.queue_offset)) {
+            Ok(m) => m,
+            Err(e) => {
+                self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
+                return Err(e);
+            }
+        };
+        let dlq_res = match self
+            .write_to_dlq(group, topic, orig, ck.reconsume_times.saturating_add(1))
             .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
+                return Err(e);
+            }
+        };
+
+        let ck_key = format!("{KV_PREFIX_POP_CK}{receipt_handle}");
+        if let Err(e) = self
+            .meta_kv
+            .delete(KvNamespace::RocketMqMeta, ck_key.as_bytes())
+        {
+            warn!(error = %e, receipt_handle, "failed to delete checkpoint after DLQ write");
+        }
+        self.release_fifo_lock(&ck);
+        Ok(dlq_res)
     }
 
     /// Reads the CommitLog record at `commit_log_offset` and returns its effective target topic
@@ -2135,7 +2232,7 @@ impl RocketMqBroker {
             .unwrap_or_else(|| orig.topic.clone());
 
         if req.delay_level < 0 || orig.reconsume_times >= max_reconsume {
-            let next_reconsume = orig.reconsume_times + 1;
+            let next_reconsume = orig.reconsume_times.saturating_add(1);
             return self
                 .write_to_dlq(&req.group, &orig_topic, orig, next_reconsume)
                 .await;
@@ -2152,11 +2249,12 @@ impl RocketMqBroker {
         }
 
         let delay_level = if req.delay_level == 0 {
-            (3 + orig.reconsume_times).max(1) as usize
+            (3i32.saturating_add(orig.reconsume_times)).max(1) as usize
         } else {
             req.delay_level as usize
         };
-        let clamped_level = delay_level.clamp(1, self.delay_levels.len());
+        let level_count = self.delay_levels.read().len().max(1);
+        let clamped_level = delay_level.clamp(1, level_count);
 
         let mut props = orig.properties.clone();
         props.insert(PROPERTY_RETRY_TOPIC.to_string(), orig_topic);
@@ -2184,7 +2282,7 @@ impl RocketMqBroker {
             flag: orig.flag,
             born_timestamp: orig.born_timestamp,
             born_host: orig.born_host,
-            reconsume_times: orig.reconsume_times + 1,
+            reconsume_times: orig.reconsume_times.saturating_add(1),
             body: orig.body,
             properties: props,
         })
@@ -2260,10 +2358,12 @@ impl RocketMqBroker {
             return Ok(());
         }
 
-        // Locate HalfTxEntry by commit_log_offset, or fallback by transaction_id / msg_id.
-        let target_offset = if self.half_txs.contains_key(&req.commit_log_offset) {
-            Some(req.commit_log_offset)
-        } else {
+        // Prioritize explicit transaction_id / msg_id lookup before commit_log_offset so a
+        // missing/zero commit_log_offset cannot accidentally resolve an unrelated half tx at offset 0.
+        let has_tx_id = req.transaction_id.as_deref().is_some_and(|s| !s.is_empty());
+        let has_msg_id = req.msg_id.as_deref().is_some_and(|s| !s.is_empty());
+
+        let target_offset = if has_tx_id || has_msg_id {
             self.half_txs.iter().find_map(|e| {
                 let v = e.value();
                 let by_tx = req
@@ -2274,14 +2374,18 @@ impl RocketMqBroker {
                     .msg_id
                     .as_deref()
                     .is_some_and(|mid| !mid.is_empty() && (v.msg_id == mid || v.offset_msg_id == mid));
-                let by_table =
-                    req.tran_state_table_offset >= 0 && v.tran_state_table_offset == req.tran_state_table_offset;
-                if by_tx || by_msg || (req.commit_log_offset == 0 && by_table) {
-                    Some(v.commit_log_offset)
-                } else {
-                    None
-                }
+                (by_tx || by_msg).then_some(v.commit_log_offset)
             })
+        } else if req.commit_log_offset >= 0 && self.half_txs.contains_key(&req.commit_log_offset) {
+            Some(req.commit_log_offset)
+        } else if req.tran_state_table_offset >= 0 {
+            self.half_txs.iter().find_map(|e| {
+                let v = e.value();
+                (v.tran_state_table_offset == req.tran_state_table_offset)
+                    .then_some(v.commit_log_offset)
+            })
+        } else {
+            None
         };
 
         let Some(offset) = target_offset else {
@@ -2305,9 +2409,60 @@ impl RocketMqBroker {
         let Some((_, entry)) = self.half_txs.remove(&offset) else {
             return Ok(());
         };
+
+        // On Commit, durably write the committed message to its target topic BEFORE deleting
+        // the HalfTxEntry from meta_kv; restore in-memory entry on any failure so tx check recovers.
+        if req.commit_or_rollback == TransactionCommitState::Commit {
+            let half_msg = match self
+                .read_message_at(entry.commit_log_offset, Some(entry.tran_state_table_offset))
+            {
+                Ok(m) => m,
+                Err(e) => {
+                    self.half_txs.insert(offset, entry);
+                    return Err(e);
+                }
+            };
+            let mut props = half_msg.properties;
+            props.remove(PROPERTY_REAL_TOPIC);
+            props.remove(PROPERTY_REAL_QUEUE_ID);
+            props.remove(PROPERTY_TRANSACTION_PREPARED);
+            props.insert(
+                PROPERTY_TRANSACTION_PREPARED_QUEUE_OFFSET.to_string(),
+                entry.tran_state_table_offset.to_string(),
+            );
+            let sys_flag = (half_msg.sys_flag & !SYS_FLAG_TRANSACTION_TYPE_MASK)
+                | SYS_FLAG_TRANSACTION_COMMIT_TYPE;
+
+            if let Err(e) = self
+                .put_direct_message(
+                    &entry.real_topic,
+                    entry.real_queue_id,
+                    sys_flag,
+                    half_msg.flag,
+                    half_msg.born_timestamp,
+                    half_msg.born_host,
+                    half_msg.reconsume_times,
+                    entry.tran_state_table_offset,
+                    half_msg.body,
+                    props,
+                )
+                .await
+            {
+                self.half_txs.insert(offset, entry);
+                return Err(e);
+            }
+        }
+
         let kv_key = format!("{KV_PREFIX_TX_HALF}{:020}", entry.commit_log_offset);
-        self.meta_kv
-            .delete(KvNamespace::RocketMqMeta, kv_key.as_bytes())?;
+        if let Err(e) = self
+            .meta_kv
+            .delete(KvNamespace::RocketMqMeta, kv_key.as_bytes())
+        {
+            if req.commit_or_rollback != TransactionCommitState::Commit {
+                self.half_txs.insert(offset, entry);
+            }
+            return Err(e.into());
+        }
 
         // Record op marker in RMQ_SYS_TRANS_OP_HALF_TOPIC.
         let op_body = Bytes::from(format!("{}", entry.tran_state_table_offset));
@@ -2327,40 +2482,6 @@ impl RocketMqBroker {
                 op_props,
             )
             .await;
-
-        match req.commit_or_rollback {
-            TransactionCommitState::Commit => {
-                let half_msg =
-                    self.read_message_at(entry.commit_log_offset, Some(entry.tran_state_table_offset))?;
-                let mut props = half_msg.properties;
-                props.remove(PROPERTY_REAL_TOPIC);
-                props.remove(PROPERTY_REAL_QUEUE_ID);
-                props.remove(PROPERTY_TRANSACTION_PREPARED);
-                props.insert(
-                    PROPERTY_TRANSACTION_PREPARED_QUEUE_OFFSET.to_string(),
-                    entry.tran_state_table_offset.to_string(),
-                );
-                let sys_flag = (half_msg.sys_flag & !SYS_FLAG_TRANSACTION_TYPE_MASK)
-                    | SYS_FLAG_TRANSACTION_COMMIT_TYPE;
-
-                self.put_direct_message(
-                    &entry.real_topic,
-                    entry.real_queue_id,
-                    sys_flag,
-                    half_msg.flag,
-                    half_msg.born_timestamp,
-                    half_msg.born_host,
-                    half_msg.reconsume_times,
-                    entry.tran_state_table_offset,
-                    half_msg.body,
-                    props,
-                )
-                .await?;
-            }
-            TransactionCommitState::Rollback | TransactionCommitState::Unknown => {
-                // Discarded; never appended to real target topic.
-            }
-        }
 
         Ok(())
     }
@@ -2467,7 +2588,8 @@ impl RocketMqBroker {
                     let e = ConsumeQueueEntry::from_bytes(&raw);
                     self.read_message_at(e.commit_log_offset, Some(mid as i64)).ok()
                 })
-                .map_or(i64::MAX, |m| m.store_timestamp);
+                // Expired/reclaimed CommitLog entries are older than any live timestamp.
+                .map_or(i64::MIN, |m| m.store_timestamp);
             if ts < timestamp_ms {
                 low = mid + 1;
             } else {
@@ -2495,6 +2617,15 @@ impl RocketMqBroker {
                 self.search_offset_by_timestamp(topic, qid, timestamp_ms)
             };
             self.update_consumer_offset(group, topic, qid, new_off)?;
+            // Keep Pop consumption cursors in sync when offsets are reset.
+            let pop_key = format!("{KV_PREFIX_POP_OFFSET}{group}/{topic}/{qid}");
+            self.meta_kv.put(
+                KvNamespace::RocketMqMeta,
+                pop_key.as_bytes(),
+                &new_off.to_be_bytes(),
+            )?;
+            self.pop_offsets
+                .insert((group.to_string(), topic.to_string(), qid), new_off);
             updated.insert(
                 MessageQueue {
                     topic: topic.to_string(),
@@ -2828,7 +2959,11 @@ impl RocketMqBroker {
                 }
             }
             "messageDelayLevel" if !value.trim().is_empty() => {
-                *self.delay_levels_str.write() = value.trim().to_string();
+                let trimmed = value.trim();
+                if let Ok(parsed) = rustmq_common::parse_delay_levels(trimmed) {
+                    *self.delay_levels.write() = parsed;
+                    *self.delay_levels_str.write() = trimmed.to_string();
+                }
             }
             _ => {}
         }
@@ -2898,7 +3033,8 @@ impl RocketMqBroker {
     /// Returns per-delay-level queue offsets (`1..=delay_levels.len()`) (`GET_ALL_DELAY_OFFSET`).
     pub fn all_delay_offsets(&self) -> BTreeMap<i32, i64> {
         let mut table = BTreeMap::new();
-        for level in 1..=self.delay_levels.len() as i32 {
+        let level_count = self.delay_levels.read().len();
+        for level in 1..=level_count as i32 {
             let off = self.get_max_offset(SCHEDULE_TOPIC, level - 1);
             table.insert(level, off);
         }
@@ -3119,8 +3255,8 @@ impl RocketMqBroker {
             },
             TopicConfig::new(
                 SCHEDULE_TOPIC,
-                self.delay_levels.len().max(1) as u32,
-                self.delay_levels.len().max(1) as u32,
+                self.delay_levels.read().len().max(1) as u32,
+                self.delay_levels.read().len().max(1) as u32,
             ),
             TopicConfig::new(RMQ_SYS_TRANS_HALF_TOPIC, 1, 1),
             TopicConfig::new(RMQ_SYS_TRANS_OP_HALF_TOPIC, 1, 1),
@@ -3552,7 +3688,7 @@ impl RocketMqBroker {
                 let max_retries = self
                     .get_subscription_group(&ck.group)
                     .map_or(crate::constants::DEFAULT_MAX_RECONSUME_TIMES, |g| g.retry_max_times);
-                let next_reconsume = ck.reconsume_times + 1;
+                let next_reconsume = ck.reconsume_times.saturating_add(1);
 
                 if ck.reconsume_times >= max_retries {
                     let _ = self
@@ -3705,12 +3841,14 @@ impl RocketMqBroker {
         if let Some(v) = props.get(PROPERTY_DELAY_TIME_LEVEL)
             && let Ok(level) = v.parse::<usize>()
             && level >= 1
-            && !self.delay_levels.is_empty()
         {
-            let clamped = level.min(self.delay_levels.len());
-            let dur = self.delay_levels[clamped - 1];
-            let deliver_ms = now.saturating_add(dur.as_millis() as u64);
-            return Some((deliver_ms, SCHEDULE_TOPIC, (clamped - 1) as i32));
+            let levels = self.delay_levels.read();
+            if !levels.is_empty() {
+                let clamped = level.min(levels.len());
+                let dur = levels[clamped - 1];
+                let deliver_ms = now.saturating_add(dur.as_millis() as u64);
+                return Some((deliver_ms, SCHEDULE_TOPIC, (clamped - 1) as i32));
+            }
         }
 
         None

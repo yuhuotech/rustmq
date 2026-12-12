@@ -616,6 +616,7 @@ async fn start_multiplexed_amqp_listener(
                     }
                     Err(e) => {
                         warn!(error = %e, "AMQP accept failed");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
             }
