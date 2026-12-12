@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use rustmq_common::{Result, RustMqError};
 use rustmq_core_rmq::{
     AmqpError, BasicProperties, BindingDestinationType, ExchangeDeclareOptions, FieldTable,
@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::chunk::{OSIRIS_HEADER_LEN, pack_stream_entries_into_chunk};
-use crate::codec::{FrameReadError, decode_command, encode_framed_command, read_frame};
+use crate::codec::{FrameReadError, decode_command, encode_framed_command, read_frame_buffered};
 use crate::protocol::{
     BrokerInfo, CommandVersion, DEFAULT_FRAME_MAX, DEFAULT_HEARTBEAT_SECS, DEFAULT_STREAM_PORT,
     PublishErrorEntry, PublishMessage, ResponseCode, StreamCommand, StreamMetadata,
@@ -182,6 +182,29 @@ struct ActiveSubscription {
     task: JoinHandle<()>,
 }
 
+impl Drop for ActiveSubscription {
+    fn drop(&mut self) {
+        self.ctrl.cancel();
+        self.task.abort();
+    }
+}
+
+struct TaskAbortGuard<T>(Option<JoinHandle<T>>);
+
+impl<T> TaskAbortGuard<T> {
+    fn take(&mut self) -> Option<JoinHandle<T>> {
+        self.0.take()
+    }
+}
+
+impl<T> Drop for TaskAbortGuard<T> {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SubscriptionFilter {
     values: HashSet<String>,
@@ -300,8 +323,13 @@ impl ConnectionState {
             sub.ctrl.cancel();
         }
         for sub in subs {
-            let _ = sub.task.await;
+            let mut sub = sub;
+            let _ = (&mut sub.task).await;
         }
+    }
+
+    fn prune_finished_subscriptions(&mut self) {
+        self.subscriptions.retain(|_, sub| !sub.task.is_finished());
     }
 
     fn max_chunk_bytes(&self) -> Option<usize> {
@@ -334,7 +362,7 @@ where
     let (mut reader, writer) = tokio::io::split(stream);
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<Bytes>(OUTBOUND_QUEUE_CAP);
 
-    let writer_task: JoinHandle<Result<()>> = tokio::spawn(async move {
+    let mut writer_guard = TaskAbortGuard(Some(tokio::spawn(async move {
         let mut buf_writer = BufWriter::new(writer);
         while let Some(frame) = outbound_rx.recv().await {
             buf_writer.write_all(&frame).await?;
@@ -345,8 +373,8 @@ where
             buf_writer.flush().await?;
         }
         buf_writer.flush().await?;
-        Ok(())
-    });
+        Ok::<(), RustMqError>(())
+    })));
 
     let initial_frame_max = config.frame_max;
     let initial_heartbeat = config.heartbeat_secs;
@@ -364,6 +392,7 @@ where
         subscriptions: HashMap::new(),
     };
 
+    let mut read_buf = BytesMut::with_capacity(8 * 1024);
     let mut last_rx = Instant::now();
     let mut heartbeat_interval: Option<tokio::time::Interval> = None;
     let mut conn_err: Option<RustMqError> = None;
@@ -371,7 +400,7 @@ where
     loop {
         let hb_enabled = heartbeat_interval.is_some();
         tokio::select! {
-            frame_res = read_frame(&mut reader, conn.negotiated_frame_max) => {
+            frame_res = read_frame_buffered(&mut reader, &mut read_buf, conn.negotiated_frame_max) => {
                 match frame_res {
                     Ok(None) => {
                         debug!(peer = %conn.peer_addr, "stream client disconnected cleanly");
@@ -478,15 +507,17 @@ where
     conn.stop_all_subscriptions().await;
     drop(conn.outbound_tx);
 
-    match writer_task.await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) if conn_err.is_none() => conn_err = Some(e),
-        Err(join_err) if conn_err.is_none() => {
-            conn_err = Some(RustMqError::Protocol(format!(
-                "stream writer task panicked: {join_err}"
-            )));
+    if let Some(writer_task) = writer_guard.take() {
+        match writer_task.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) if conn_err.is_none() => conn_err = Some(e),
+            Err(join_err) if conn_err.is_none() => {
+                conn_err = Some(RustMqError::Protocol(format!(
+                    "stream writer task panicked: {join_err}"
+                )));
+            }
+            _ => {}
         }
-        _ => {}
     }
 
     if let Some(err) = conn_err {
@@ -776,6 +807,7 @@ async fn dispatch_command(conn: &mut ConnectionState, cmd: StreamCommand) -> Res
             subscription_id,
             credit,
         } => {
+            conn.prune_finished_subscriptions();
             if let Some(sub) = conn.subscriptions.get(&subscription_id) {
                 sub.ctrl.add_credit(credit);
             } else {
@@ -790,11 +822,12 @@ async fn dispatch_command(conn: &mut ConnectionState, cmd: StreamCommand) -> Res
             correlation_id,
             subscription_id,
         } => {
+            conn.prune_finished_subscriptions();
             let code = if conn.vhost.is_none() {
                 ResponseCode::AccessRefused
-            } else if let Some(sub) = conn.subscriptions.remove(&subscription_id) {
+            } else if let Some(mut sub) = conn.subscriptions.remove(&subscription_id) {
                 sub.ctrl.cancel();
-                let _ = sub.task.await;
+                let _ = (&mut sub.task).await;
                 ResponseCode::Ok
             } else {
                 ResponseCode::SubscriptionIdDoesNotExist
@@ -1309,6 +1342,7 @@ async fn handle_subscribe(
             .await;
     }
 
+    conn.prune_finished_subscriptions();
     if conn.subscriptions.contains_key(&subscription_id) {
         return conn
             .send(&StreamCommand::SubscribeResponse {

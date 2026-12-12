@@ -3018,6 +3018,9 @@ impl RabbitMqBroker {
                 .remove(&(vhost.to_owned(), name.to_owned()))
             {
                 let dir = slog.dir().to_path_buf();
+                // Wake any idle stream subscribers waiting on new data so they observe
+                // deletion promptly and emit MetadataUpdate instead of hanging.
+                slog.notify_handle().notify_waiters();
                 drop(slog);
                 let _ = fs::remove_dir_all(dir);
             }

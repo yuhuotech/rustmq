@@ -1994,3 +1994,149 @@ async fn stream_per_resource_authorization_pubseq_isolation_and_delete_super_str
     let _ = shutdown_tx.send(true);
     server_handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn heartbeat_mid_fragmented_frame_preserves_framing_and_delete_wakes_idle_subscriber() {
+    let dir = tempdir().unwrap();
+    let (addr, _storage, broker, shutdown_tx, server_handle) =
+        start_test_server(dir.path(), 1_048_576, 1).await;
+
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    handshake_and_open(&mut tcp, "guest", "guest", "/", 1_048_576, 1).await;
+
+    // Send only the first 2 bytes of a Create frame, then wait >1s so the server's
+    // heartbeat interval fires inside tokio::select! before the rest of the frame arrives.
+    let create_bytes = encode_framed_command(&StreamCommand::Create {
+        correlation_id: 90,
+        stream: "frag.stream".into(),
+        arguments: vec![],
+    })
+    .unwrap();
+    tcp.write_all(&create_bytes[..2]).await.unwrap();
+    tcp.flush().await.unwrap();
+
+    // Expect the server heartbeat tick to fire while the frame is half-sent.
+    let hb = recv_cmd(&mut tcp).await;
+    assert_eq!(hb, StreamCommand::Heartbeat);
+
+    // Send the remainder of the fragmented Create frame and expect an intact CreateResponse.
+    tcp.write_all(&create_bytes[2..]).await.unwrap();
+    tcp.flush().await.unwrap();
+    let resp = loop {
+        match recv_cmd(&mut tcp).await {
+            StreamCommand::Heartbeat => continue,
+            other => break other,
+        }
+    };
+    assert_eq!(
+        resp,
+        StreamCommand::CreateResponse {
+            correlation_id: 90,
+            code: ResponseCode::Ok,
+        },
+        "heartbeat tick inside select! must not drop buffered partial frame bytes"
+    );
+
+    // Subscribe at Next on the empty stream so the subscription task parks on stream_notify.
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Subscribe {
+            correlation_id: 91,
+            subscription_id: 7,
+            stream: "frag.stream".into(),
+            offset: StreamOffsetSpec::Next,
+            credit: 1,
+            properties: vec![],
+        },
+    )
+    .await;
+    let sub_resp = loop {
+        match recv_cmd(&mut tcp).await {
+            StreamCommand::Heartbeat => continue,
+            other => break other,
+        }
+    };
+    assert_eq!(
+        sub_resp,
+        StreamCommand::SubscribeResponse {
+            correlation_id: 91,
+            code: ResponseCode::Ok,
+        }
+    );
+
+    // Delete the stream externally: the idle subscriber must wake and emit MetadataUpdate promptly.
+    broker
+        .delete_queue(None, None, "/", "frag.stream", false, false, true)
+        .unwrap();
+    let meta_update = timeout(Duration::from_millis(800), async {
+        loop {
+            match recv_cmd(&mut tcp).await {
+                StreamCommand::Heartbeat => continue,
+                other => return other,
+            }
+        }
+    })
+    .await
+    .expect("deleting a stream must wake idle subscribers to send MetadataUpdate");
+    assert_eq!(
+        meta_update,
+        StreamCommand::MetadataUpdate {
+            code: ResponseCode::StreamNotAvailable,
+            stream: "frag.stream".into(),
+        }
+    );
+
+    // Recreate the stream and reuse subscription_id 7 (dead subscription must have been pruned).
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Create {
+            correlation_id: 92,
+            stream: "frag.stream".into(),
+            arguments: vec![],
+        },
+    )
+    .await;
+    let recreate = loop {
+        match recv_cmd(&mut tcp).await {
+            StreamCommand::Heartbeat => continue,
+            other => break other,
+        }
+    };
+    assert_eq!(
+        recreate,
+        StreamCommand::CreateResponse {
+            correlation_id: 92,
+            code: ResponseCode::Ok,
+        }
+    );
+
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Subscribe {
+            correlation_id: 93,
+            subscription_id: 7,
+            stream: "frag.stream".into(),
+            offset: StreamOffsetSpec::First,
+            credit: 1,
+            properties: vec![],
+        },
+    )
+    .await;
+    let resub = loop {
+        match recv_cmd(&mut tcp).await {
+            StreamCommand::Heartbeat => continue,
+            other => break other,
+        }
+    };
+    assert_eq!(
+        resub,
+        StreamCommand::SubscribeResponse {
+            correlation_id: 93,
+            code: ResponseCode::Ok,
+        },
+        "exited subscription_id must be reusable after stream deletion"
+    );
+
+    let _ = shutdown_tx.send(true);
+    server_handle.await.unwrap();
+}

@@ -710,7 +710,7 @@ async fn real_tcp_shovel_and_federation_with_loop_prevention() {
     assert_eq!(hop0.get("exchange").and_then(FieldValue::as_str), Some("fed.events"));
     assert_eq!(
         hop0.get("cluster-name").and_then(FieldValue::as_str),
-        Some("cluster-b")
+        Some("cluster-a")
     );
 
     // Wait briefly and verify reverse federation B -> A did NOT loop the message back to A!
@@ -1050,13 +1050,16 @@ fn federation_redacts_uri_credentials_and_parses_query_params() {
         AmqpEndpoint, parse_amqp_uri, stamp_and_check_federation_headers,
     };
 
-    // 1) x-received-from must redact credentials from upstream URI.
+    // 1) x-received-from must redact credentials from upstream URI and record upstream_cluster
+    //    so a 2-broker bidirectional federation loop (cluster-a -> cluster-b -> cluster-a) is
+    //    blocked even when max_hops > 1.
     let mut props = BasicProperties::default();
     assert!(stamp_and_check_federation_headers(
         &mut props,
         "amqp://admin:supersecret@10.0.0.1:5672/prod?heartbeat=30",
         "events",
         "cluster-a",
+        "cluster-b",
         false,
         2,
     ));
@@ -1069,8 +1072,11 @@ fn federation_redacts_uri_credentials_and_parses_query_params() {
             _ => None,
         })
         .unwrap();
-    let hop_uri = match &hist[0] {
-        FieldValue::FieldTable(t) => t.get("uri").and_then(FieldValue::as_str).unwrap(),
+    let (hop_uri, hop_cluster) = match &hist[0] {
+        FieldValue::FieldTable(t) => (
+            t.get("uri").and_then(FieldValue::as_str).unwrap(),
+            t.get("cluster-name").and_then(FieldValue::as_str).unwrap(),
+        ),
         _ => panic!("expected hop table"),
     };
     assert!(
@@ -1078,6 +1084,20 @@ fn federation_redacts_uri_credentials_and_parses_query_params() {
         "x-received-from uri must not leak credentials: {hop_uri}"
     );
     assert_eq!(hop_uri, "amqp://10.0.0.1:5672/prod?heartbeat=30");
+    assert_eq!(hop_cluster, "cluster-a");
+    // When cluster-a pulls the message back from cluster-b, cycle detection must drop it!
+    assert!(
+        !stamp_and_check_federation_headers(
+            &mut props,
+            "amqp://10.0.0.2:5672/prod",
+            "events",
+            "cluster-b",
+            "cluster-a",
+            false,
+            2,
+        ),
+        "A -> B -> A federation loop must be blocked by x-received-from even when max_hops=2"
+    );
 
     // 2) parse_amqp_uri strips ?query params and supports case-insensitive scheme/local host.
     assert_eq!(
@@ -1113,4 +1133,259 @@ fn federation_redacts_uri_credentials_and_parses_query_params() {
         !err.to_string().contains("topsecret"),
         "error message leaked password: {err}"
     );
+}
+
+#[tokio::test]
+async fn shovel_uses_publisher_confirms_and_federation_retries_failed_republish() {
+    use rustmq_proto_amqp::shovel_federation::{FederationManager, ShovelManager};
+
+    let open_broker = |dir: &Path, node_id: u64| {
+        let cfg = make_cfg(dir, node_id);
+        let st = Arc::new(StorageHub::open(&cfg).unwrap());
+        let b = RabbitMqBroker::open(&cfg, Arc::clone(&st)).unwrap();
+        (st, b)
+    };
+
+    // --- Part 1: Remote Shovel must enable Publisher Confirms and NOT ack source on Nack ---
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+    let (_src_st, src_broker) = open_broker(src_dir.path(), 1);
+    let (_dst_st, dst_broker) = open_broker(dst_dir.path(), 2);
+
+    // Start AMQP TCP server for destination broker.
+    let dst_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dst_addr = dst_listener.local_addr().unwrap();
+    let (dst_stop_tx, dst_stop_rx) = watch::channel(false);
+    let dst_srv = tokio::spawn({
+        let b = Arc::clone(&dst_broker);
+        async move {
+            let _ = start_amqp_server(dst_listener, b, dst_stop_rx).await;
+        }
+    });
+
+    // Source queue on src_broker.
+    src_broker
+        .declare_queue(None, None, "/", "shovel.src", QueueDeclareOptions::default())
+        .unwrap();
+
+    // Destination queue on dst_broker with max-length=1 and overflow=reject-publish, pre-filled!
+    let mut dst_args = FieldTable::new();
+    dst_args.insert("x-max-length".into(), FieldValue::LongInt(1));
+    dst_args.insert(
+        "x-overflow".into(),
+        FieldValue::LongString("reject-publish".into()),
+    );
+    dst_broker
+        .declare_queue(
+            None,
+            None,
+            "/",
+            "shovel.dst",
+            QueueDeclareOptions {
+                arguments: dst_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    dst_broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "shovel.dst".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"blocker"),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Start local->remote shovel while destination is full.
+    let (sh_stop_tx, sh_stop_rx) = watch::channel(false);
+    let shovel = ShovelManager::start(
+        vec![ShovelConfig {
+            name: "confirm-test".into(),
+            vhost: "/".into(),
+            src_uri: "local".into(),
+            src_queue: "shovel.src".into(),
+            dest_uri: format!("amqp://guest:guest@127.0.0.1:{}/", dst_addr.port()),
+            dest_exchange: String::new(),
+            dest_routing_key: String::new(),
+            dest_queue: "shovel.dst".into(),
+        }],
+        Arc::clone(&src_broker),
+        sh_stop_rx,
+    );
+
+    src_broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "shovel.src".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"precious-payload"),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Wait long enough for shovel to attempt delivery and get NACKed by reject-publish.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Drain the blocker from destination; the shoveled message must NOT have been lost!
+    let drained = dst_broker
+        .management_get_messages("guest", "/", "shovel.dst", 1, false, false)
+        .await
+        .unwrap();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].body, Bytes::from_static(b"blocker"));
+
+    let mut received_precious = false;
+    for _ in 0..40 {
+        let msgs = dst_broker
+            .management_get_messages("guest", "/", "shovel.dst", 1, false, false)
+            .await
+            .unwrap();
+        if let Some(m) = msgs.first() {
+            assert_eq!(m.body, Bytes::from_static(b"precious-payload"));
+            received_precious = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        received_precious,
+        "shovel must wait for Publisher Confirm and preserve message after destination Nack"
+    );
+
+    let _ = sh_stop_tx.send(true);
+    shovel.join().await;
+    let _ = dst_stop_tx.send(true);
+    let _ = dst_srv.await;
+
+    // --- Part 2: Federation must NOT ack upstream if local republish fails/rejects ---
+    let up_dir = tempdir().unwrap();
+    let dn_dir = tempdir().unwrap();
+    let (_up_st, up_broker) = open_broker(up_dir.path(), 3);
+    let (_dn_st, dn_broker) = open_broker(dn_dir.path(), 4);
+    up_broker.set_cluster_name("upstream-cluster");
+    dn_broker.set_cluster_name("downstream-cluster");
+
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let (up_stop_tx, up_stop_rx) = watch::channel(false);
+    let up_srv = tokio::spawn({
+        let b = Arc::clone(&up_broker);
+        async move {
+            let _ = start_amqp_server(up_listener, b, up_stop_rx).await;
+        }
+    });
+
+    up_broker
+        .declare_queue(None, None, "/", "fed.q", QueueDeclareOptions::default())
+        .unwrap();
+
+    // Downstream queue "fed.q" has max-length=1 + reject-publish, pre-filled with a blocker!
+    let mut dn_args = FieldTable::new();
+    dn_args.insert("x-max-length".into(), FieldValue::LongInt(1));
+    dn_args.insert(
+        "x-overflow".into(),
+        FieldValue::LongString("reject-publish".into()),
+    );
+    dn_broker
+        .declare_queue(
+            None,
+            None,
+            "/",
+            "fed.q",
+            QueueDeclareOptions {
+                arguments: dn_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    dn_broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "fed.q".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"dn-blocker"),
+            },
+        )
+        .await
+        .unwrap();
+
+    let (fed_stop_tx, fed_stop_rx) = watch::channel(false);
+    let fed = FederationManager::start(
+        vec![FederationUpstreamConfig {
+            name: "up-q".into(),
+            vhost: "/".into(),
+            uri: format!("amqp://guest:guest@127.0.0.1:{}/", up_addr.port()),
+            exchange: String::new(),
+            queue: "fed.q".into(),
+            max_hops: 2,
+        }],
+        Arc::clone(&dn_broker),
+        fed_stop_rx,
+    );
+
+    up_broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "fed.q".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"fed-precious"),
+            },
+        )
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Drain blocker from downstream; fed-precious must arrive on retry!
+    let b = dn_broker
+        .management_get_messages("guest", "/", "fed.q", 1, false, false)
+        .await
+        .unwrap();
+    assert_eq!(b[0].body, Bytes::from_static(b"dn-blocker"));
+
+    let mut got_fed = false;
+    for _ in 0..40 {
+        let msgs = dn_broker
+            .management_get_messages("guest", "/", "fed.q", 1, false, false)
+            .await
+            .unwrap();
+        if let Some(m) = msgs.first() {
+            assert_eq!(m.body, Bytes::from_static(b"fed-precious"));
+            got_fed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        got_fed,
+        "federation must propagate local republish errors/rejects instead of swallowing and ACKing upstream"
+    );
+
+    let _ = fed_stop_tx.send(true);
+    fed.join().await;
+    let _ = up_stop_tx.send(true);
+    let _ = up_srv.await;
 }

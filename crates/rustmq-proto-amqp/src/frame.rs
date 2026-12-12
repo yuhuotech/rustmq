@@ -1,6 +1,6 @@
 use std::io;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use rustmq_core_rmq::AmqpError;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -170,6 +170,79 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         channel,
         payload: Bytes::from(payload),
     })
+}
+
+/// Cancel-safe AMQP 0-9-1 frame reader backed by a caller-owned `BytesMut` buffer.
+///
+/// Safe to poll inside `tokio::select!`: every suspension point awaits only
+/// `AsyncReadExt::read_buf`, preserving partial frame bytes across cancellations.
+pub async fn read_frame_buffered<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut BytesMut,
+    frame_max: u32,
+) -> Result<RawFrame, FrameReadError> {
+    let effective_max = if frame_max == 0 {
+        HARD_FRAME_MAX
+    } else {
+        (frame_max as usize).min(HARD_FRAME_MAX)
+    };
+
+    loop {
+        if buf.len() >= 7 {
+            let frame_type = buf[0];
+            let channel = u16::from_be_bytes([buf[1], buf[2]]);
+            let size = u32::from_be_bytes([buf[3], buf[4], buf[5], buf[6]]) as usize;
+
+            if !matches!(
+                frame_type,
+                FRAME_METHOD | FRAME_HEADER | FRAME_BODY | FRAME_HEARTBEAT
+            ) {
+                return Err(FrameReadError::Protocol(AmqpError::frame_error(format!(
+                    "FRAME_ERROR - unknown frame type {frame_type}"
+                ))));
+            }
+
+            if size.saturating_add(FRAME_OVERHEAD) > effective_max {
+                return Err(FrameReadError::Protocol(AmqpError::frame_error(format!(
+                    "FRAME_ERROR - frame size {} exceeds negotiated frame_max {effective_max}",
+                    size.saturating_add(FRAME_OVERHEAD)
+                ))));
+            }
+
+            if frame_type == FRAME_HEARTBEAT && (channel != 0 || size != 0) {
+                return Err(FrameReadError::Protocol(AmqpError::frame_error(
+                    "FRAME_ERROR - heartbeat frame must have channel=0 and size=0",
+                )));
+            }
+
+            let total = 7usize.saturating_add(size).saturating_add(1);
+            if buf.len() >= total {
+                buf.advance(7);
+                let payload = buf.split_to(size).freeze();
+                let end = buf.split_to(1)[0];
+                if end != FRAME_END {
+                    return Err(FrameReadError::Protocol(AmqpError::frame_error(format!(
+                        "FRAME_ERROR - expected frame end 0xCE, got 0x{end:02X}"
+                    ))));
+                }
+                return Ok(RawFrame {
+                    frame_type,
+                    channel,
+                    payload,
+                });
+            }
+
+            let needed = total.saturating_sub(buf.len()).min(INITIAL_FRAME_READ_CAP);
+            if buf.capacity().saturating_sub(buf.len()) < needed {
+                buf.reserve(needed);
+            }
+        }
+
+        let n = reader.read_buf(buf).await.map_err(FrameReadError::Io)?;
+        if n == 0 {
+            return Err(FrameReadError::Eof);
+        }
+    }
 }
 
 /// Write a single frame to `writer` (caller controls flushing for batch efficiency).

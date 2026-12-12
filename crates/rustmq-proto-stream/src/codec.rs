@@ -1,4 +1,4 @@
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use rustmq_common::{Result, RustMqError};
 use rustmq_core_rmq::StreamOffsetSpec;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -74,6 +74,52 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     }
 
     Ok(Some(Bytes::from(payload)))
+}
+
+/// Cancel-safe outer frame reader backed by a caller-owned `BytesMut` buffer.
+///
+/// Safe to use directly inside `tokio::select!`: every suspension point awaits only
+/// `AsyncReadExt::read_buf`, so partial bytes are preserved in `buf` if another branch wins.
+pub async fn read_frame_buffered<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut BytesMut,
+    max_frame_size: u32,
+) -> std::result::Result<Option<Bytes>, FrameReadError> {
+    let effective_cap = if max_frame_size == 0 {
+        HARD_FRAME_SIZE_CAP
+    } else {
+        max_frame_size
+    };
+
+    loop {
+        if buf.len() >= 4 {
+            let size = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            if size > effective_cap {
+                return Err(FrameReadError::TooLarge {
+                    size,
+                    max: effective_cap,
+                });
+            }
+            let total = 4usize.saturating_add(size as usize);
+            if buf.len() >= total {
+                buf.advance(4);
+                return Ok(Some(buf.split_to(size as usize).freeze()));
+            }
+            // Reserve incrementally (up to 64 KiB at a time) to avoid eager allocation from bogus headers.
+            let needed = total.saturating_sub(buf.len()).min(64 * 1024);
+            if buf.capacity().saturating_sub(buf.len()) < needed {
+                buf.reserve(needed);
+            }
+        }
+
+        let n = reader.read_buf(buf).await.map_err(FrameReadError::Io)?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(FrameReadError::UnexpectedEof);
+        }
+    }
 }
 
 /// Wrap a command payload with its 4-byte big-endian outer frame length prefix.

@@ -12,6 +12,7 @@ use rustmq_core_rmq::{
 use serde_json::Value as JsonValue;
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::net::TcpStream;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -22,7 +23,7 @@ use crate::codec::{
 };
 use crate::frame::{
     AMQP_PROTOCOL_HEADER, FRAME_BODY, FRAME_HEADER, FRAME_HEARTBEAT, FRAME_METHOD, FrameReadError,
-    MIN_FRAME_MAX, RawFrame, read_frame, split_body_frames, write_frame,
+    MIN_FRAME_MAX, RawFrame, read_frame_buffered, split_body_frames, write_frame,
 };
 use crate::method::AmqpMethod;
 
@@ -194,26 +195,71 @@ struct RemoteDelivery {
     body: Bytes,
 }
 
+struct PartialDelivery {
+    delivery_tag: u64,
+    redelivered: bool,
+    exchange: String,
+    routing_key: String,
+    header: Option<ContentHeader>,
+    body: BytesMut,
+}
+
+enum ClientEvent {
+    Delivery(Box<RemoteDelivery>),
+    Heartbeat,
+    ConnectionClosed(String),
+    ChannelClosed(u16, String),
+    Eof,
+}
+
+enum DeliveryStep {
+    Delivery(Box<RemoteDelivery>),
+    Continue,
+    Eof,
+}
+
 struct AmqpClient {
-    stream: BufWriter<TcpStream>,
+    reader: OwnedReadHalf,
+    writer: BufWriter<OwnedWriteHalf>,
+    read_buf: BytesMut,
     frame_max: u32,
+    server_cluster_name: Option<String>,
+    pending_delivery: Option<PartialDelivery>,
+    confirm_seq: u64,
 }
 
 impl AmqpClient {
     async fn connect(host: &str, port: u16, user: &str, pass: &str, vhost: &str) -> Result<Self> {
         let tcp = TcpStream::connect((host, port)).await?;
         let _ = tcp.set_nodelay(true);
-        let mut stream = BufWriter::with_capacity(64 * 1024, tcp);
+        let (mut reader, write_half) = tcp.into_split();
+        let mut writer = BufWriter::with_capacity(64 * 1024, write_half);
+        let mut read_buf = BytesMut::with_capacity(8 * 1024);
 
-        stream.write_all(&AMQP_PROTOCOL_HEADER).await?;
-        stream.flush().await?;
+        writer.write_all(&AMQP_PROTOCOL_HEADER).await?;
+        writer.flush().await?;
 
-        let start = Self::read_method_frame(&mut stream, CLIENT_FRAME_MAX, 0).await?;
-        if !matches!(start, AmqpMethod::ConnectionStart { .. }) {
-            return Err(RustMqError::Protocol(format!(
-                "expected Connection.Start, got {start:?}"
-            )));
-        }
+        let start = Self::read_method_frame(
+            &mut reader,
+            &mut writer,
+            &mut read_buf,
+            CLIENT_FRAME_MAX,
+            0,
+        )
+        .await?;
+        let server_cluster_name = match start {
+            AmqpMethod::ConnectionStart {
+                server_properties, ..
+            } => server_properties
+                .get("cluster_name")
+                .and_then(FieldValue::as_str)
+                .map(str::to_owned),
+            other => {
+                return Err(RustMqError::Protocol(format!(
+                    "expected Connection.Start, got {other:?}"
+                )));
+            }
+        };
 
         let mut client_props = FieldTable::new();
         client_props.insert(
@@ -226,9 +272,16 @@ impl AmqpClient {
             response: format!("\0{user}\0{pass}").into_bytes(),
             locale: "en_US".into(),
         };
-        Self::send_method(&mut stream, 0, &start_ok).await?;
+        Self::send_method(&mut writer, 0, &start_ok).await?;
 
-        let tune = Self::read_method_frame(&mut stream, CLIENT_FRAME_MAX, 0).await?;
+        let tune = Self::read_method_frame(
+            &mut reader,
+            &mut writer,
+            &mut read_buf,
+            CLIENT_FRAME_MAX,
+            0,
+        )
+        .await?;
         let (server_ch_max, server_frame_max, server_hb) = match tune {
             AmqpMethod::ConnectionTune {
                 channel_max,
@@ -259,7 +312,7 @@ impl AmqpClient {
         };
 
         Self::send_method(
-            &mut stream,
+            &mut writer,
             0,
             &AmqpMethod::ConnectionTuneOk {
                 channel_max: negotiated_ch_max,
@@ -270,7 +323,7 @@ impl AmqpClient {
         .await?;
 
         Self::send_method(
-            &mut stream,
+            &mut writer,
             0,
             &AmqpMethod::ConnectionOpen {
                 virtual_host: vhost.to_owned(),
@@ -280,7 +333,14 @@ impl AmqpClient {
         )
         .await?;
 
-        let open_ok = Self::read_method_frame(&mut stream, negotiated_frame_max, 0).await?;
+        let open_ok = Self::read_method_frame(
+            &mut reader,
+            &mut writer,
+            &mut read_buf,
+            negotiated_frame_max,
+            0,
+        )
+        .await?;
         if !matches!(open_ok, AmqpMethod::ConnectionOpenOk { .. }) {
             return Err(RustMqError::Protocol(format!(
                 "expected Connection.OpenOk, got {open_ok:?}"
@@ -288,15 +348,21 @@ impl AmqpClient {
         }
 
         Self::send_method(
-            &mut stream,
+            &mut writer,
             LINK_CHANNEL_ID,
             &AmqpMethod::ChannelOpen {
                 reserved_1: String::new(),
             },
         )
         .await?;
-        let ch_ok =
-            Self::read_method_frame(&mut stream, negotiated_frame_max, LINK_CHANNEL_ID).await?;
+        let ch_ok = Self::read_method_frame(
+            &mut reader,
+            &mut writer,
+            &mut read_buf,
+            negotiated_frame_max,
+            LINK_CHANNEL_ID,
+        )
+        .await?;
         if !matches!(ch_ok, AmqpMethod::ChannelOpenOk { .. }) {
             return Err(RustMqError::Protocol(format!(
                 "expected Channel.OpenOk, got {ch_ok:?}"
@@ -304,8 +370,13 @@ impl AmqpClient {
         }
 
         Ok(Self {
-            stream,
+            reader,
+            writer,
+            read_buf,
             frame_max: negotiated_frame_max,
+            server_cluster_name,
+            pending_delivery: None,
+            confirm_seq: 0,
         })
     }
 
@@ -318,7 +389,7 @@ impl AmqpClient {
         auto_delete: bool,
     ) -> Result<String> {
         Self::send_method(
-            &mut self.stream,
+            &mut self.writer,
             LINK_CHANNEL_ID,
             &AmqpMethod::QueueDeclare {
                 reserved_1: 0,
@@ -332,7 +403,14 @@ impl AmqpClient {
             },
         )
         .await?;
-        let ok = Self::read_method_frame(&mut self.stream, self.frame_max, LINK_CHANNEL_ID).await?;
+        let ok = Self::read_method_frame(
+            &mut self.reader,
+            &mut self.writer,
+            &mut self.read_buf,
+            self.frame_max,
+            LINK_CHANNEL_ID,
+        )
+        .await?;
         match ok {
             AmqpMethod::QueueDeclareOk { queue, .. } => Ok(queue),
             other => Err(RustMqError::Protocol(format!(
@@ -349,7 +427,7 @@ impl AmqpClient {
         nowait: bool,
     ) -> Result<()> {
         Self::send_method(
-            &mut self.stream,
+            &mut self.writer,
             LINK_CHANNEL_ID,
             &AmqpMethod::QueueBind {
                 reserved_1: 0,
@@ -362,8 +440,14 @@ impl AmqpClient {
         )
         .await?;
         if !nowait {
-            let ok =
-                Self::read_method_frame(&mut self.stream, self.frame_max, LINK_CHANNEL_ID).await?;
+            let ok = Self::read_method_frame(
+                &mut self.reader,
+                &mut self.writer,
+                &mut self.read_buf,
+                self.frame_max,
+                LINK_CHANNEL_ID,
+            )
+            .await?;
             if !matches!(ok, AmqpMethod::QueueBindOk) {
                 return Err(RustMqError::Protocol(format!(
                     "expected Queue.BindOk, got {ok:?}"
@@ -375,7 +459,7 @@ impl AmqpClient {
 
     async fn basic_qos(&mut self, prefetch_count: u16) -> Result<()> {
         Self::send_method(
-            &mut self.stream,
+            &mut self.writer,
             LINK_CHANNEL_ID,
             &AmqpMethod::BasicQos {
                 prefetch_size: 0,
@@ -384,7 +468,14 @@ impl AmqpClient {
             },
         )
         .await?;
-        let ok = Self::read_method_frame(&mut self.stream, self.frame_max, LINK_CHANNEL_ID).await?;
+        let ok = Self::read_method_frame(
+            &mut self.reader,
+            &mut self.writer,
+            &mut self.read_buf,
+            self.frame_max,
+            LINK_CHANNEL_ID,
+        )
+        .await?;
         if !matches!(ok, AmqpMethod::BasicQosOk) {
             return Err(RustMqError::Protocol(format!(
                 "expected Basic.QosOk, got {ok:?}"
@@ -393,9 +484,33 @@ impl AmqpClient {
         Ok(())
     }
 
+    async fn confirm_select(&mut self) -> Result<()> {
+        Self::send_method(
+            &mut self.writer,
+            LINK_CHANNEL_ID,
+            &AmqpMethod::ConfirmSelect { nowait: false },
+        )
+        .await?;
+        let ok = Self::read_method_frame(
+            &mut self.reader,
+            &mut self.writer,
+            &mut self.read_buf,
+            self.frame_max,
+            LINK_CHANNEL_ID,
+        )
+        .await?;
+        if !matches!(ok, AmqpMethod::ConfirmSelectOk) {
+            return Err(RustMqError::Protocol(format!(
+                "expected Confirm.SelectOk, got {ok:?}"
+            )));
+        }
+        self.confirm_seq = 0;
+        Ok(())
+    }
+
     async fn basic_consume(&mut self, queue: &str, no_ack: bool) -> Result<String> {
         Self::send_method(
-            &mut self.stream,
+            &mut self.writer,
             LINK_CHANNEL_ID,
             &AmqpMethod::BasicConsume {
                 reserved_1: 0,
@@ -409,7 +524,14 @@ impl AmqpClient {
             },
         )
         .await?;
-        let ok = Self::read_method_frame(&mut self.stream, self.frame_max, LINK_CHANNEL_ID).await?;
+        let ok = Self::read_method_frame(
+            &mut self.reader,
+            &mut self.writer,
+            &mut self.read_buf,
+            self.frame_max,
+            LINK_CHANNEL_ID,
+        )
+        .await?;
         match ok {
             AmqpMethod::BasicConsumeOk { consumer_tag } => Ok(consumer_tag),
             other => Err(RustMqError::Protocol(format!(
@@ -433,7 +555,7 @@ impl AmqpClient {
             immediate: false,
         };
         write_frame(
-            &mut self.stream,
+            &mut self.writer,
             &RawFrame::method(LINK_CHANNEL_ID, method.encode()),
         )
         .await?;
@@ -443,17 +565,58 @@ impl AmqpClient {
             body_size: body.len() as u64,
             properties: properties.clone(),
         });
-        write_frame(&mut self.stream, &RawFrame::header(LINK_CHANNEL_ID, hdr)).await?;
+        write_frame(&mut self.writer, &RawFrame::header(LINK_CHANNEL_ID, hdr)).await?;
         for bf in split_body_frames(LINK_CHANNEL_ID, body, self.frame_max) {
-            write_frame(&mut self.stream, &bf).await?;
+            write_frame(&mut self.writer, &bf).await?;
         }
-        self.stream.flush().await?;
+        self.writer.flush().await?;
         Ok(())
+    }
+
+    async fn publish_confirmed(
+        &mut self,
+        exchange: &str,
+        routing_key: &str,
+        properties: &BasicProperties,
+        body: &Bytes,
+    ) -> Result<()> {
+        self.basic_publish(exchange, routing_key, properties, body)
+            .await?;
+        self.confirm_seq = self.confirm_seq.saturating_add(1);
+        let expected_tag = self.confirm_seq;
+        loop {
+            let method = Self::read_method_frame(
+                &mut self.reader,
+                &mut self.writer,
+                &mut self.read_buf,
+                self.frame_max,
+                LINK_CHANNEL_ID,
+            )
+            .await?;
+            match method {
+                AmqpMethod::BasicAck {
+                    delivery_tag,
+                    multiple,
+                } if delivery_tag == expected_tag || (multiple && delivery_tag >= expected_tag) => {
+                    return Ok(());
+                }
+                AmqpMethod::BasicNack {
+                    delivery_tag,
+                    multiple,
+                    ..
+                } if delivery_tag == expected_tag || (multiple && delivery_tag >= expected_tag) => {
+                    return Err(RustMqError::Protocol(format!(
+                        "remote broker NACKed published message (delivery_tag={delivery_tag})"
+                    )));
+                }
+                _ => {}
+            }
+        }
     }
 
     async fn basic_ack(&mut self, delivery_tag: u64) -> Result<()> {
         Self::send_method(
-            &mut self.stream,
+            &mut self.writer,
             LINK_CHANNEL_ID,
             &AmqpMethod::BasicAck {
                 delivery_tag,
@@ -463,20 +626,72 @@ impl AmqpClient {
         .await
     }
 
-    async fn next_delivery(&mut self) -> Result<Option<RemoteDelivery>> {
+    /// Cancel-safe reader step for use inside `tokio::select!`.
+    ///
+    /// Never performs writes and preserves partial frame / multi-frame delivery state in
+    /// `self.read_buf` and `self.pending_delivery` across cancellations.
+    async fn next_event(&mut self) -> Result<ClientEvent> {
         loop {
-            let frame = match read_frame(&mut self.stream, self.frame_max).await {
+            let frame = match read_frame_buffered(&mut self.reader, &mut self.read_buf, self.frame_max)
+                .await
+            {
                 Ok(f) => f,
-                Err(FrameReadError::Eof) => return Ok(None),
+                Err(FrameReadError::Eof) => return Ok(ClientEvent::Eof),
                 Err(FrameReadError::Io(e)) => return Err(RustMqError::Io(e)),
                 Err(FrameReadError::Protocol(e)) => return Err(e.into_rustmq_error()),
             };
 
             if frame.frame_type == FRAME_HEARTBEAT {
-                let _ = write_frame(&mut self.stream, &RawFrame::heartbeat()).await;
-                let _ = self.stream.flush().await;
+                return Ok(ClientEvent::Heartbeat);
+            }
+
+            if let Some(mut pd) = self.pending_delivery.take() {
+                if pd.header.is_none() {
+                    if frame.frame_type != FRAME_HEADER {
+                        return Err(RustMqError::Protocol(
+                            "expected content header after Basic.Deliver".into(),
+                        ));
+                    }
+                    let header = decode_content_header(&frame.payload)
+                        .map_err(|e| e.into_rustmq_error())?;
+                    if header.body_size == 0 {
+                        return Ok(ClientEvent::Delivery(Box::new(RemoteDelivery {
+                            delivery_tag: pd.delivery_tag,
+                            redelivered: pd.redelivered,
+                            exchange: pd.exchange,
+                            routing_key: pd.routing_key,
+                            properties: header.properties,
+                            body: Bytes::new(),
+                        })));
+                    }
+                    pd.body = BytesMut::with_capacity(header.body_size.min(64 * 1024) as usize);
+                    pd.header = Some(header);
+                    self.pending_delivery = Some(pd);
+                    continue;
+                }
+
+                if frame.frame_type != FRAME_BODY {
+                    return Err(RustMqError::Protocol(
+                        "expected content body frame".into(),
+                    ));
+                }
+                pd.body.extend_from_slice(&frame.payload);
+                let expected = pd.header.as_ref().map(|h| h.body_size).unwrap_or(0);
+                if (pd.body.len() as u64) >= expected {
+                    let header = pd.header.expect("header verified present");
+                    return Ok(ClientEvent::Delivery(Box::new(RemoteDelivery {
+                        delivery_tag: pd.delivery_tag,
+                        redelivered: pd.redelivered,
+                        exchange: pd.exchange,
+                        routing_key: pd.routing_key,
+                        properties: header.properties,
+                        body: pd.body.freeze(),
+                    })));
+                }
+                self.pending_delivery = Some(pd);
                 continue;
             }
+
             if frame.frame_type != FRAME_METHOD {
                 continue;
             }
@@ -490,92 +705,70 @@ impl AmqpClient {
                     routing_key,
                     ..
                 } => {
-                    let hdr_frame = self.read_non_heartbeat_frame().await?;
-                    if hdr_frame.frame_type != FRAME_HEADER {
-                        return Err(RustMqError::Protocol(
-                            "expected content header after Basic.Deliver".into(),
-                        ));
-                    }
-                    let header = decode_content_header(&hdr_frame.payload)
-                        .map_err(|e| e.into_rustmq_error())?;
-                    let mut body = BytesMut::with_capacity(header.body_size as usize);
-                    while (body.len() as u64) < header.body_size {
-                        let bf = self.read_non_heartbeat_frame().await?;
-                        if bf.frame_type != FRAME_BODY {
-                            return Err(RustMqError::Protocol(
-                                "expected content body frame".into(),
-                            ));
-                        }
-                        body.extend_from_slice(&bf.payload);
-                    }
-                    return Ok(Some(RemoteDelivery {
+                    self.pending_delivery = Some(PartialDelivery {
                         delivery_tag,
                         redelivered,
                         exchange,
                         routing_key,
-                        properties: header.properties,
-                        body: body.freeze(),
-                    }));
+                        header: None,
+                        body: BytesMut::new(),
+                    });
                 }
                 AmqpMethod::ConnectionClose { reply_text, .. } => {
-                    let _ = Self::send_method(&mut self.stream, 0, &AmqpMethod::ConnectionCloseOk)
-                        .await;
-                    return Err(RustMqError::Protocol(format!(
-                        "remote broker closed connection: {reply_text}"
-                    )));
+                    return Ok(ClientEvent::ConnectionClosed(reply_text));
                 }
                 AmqpMethod::ChannelClose { reply_text, .. } => {
-                    let _ = Self::send_method(
-                        &mut self.stream,
-                        frame.channel,
-                        &AmqpMethod::ChannelCloseOk,
-                    )
-                    .await;
-                    return Err(RustMqError::Protocol(format!(
-                        "remote broker closed channel: {reply_text}"
-                    )));
+                    return Ok(ClientEvent::ChannelClosed(frame.channel, reply_text));
                 }
                 _ => {}
             }
         }
     }
 
-    async fn read_non_heartbeat_frame(&mut self) -> Result<RawFrame> {
-        loop {
-            let frame = match read_frame(&mut self.stream, self.frame_max).await {
-                Ok(f) => f,
-                Err(FrameReadError::Eof) => {
-                    return Err(RustMqError::Protocol("unexpected EOF reading AMQP frame".into()));
-                }
-                Err(FrameReadError::Io(e)) => return Err(RustMqError::Io(e)),
-                Err(FrameReadError::Protocol(e)) => return Err(e.into_rustmq_error()),
-            };
-            if frame.frame_type == FRAME_HEARTBEAT {
-                let _ = write_frame(&mut self.stream, &RawFrame::heartbeat()).await;
-                let _ = self.stream.flush().await;
-                continue;
+    async fn resolve_event(&mut self, event: ClientEvent) -> Result<DeliveryStep> {
+        match event {
+            ClientEvent::Delivery(msg) => Ok(DeliveryStep::Delivery(msg)),
+            ClientEvent::Heartbeat => {
+                let _ = write_frame(&mut self.writer, &RawFrame::heartbeat()).await;
+                let _ = self.writer.flush().await;
+                Ok(DeliveryStep::Continue)
             }
-            return Ok(frame);
+            ClientEvent::ConnectionClosed(reply_text) => {
+                let _ = Self::send_method(&mut self.writer, 0, &AmqpMethod::ConnectionCloseOk).await;
+                Err(RustMqError::Protocol(format!(
+                    "remote broker closed connection: {reply_text}"
+                )))
+            }
+            ClientEvent::ChannelClosed(channel, reply_text) => {
+                let _ =
+                    Self::send_method(&mut self.writer, channel, &AmqpMethod::ChannelCloseOk).await;
+                Err(RustMqError::Protocol(format!(
+                    "remote broker closed channel: {reply_text}"
+                )))
+            }
+            ClientEvent::Eof => Ok(DeliveryStep::Eof),
         }
     }
 
     async fn send_method(
-        stream: &mut BufWriter<TcpStream>,
+        writer: &mut BufWriter<OwnedWriteHalf>,
         channel: u16,
         method: &AmqpMethod,
     ) -> Result<()> {
-        write_frame(stream, &RawFrame::method(channel, method.encode())).await?;
-        stream.flush().await?;
+        write_frame(writer, &RawFrame::method(channel, method.encode())).await?;
+        writer.flush().await?;
         Ok(())
     }
 
     async fn read_method_frame(
-        stream: &mut BufWriter<TcpStream>,
+        reader: &mut OwnedReadHalf,
+        writer: &mut BufWriter<OwnedWriteHalf>,
+        read_buf: &mut BytesMut,
         frame_max: u32,
         expected_channel: u16,
     ) -> Result<AmqpMethod> {
         loop {
-            let frame = match read_frame(stream, frame_max).await {
+            let frame = match read_frame_buffered(reader, read_buf, frame_max).await {
                 Ok(f) => f,
                 Err(FrameReadError::Eof) => {
                     return Err(RustMqError::Protocol("remote AMQP broker closed socket".into()));
@@ -584,8 +777,8 @@ impl AmqpClient {
                 Err(FrameReadError::Protocol(e)) => return Err(e.into_rustmq_error()),
             };
             if frame.frame_type == FRAME_HEARTBEAT {
-                let _ = write_frame(stream, &RawFrame::heartbeat()).await;
-                let _ = stream.flush().await;
+                let _ = write_frame(writer, &RawFrame::heartbeat()).await;
+                let _ = writer.flush().await;
                 continue;
             }
             if frame.frame_type != FRAME_METHOD {
@@ -598,7 +791,7 @@ impl AmqpClient {
                 ..
             } = method
             {
-                let _ = Self::send_method(stream, 0, &AmqpMethod::ConnectionCloseOk).await;
+                let _ = Self::send_method(writer, 0, &AmqpMethod::ConnectionCloseOk).await;
                 return Err(RustMqError::Protocol(format!(
                     "AMQP Connection.Close {reply_code}: {reply_text}"
                 )));
@@ -609,7 +802,7 @@ impl AmqpClient {
                 ..
             } = method
             {
-                let _ = Self::send_method(stream, frame.channel, &AmqpMethod::ChannelCloseOk).await;
+                let _ = Self::send_method(writer, frame.channel, &AmqpMethod::ChannelCloseOk).await;
                 return Err(RustMqError::Protocol(format!(
                     "AMQP Channel.Close {reply_code}: {reply_text}"
                 )));
@@ -878,7 +1071,7 @@ async fn run_shovel_session(
                         match ev {
                             ChannelEvent::Deliver(msg) => {
                                 let (ex, rk) = spec.effective_dest(&msg.routing_key);
-                                broker
+                                let outcome = broker
                                     .management_publish(
                                         &local_user,
                                         &dv,
@@ -893,6 +1086,11 @@ async fn run_shovel_session(
                                     )
                                     .await
                                     .map_err(|e| e.into_rustmq_error())?;
+                                if outcome.rejected_by_overflow {
+                                    return Err(RustMqError::Protocol(
+                                        "shovel destination rejected message due to overflow".into(),
+                                    ));
+                                }
                                 broker
                                     .basic_ack(conn_id, LINK_CHANNEL_ID, msg.delivery_tag, false)
                                     .map_err(|e| e.into_rustmq_error())?;
@@ -926,31 +1124,43 @@ async fn run_shovel_session(
             let _ = client.basic_consume(&spec.src_queue, false).await?;
             info!(shovel = %spec.name, src = %redact_amqp_uri(&spec.src_uri), "remote->local shovel active");
             loop {
-                tokio::select! {
-                    res = client.next_delivery() => {
-                        let Some(msg) = res? else { break };
-                        let (ex, rk) = spec.effective_dest(&msg.routing_key);
-                        broker
-                            .management_publish(
-                                &local_user,
-                                &dv,
-                                PublishRequest {
-                                    exchange: ex,
-                                    routing_key: rk,
-                                    mandatory: false,
-                                    immediate: false,
-                                    properties: msg.properties,
-                                    body: msg.body,
-                                },
-                            )
-                            .await
-                            .map_err(|e| e.into_rustmq_error())?;
-                        client.basic_ack(msg.delivery_tag).await?;
-                    }
+                let step = tokio::select! {
+                    res = client.next_event() => Some(res?),
                     _ = stop.changed() => {
                         if *stop.borrow() {
                             break;
                         }
+                        None
+                    }
+                };
+                if let Some(ev) = step {
+                    match client.resolve_event(ev).await? {
+                        DeliveryStep::Delivery(msg) => {
+                            let (ex, rk) = spec.effective_dest(&msg.routing_key);
+                            let outcome = broker
+                                .management_publish(
+                                    &local_user,
+                                    &dv,
+                                    PublishRequest {
+                                        exchange: ex,
+                                        routing_key: rk,
+                                        mandatory: false,
+                                        immediate: false,
+                                        properties: msg.properties,
+                                        body: msg.body,
+                                    },
+                                )
+                                .await
+                                .map_err(|e| e.into_rustmq_error())?;
+                            if outcome.rejected_by_overflow {
+                                return Err(RustMqError::Protocol(
+                                    "shovel destination rejected message due to overflow".into(),
+                                ));
+                            }
+                            client.basic_ack(msg.delivery_tag).await?;
+                        }
+                        DeliveryStep::Continue => {}
+                        DeliveryStep::Eof => break,
                     }
                 }
             }
@@ -968,6 +1178,7 @@ async fn run_shovel_session(
         ) => {
             let sv = src_vh.unwrap_or_else(|| spec.vhost.clone());
             let mut dest_client = AmqpClient::connect(&host, port, &user, &pass, &vhost).await?;
+            dest_client.confirm_select().await?;
             let (conn_id, mut rx) = subscribe_local_queue(broker, &sv, &local_user, &spec.src_queue)?;
             let _guard = LocalConnGuard {
                 broker: Arc::clone(broker),
@@ -982,7 +1193,7 @@ async fn run_shovel_session(
                             ChannelEvent::Deliver(msg) => {
                                 let (ex, rk) = spec.effective_dest(&msg.routing_key);
                                 dest_client
-                                    .basic_publish(&ex, &rk, &msg.properties, &msg.body)
+                                    .publish_confirmed(&ex, &rk, &msg.properties, &msg.body)
                                     .await?;
                                 broker
                                     .basic_ack(conn_id, LINK_CHANNEL_ID, msg.delivery_tag, false)
@@ -1019,23 +1230,31 @@ async fn run_shovel_session(
         ) => {
             let mut src_client = AmqpClient::connect(&sh, sp, &su, &spw, &svh).await?;
             let mut dest_client = AmqpClient::connect(&dh, dp, &du, &dpw, &dvh).await?;
+            dest_client.confirm_select().await?;
             src_client.basic_qos(64).await?;
             let _ = src_client.basic_consume(&spec.src_queue, false).await?;
             info!(shovel = %spec.name, "remote->remote shovel active");
             loop {
-                tokio::select! {
-                    res = src_client.next_delivery() => {
-                        let Some(msg) = res? else { break };
-                        let (ex, rk) = spec.effective_dest(&msg.routing_key);
-                        dest_client
-                            .basic_publish(&ex, &rk, &msg.properties, &msg.body)
-                            .await?;
-                        src_client.basic_ack(msg.delivery_tag).await?;
-                    }
+                let step = tokio::select! {
+                    res = src_client.next_event() => Some(res?),
                     _ = stop.changed() => {
                         if *stop.borrow() {
                             break;
                         }
+                        None
+                    }
+                };
+                if let Some(ev) = step {
+                    match src_client.resolve_event(ev).await? {
+                        DeliveryStep::Delivery(msg) => {
+                            let (ex, rk) = spec.effective_dest(&msg.routing_key);
+                            dest_client
+                                .publish_confirmed(&ex, &rk, &msg.properties, &msg.body)
+                                .await?;
+                            src_client.basic_ack(msg.delivery_tag).await?;
+                        }
+                        DeliveryStep::Continue => {}
+                        DeliveryStep::Eof => break,
                     }
                 }
             }
@@ -1290,28 +1509,53 @@ async fn run_federation_session(
                 "remote federation link active"
             );
 
+            let upstream_cluster = client
+                .server_cluster_name
+                .clone()
+                .unwrap_or_else(|| redact_amqp_uri(&spec.uri));
+
             let mut sync_tick = tokio::time::interval(Duration::from_millis(100));
             sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
-                tokio::select! {
-                    res = client.next_delivery() => {
-                        let Some(msg) = res? else { break };
-                        forward_federated_message(
-                            broker,
-                            spec,
-                            &local_user,
-                            &local_cluster,
-                            msg.exchange,
-                            msg.routing_key,
-                            msg.redelivered,
-                            msg.properties,
-                            msg.body,
-                        )
-                        .await?;
-                        client.basic_ack(msg.delivery_tag).await?;
+                enum FedBranch {
+                    Event(ClientEvent),
+                    SyncTick,
+                    Stop,
+                }
+                let branch = tokio::select! {
+                    res = client.next_event() => FedBranch::Event(res?),
+                    _ = sync_tick.tick(), if !spec.exchange.is_empty() => FedBranch::SyncTick,
+                    _ = stop.changed() => {
+                        if *stop.borrow() {
+                            FedBranch::Stop
+                        } else {
+                            continue;
+                        }
                     }
-                    _ = sync_tick.tick(), if !spec.exchange.is_empty() => {
+                };
+                match branch {
+                    FedBranch::Event(ev) => match client.resolve_event(ev).await? {
+                        DeliveryStep::Delivery(msg) => {
+                            forward_federated_message(
+                                broker,
+                                spec,
+                                &local_user,
+                                &upstream_cluster,
+                                &local_cluster,
+                                msg.exchange,
+                                msg.routing_key,
+                                msg.redelivered,
+                                msg.properties,
+                                msg.body,
+                            )
+                            .await?;
+                            client.basic_ack(msg.delivery_tag).await?;
+                        }
+                        DeliveryStep::Continue => {}
+                        DeliveryStep::Eof => break,
+                    },
+                    FedBranch::SyncTick => {
                         for b in broker.list_exchange_source_bindings(&spec.vhost, &spec.exchange) {
                             if bound_rks.insert(b.routing_key.clone()) {
                                 client
@@ -1320,11 +1564,7 @@ async fn run_federation_session(
                             }
                         }
                     }
-                    _ = stop.changed() => {
-                        if *stop.borrow() {
-                            break;
-                        }
-                    }
+                    FedBranch::Stop => break,
                 }
             }
             Ok(())
@@ -1359,6 +1599,7 @@ async fn run_federation_session(
                                     spec,
                                     &local_user,
                                     &local_cluster,
+                                    &local_cluster,
                                     msg.exchange,
                                     msg.routing_key,
                                     msg.redelivered,
@@ -1391,6 +1632,7 @@ async fn forward_federated_message(
     broker: &Arc<RabbitMqBroker>,
     spec: &FederationSpec,
     local_user: &str,
+    upstream_cluster: &str,
     local_cluster: &str,
     src_exchange: String,
     routing_key: String,
@@ -1417,6 +1659,7 @@ async fn forward_federated_message(
         } else {
             &src_exchange
         },
+        upstream_cluster,
         local_cluster,
         redelivered,
         spec.max_hops,
@@ -1429,7 +1672,7 @@ async fn forward_federated_message(
         return Ok(());
     }
 
-    if let Err(e) = broker
+    let outcome = broker
         .management_publish(
             local_user,
             &spec.vhost,
@@ -1443,18 +1686,28 @@ async fn forward_federated_message(
             },
         )
         .await
-    {
-        warn!(federation = %spec.name, error = %e, "failed to republish federated message locally");
+        .map_err(|e| {
+            warn!(federation = %spec.name, error = %e, "failed to republish federated message locally");
+            e.into_rustmq_error()
+        })?;
+    if outcome.rejected_by_overflow {
+        return Err(RustMqError::Protocol(format!(
+            "federation '{}' local destination rejected message due to overflow",
+            spec.name
+        )));
     }
     Ok(())
 }
 
 /// Checks `x-received-from` against `max_hops` and cluster cycle prevention, then stamps the
-/// current hop entry. Returns `true` if the message should be forwarded, `false` if dropped.
+/// current hop entry recording `upstream_cluster` (matching RabbitMQ Federation semantics so
+/// `A -> B -> A` loops are detected immediately when the message returns to `A`).
+/// Returns `true` if the message should be forwarded, `false` if dropped.
 pub fn stamp_and_check_federation_headers(
     properties: &mut BasicProperties,
     upstream_uri: &str,
     exchange: &str,
+    upstream_cluster: &str,
     local_cluster: &str,
     redelivered: bool,
     max_hops: u32,
@@ -1490,7 +1743,7 @@ pub fn stamp_and_check_federation_headers(
     );
     hop.insert(
         "cluster-name".into(),
-        FieldValue::LongString(local_cluster.to_owned()),
+        FieldValue::LongString(upstream_cluster.to_owned()),
     );
     hop.insert("redelivered".into(), FieldValue::Bool(redelivered));
     history.insert(0, FieldValue::FieldTable(hop));
