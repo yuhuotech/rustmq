@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
 use parking_lot::Mutex;
 use rustmq_common::{Result, RustMqError, crc32_parts};
 use rustmq_config::FlushPolicy;
@@ -286,6 +286,26 @@ impl SegmentLog {
         }
     }
 
+    async fn send_cmd(&self, cmd: WriteCommand) -> Result<()> {
+        match self.tx.try_send(cmd) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Disconnected(_)) => Err(RustMqError::Shutdown(
+                "segment log writer thread stopped".into(),
+            )),
+            Err(TrySendError::Full(cmd)) => {
+                let tx = self.tx.clone();
+                tokio::task::spawn_blocking(move || tx.send(cmd))
+                    .await
+                    .map_err(|_| {
+                        RustMqError::Shutdown("segment log send task panicked".into())
+                    })?
+                    .map_err(|_| {
+                        RustMqError::Shutdown("segment log writer thread stopped".into())
+                    })
+            }
+        }
+    }
+
     /// Appends a single record asynchronously via the dedicated Group Commit IO thread.
     pub async fn append(&self, payload: Bytes) -> Result<LogLocation> {
         let mut locs = self.append_batch_with_flags(vec![(0, payload)]).await?;
@@ -320,12 +340,11 @@ impl SegmentLog {
         }
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(WriteCommand::Append {
-                payloads,
-                reply: reply_tx,
-            })
-            .map_err(|_| RustMqError::Shutdown("segment log writer thread stopped".into()))?;
+        self.send_cmd(WriteCommand::Append {
+            payloads,
+            reply: reply_tx,
+        })
+        .await?;
 
         reply_rx
             .await
@@ -338,9 +357,8 @@ impl SegmentLog {
             return Err(RustMqError::Shutdown("segment log is closed".into()));
         }
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(WriteCommand::Sync { reply: reply_tx })
-            .map_err(|_| RustMqError::Shutdown("segment log writer thread stopped".into()))?;
+        self.send_cmd(WriteCommand::Sync { reply: reply_tx })
+            .await?;
         reply_rx
             .await
             .map_err(|_| RustMqError::Shutdown("segment log writer dropped reply".into()))?
@@ -353,12 +371,11 @@ impl SegmentLog {
             return Err(RustMqError::Shutdown("segment log is closed".into()));
         }
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(WriteCommand::TruncateBefore {
-                min_keep_offset,
-                reply: reply_tx,
-            })
-            .map_err(|_| RustMqError::Shutdown("segment log writer thread stopped".into()))?;
+        self.send_cmd(WriteCommand::TruncateBefore {
+            min_keep_offset,
+            reply: reply_tx,
+        })
+        .await?;
         reply_rx
             .await
             .map_err(|_| RustMqError::Shutdown("segment log writer dropped reply".into()))?
@@ -371,12 +388,11 @@ impl SegmentLog {
             return Err(RustMqError::Shutdown("segment log is closed".into()));
         }
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(WriteCommand::TruncateOlderThan {
-                max_age,
-                reply: reply_tx,
-            })
-            .map_err(|_| RustMqError::Shutdown("segment log writer thread stopped".into()))?;
+        self.send_cmd(WriteCommand::TruncateOlderThan {
+            max_age,
+            reply: reply_tx,
+        })
+        .await?;
         reply_rx
             .await
             .map_err(|_| RustMqError::Shutdown("segment log writer dropped reply".into()))?
@@ -416,65 +432,11 @@ impl SegmentLog {
             });
         }
 
-        let local_offset = offset - seg.base_offset;
-        let seg_valid_len = seg_end - seg.base_offset;
-        if local_offset + (RECORD_HEADER_SIZE as u64) > seg_valid_len {
-            return Err(RustMqError::StorageCorrupt(format!(
-                "truncated header at offset {offset} in {}",
-                seg.path.display()
-            )));
-        }
-
-        let mut header = [0u8; RECORD_HEADER_SIZE];
-        read_exact_at(&seg.reader, local_offset, &mut header)?;
-
-        let magic = u16::from_le_bytes([header[0], header[1]]);
-        if magic != RECORD_MAGIC {
-            return Err(RustMqError::StorageCorrupt(format!(
-                "invalid record magic 0x{magic:04x} at offset {offset} in {}",
-                seg.path.display()
-            )));
-        }
-
-        let flags = u16::from_le_bytes([header[2], header[3]]);
-        let payload_len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
-        let stored_crc = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
-
-        let total_bytes = RECORD_HEADER_SIZE + payload_len;
-        if local_offset + (total_bytes as u64) > seg_valid_len {
-            return Err(RustMqError::StorageCorrupt(format!(
-                "record length {payload_len} exceeds segment boundary at offset {offset} in {}",
-                seg.path.display()
-            )));
-        }
-
-        let mut payload = vec![0u8; payload_len];
-        if payload_len > 0 {
-            read_exact_at(
-                &seg.reader,
-                local_offset + (RECORD_HEADER_SIZE as u64),
-                &mut payload,
-            )?;
-        }
-
-        let actual_crc = crc32_parts(&[&header[2..8], &payload]);
-        if actual_crc != stored_crc {
-            return Err(RustMqError::StorageCorrupt(format!(
-                "CRC32 mismatch at offset {offset} in {}: expected 0x{stored_crc:08x}, got 0x{actual_crc:08x}",
-                seg.path.display()
-            )));
-        }
-
-        Ok(LogRecord {
-            offset,
-            flags,
-            total_bytes: total_bytes as u32,
-            payload: Bytes::from(payload),
-        })
+        read_record_from_segment(seg, offset, seg_end)
     }
 
     /// Reads up to `max_records` contiguous records starting at `start_offset`, crossing segment
-    /// boundaries automatically.
+    /// boundaries automatically using a single pinned catalog snapshot.
     pub fn scan_from(&self, start_offset: u64, max_records: usize) -> Result<Vec<LogRecord>> {
         if max_records == 0 {
             return Ok(Vec::new());
@@ -496,48 +458,50 @@ impl SegmentLog {
         let mut cursor = start_offset;
         let mut out = Vec::with_capacity(max_records.min(256));
 
-        while out.len() < max_records && cursor < committed {
-            let idx = catalog
-                .segments
-                .partition_point(|seg| seg.base_offset <= cursor);
-            if idx == 0 {
-                return Err(RustMqError::OffsetOutOfRange {
-                    requested: cursor,
-                    min_offset: min_off,
-                    max_offset: committed,
-                });
-            }
-            let seg = &catalog.segments[idx - 1];
-            let seg_end = seg.sealed_end_offset.unwrap_or(committed);
+        let mut seg_idx = catalog
+            .segments
+            .partition_point(|seg| seg.base_offset <= cursor);
+        if seg_idx == 0 {
+            return Err(RustMqError::OffsetOutOfRange {
+                requested: cursor,
+                min_offset: min_off,
+                max_offset: committed,
+            });
+        }
+        seg_idx -= 1;
+
+        while out.len() < max_records && cursor < committed && seg_idx < catalog.segments.len() {
+            let seg = &catalog.segments[seg_idx];
+            let seg_end = seg.sealed_end_offset.unwrap_or(committed).min(committed);
             if cursor >= seg_end {
-                // Jump to the next segment's base offset if sealed segment had a gap.
-                if idx < catalog.segments.len() {
-                    cursor = catalog.segments[idx].base_offset;
-                    continue;
+                seg_idx += 1;
+                if seg_idx < catalog.segments.len() {
+                    cursor = cursor.max(catalog.segments[seg_idx].base_offset);
                 }
-                break;
+                continue;
             }
 
-            let rec = self.read_at(cursor)?;
-            cursor += rec.total_bytes as u64;
-            out.push(rec);
+            while out.len() < max_records && cursor < seg_end {
+                let rec = read_record_from_segment(seg, cursor, seg_end)?;
+                cursor += rec.total_bytes as u64;
+                out.push(rec);
+            }
         }
 
         Ok(out)
     }
 
-    /// Gracefully flushes all pending data and stops the dedicated IO thread.
+    /// Gracefully flushes all pending data and stops the dedicated IO thread without blocking Tokio.
     pub async fn close(&self) -> Result<()> {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
         let (reply_tx, reply_rx) = oneshot::channel();
-        let _ = self.tx.send(WriteCommand::Shutdown { reply: reply_tx });
-        let res = reply_rx
-            .await
-            .unwrap_or(Ok(()));
-        if let Some(handle) = self.io_thread.lock().take() {
-            let _ = handle.join();
+        let _ = self.send_cmd(WriteCommand::Shutdown { reply: reply_tx }).await;
+        let res = reply_rx.await.unwrap_or(Ok(()));
+        let handle = self.io_thread.lock().take();
+        if let Some(handle) = handle {
+            let _ = tokio::task::spawn_blocking(move || handle.join()).await;
         }
         res
     }
@@ -896,12 +860,9 @@ impl WriterWorker {
 
     fn flush_buffer_and_roll(&mut self) -> io::Result<PathBuf> {
         self.flush_write_buf()?;
-        if matches!(
-            self.config.flush_policy,
-            FlushPolicy::Sync | FlushPolicy::GroupCommit
-        ) {
-            self.sync_active_data()?;
-        }
+        // Always fsync the sealed segment before sealing it — even under FlushPolicy::Async —
+        // because crash recovery only repairs torn tails in the active (last) segment.
+        self.sync_active_data()?;
 
         let sealed_end = self.active_base_offset + self.active_local_pos;
         let next_base = sealed_end;
@@ -912,10 +873,18 @@ impl WriterWorker {
             .read(true)
             .write(true)
             .open(&next_path)?;
-        next_writer.sync_all()?;
-        sync_dir(&self.dir)?;
-
-        let next_reader = Arc::new(File::open(&next_path)?);
+        let next_reader = match (|| -> io::Result<Arc<File>> {
+            next_writer.sync_all()?;
+            sync_dir(&self.dir)?;
+            Ok(Arc::new(File::open(&next_path)?))
+        })() {
+            Ok(reader) => reader,
+            Err(e) => {
+                drop(next_writer);
+                let _ = fs::remove_file(&next_path);
+                return Err(e);
+            }
+        };
 
         // Publish updated catalog atomically before advancing committed_offset.
         let old = self.catalog.load();
@@ -987,14 +956,20 @@ impl WriterWorker {
         let old = self.catalog.load();
         let mut kept = Vec::with_capacity(old.segments.len());
         let mut to_delete = Vec::new();
+        let mut prefix_open = true;
 
+        // Only delete a contiguous prefix of expired sealed segments so we never punch a hole
+        // in the middle of the log if an older segment has a newer mtime.
         for seg in &old.segments {
-            if seg.sealed_end_offset.is_some() {
+            if prefix_open && seg.sealed_end_offset.is_some() {
                 let modified = fs::metadata(&seg.path)?.modified()?;
                 if modified < cutoff {
                     to_delete.push(seg.path.clone());
                     continue;
                 }
+                prefix_open = false;
+            } else {
+                prefix_open = false;
             }
             kept.push(SegmentEntry {
                 base_offset: seg.base_offset,
@@ -1036,6 +1011,64 @@ impl WriterWorker {
         sync_dir(&self.dir)?;
         Ok(deleted_count)
     }
+}
+
+fn read_record_from_segment(seg: &SegmentEntry, offset: u64, seg_end: u64) -> Result<LogRecord> {
+    let local_offset = offset - seg.base_offset;
+    let seg_valid_len = seg_end - seg.base_offset;
+    if local_offset + (RECORD_HEADER_SIZE as u64) > seg_valid_len {
+        return Err(RustMqError::StorageCorrupt(format!(
+            "truncated header at offset {offset} in {}",
+            seg.path.display()
+        )));
+    }
+
+    let mut header = [0u8; RECORD_HEADER_SIZE];
+    read_exact_at(&seg.reader, local_offset, &mut header)?;
+
+    let magic = u16::from_le_bytes([header[0], header[1]]);
+    if magic != RECORD_MAGIC {
+        return Err(RustMqError::StorageCorrupt(format!(
+            "invalid record magic 0x{magic:04x} at offset {offset} in {}",
+            seg.path.display()
+        )));
+    }
+
+    let flags = u16::from_le_bytes([header[2], header[3]]);
+    let payload_len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+    let stored_crc = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+
+    let total_bytes = RECORD_HEADER_SIZE + payload_len;
+    if local_offset + (total_bytes as u64) > seg_valid_len {
+        return Err(RustMqError::StorageCorrupt(format!(
+            "record length {payload_len} exceeds segment boundary at offset {offset} in {}",
+            seg.path.display()
+        )));
+    }
+
+    let mut payload = vec![0u8; payload_len];
+    if payload_len > 0 {
+        read_exact_at(
+            &seg.reader,
+            local_offset + (RECORD_HEADER_SIZE as u64),
+            &mut payload,
+        )?;
+    }
+
+    let actual_crc = crc32_parts(&[&header[2..8], &payload]);
+    if actual_crc != stored_crc {
+        return Err(RustMqError::StorageCorrupt(format!(
+            "CRC32 mismatch at offset {offset} in {}: expected 0x{stored_crc:08x}, got 0x{actual_crc:08x}",
+            seg.path.display()
+        )));
+    }
+
+    Ok(LogRecord {
+        offset,
+        flags,
+        total_bytes: total_bytes as u32,
+        payload: Bytes::from(payload),
+    })
 }
 
 fn max_payload_bytes(segment_size: u64) -> usize {
@@ -1495,5 +1528,53 @@ mod tests {
             Bytes::from_static(b"after-fail")
         );
         reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn truncate_older_than_only_deletes_contiguous_prefix_and_async_roll_fsyncs_sealed() {
+        let dir = tempdir().unwrap();
+        let cfg = SegmentLogConfig {
+            segment_size: 256,
+            flush_policy: FlushPolicy::Async,
+            group_commit_interval_ms: 0,
+            group_commit_max_batch_bytes: 256 * 1024,
+        };
+        let log = SegmentLog::open(dir.path(), cfg).unwrap();
+
+        for i in 0..20u32 {
+            let payload = Bytes::from(format!("async-roll-msg-{i:04}-0123456789abcdef"));
+            log.append(payload).await.unwrap();
+        }
+        let sealed = log.sealed_segments();
+        assert!(sealed.len() >= 3);
+        assert!(
+            log.stats().total_fsyncs >= sealed.len() as u64,
+            "FlushPolicy::Async must still fsync sealed segments on rollover (sealed={}, fsyncs={})",
+            sealed.len(),
+            log.stats().total_fsyncs
+        );
+
+        // Age ONLY middle sealed segment (index 1), leaving segment 0 fresh:
+        // truncate_older_than MUST NOT punch a hole in the middle of the log!
+        let mut files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        files.sort();
+        let old_time = SystemTime::now() - Duration::from_secs(7_200);
+        let f = OpenOptions::new().write(true).open(&files[1]).unwrap();
+        f.set_modified(old_time).unwrap();
+
+        let deleted = log
+            .truncate_older_than(Duration::from_secs(3_600))
+            .await
+            .unwrap();
+        assert_eq!(
+            deleted, 0,
+            "truncate_older_than must only delete a contiguous prefix of expired sealed segments"
+        );
+        assert!(files[1].exists(), "middle sealed segment must not be unlinked");
+
+        log.close().await.unwrap();
     }
 }

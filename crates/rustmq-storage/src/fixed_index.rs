@@ -89,6 +89,7 @@ impl<const ENTRY_SIZE: usize> FixedIndexLog<ENTRY_SIZE> {
                 .write(true)
                 .open(&first_path)?;
             f.sync_all()?;
+            sync_dir(&dir)?;
             discovered.push((0, first_path));
         }
 
@@ -165,7 +166,12 @@ impl<const ENTRY_SIZE: usize> FixedIndexLog<ENTRY_SIZE> {
             self.roll_segment(&mut w)?;
         }
         let assigned = w.active_base_index + w.active_entries;
-        w.active_file.write_all(entry)?;
+        if let Err(e) = w.active_file.write_all(entry) {
+            let valid_len = w.active_entries * (ENTRY_SIZE as u64);
+            let _ = w.active_file.set_len(valid_len);
+            let _ = w.active_file.seek(SeekFrom::Start(valid_len));
+            return Err(RustMqError::Io(e));
+        }
         w.active_entries += 1;
         self.next_index.store(assigned + 1, Ordering::Release);
         Ok(assigned)
@@ -181,8 +187,12 @@ impl<const ENTRY_SIZE: usize> FixedIndexLog<ENTRY_SIZE> {
         let mut offset = 0usize;
 
         while offset < entries.len() {
-            if w.active_entries >= self.entries_per_segment {
-                self.roll_segment(&mut w)?;
+            if w.active_entries >= self.entries_per_segment
+                && let Err(e) = self.roll_segment(&mut w)
+            {
+                self.next_index
+                    .store(w.active_base_index + w.active_entries, Ordering::Release);
+                return Err(e);
             }
             let space = (self.entries_per_segment - w.active_entries) as usize;
             let chunk_len = space.min(entries.len() - offset);
@@ -190,7 +200,14 @@ impl<const ENTRY_SIZE: usize> FixedIndexLog<ENTRY_SIZE> {
             for item in &entries[offset..offset + chunk_len] {
                 flat.extend_from_slice(item);
             }
-            w.active_file.write_all(&flat)?;
+            if let Err(e) = w.active_file.write_all(&flat) {
+                let valid_len = w.active_entries * (ENTRY_SIZE as u64);
+                let _ = w.active_file.set_len(valid_len);
+                let _ = w.active_file.seek(SeekFrom::Start(valid_len));
+                self.next_index
+                    .store(w.active_base_index + w.active_entries, Ordering::Release);
+                return Err(RustMqError::Io(e));
+            }
             w.active_entries += chunk_len as u64;
             offset += chunk_len;
         }
@@ -236,7 +253,8 @@ impl<const ENTRY_SIZE: usize> FixedIndexLog<ENTRY_SIZE> {
         Ok(buf)
     }
 
-    /// Reads up to `max_count` consecutive entries starting from `start_index`.
+    /// Reads up to `max_count` consecutive entries starting from `start_index` using one pinned
+    /// catalog snapshot and one contiguous `pread` per crossed segment.
     pub fn read_batch(&self, start_index: u64, max_count: usize) -> Result<Vec<[u8; ENTRY_SIZE]>> {
         if max_count == 0 {
             return Ok(Vec::new());
@@ -252,10 +270,55 @@ impl<const ENTRY_SIZE: usize> FixedIndexLog<ENTRY_SIZE> {
         }
         let available = (max_idx - start_index) as usize;
         let to_read = available.min(max_count);
-        let mut out = Vec::with_capacity(to_read);
-        for i in 0..to_read {
-            out.push(self.read(start_index + i as u64)?);
+        if to_read == 0 {
+            return Ok(Vec::new());
         }
+
+        let cat = self.catalog.load();
+        let pos = cat
+            .segments
+            .partition_point(|s| s.base_index <= start_index);
+        if pos == 0 {
+            return Err(RustMqError::OffsetOutOfRange {
+                requested: start_index,
+                min_offset: min_idx,
+                max_offset: max_idx,
+            });
+        }
+
+        let mut out = Vec::with_capacity(to_read);
+        let mut cursor = start_index;
+        let mut remaining = to_read;
+        let mut seg_idx = pos - 1;
+        let mut raw_buf = Vec::new();
+
+        while remaining > 0 && seg_idx < cat.segments.len() {
+            let seg = &cat.segments[seg_idx];
+            if cursor < seg.base_index {
+                return Err(RustMqError::OffsetOutOfRange {
+                    requested: cursor,
+                    min_offset: min_idx,
+                    max_offset: max_idx,
+                });
+            }
+            let seg_end = (seg.base_index + self.entries_per_segment).min(max_idx);
+            if cursor >= seg_end {
+                seg_idx += 1;
+                continue;
+            }
+            let chunk_entries = ((seg_end - cursor) as usize).min(remaining);
+            let local_byte_offset = (cursor - seg.base_index) * (ENTRY_SIZE as u64);
+            raw_buf.resize(chunk_entries * ENTRY_SIZE, 0);
+            read_exact_at(&seg.reader, local_byte_offset, &mut raw_buf)?;
+
+            for &entry in raw_buf.as_chunks::<ENTRY_SIZE>().0 {
+                out.push(entry);
+            }
+            cursor += chunk_entries as u64;
+            remaining -= chunk_entries;
+            seg_idx += 1;
+        }
+
         Ok(out)
     }
 
@@ -295,6 +358,7 @@ impl<const ENTRY_SIZE: usize> FixedIndexLog<ENTRY_SIZE> {
         for path in to_delete {
             let _ = fs::remove_file(path);
         }
+        sync_dir(&self.dir)?;
         Ok(deleted)
     }
 
@@ -307,8 +371,18 @@ impl<const ENTRY_SIZE: usize> FixedIndexLog<ENTRY_SIZE> {
             .read(true)
             .write(true)
             .open(&next_path)?;
-        next_writer.sync_all()?;
-        let next_reader = Arc::new(File::open(&next_path)?);
+        let next_reader = match (|| -> io::Result<Arc<File>> {
+            next_writer.sync_all()?;
+            sync_dir(&self.dir)?;
+            Ok(Arc::new(File::open(&next_path)?))
+        })() {
+            Ok(reader) => reader,
+            Err(e) => {
+                drop(next_writer);
+                let _ = fs::remove_file(&next_path);
+                return Err(RustMqError::Io(e));
+            }
+        };
 
         let old = self.catalog.load();
         let mut new_segs = Vec::with_capacity(old.segments.len() + 1);
@@ -384,6 +458,16 @@ fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result
         offset += n as u64;
         buf = &mut buf[n..];
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
