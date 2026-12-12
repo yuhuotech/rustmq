@@ -23,10 +23,10 @@ use crate::auth::{
 use crate::error::{AmqpError, RmqResult, reply_code};
 use crate::persistence::{
     KEY_BOOTSTRAPPED, PersistedDelayedEntry, PersistedQueueEntry, decode_log_payload, del_meta_op,
-    del_qmsg_op, encode_log_payload, key_binding, key_delayed, key_exchange, key_param, key_perm,
-    key_policy, key_qmsg_prefix, key_queue, key_stream_offset, key_stream_offset_prefix,
-    key_stream_pub_seq, key_stream_pub_seq_prefix, key_user, key_vhost, load_log_payload,
-    put_meta_op, put_qmsg_op, recover_all,
+    del_qmsg_op, encode_log_payload, key_binding, key_delayed, key_exchange, key_mqtt_session,
+    key_mqtt_session_vhost_prefix, key_param, key_perm, key_policy, key_qmsg_prefix, key_queue,
+    key_stream_offset, key_stream_offset_prefix, key_stream_pub_seq, key_stream_pub_seq_prefix,
+    key_user, key_vhost, load_log_payload, put_meta_op, put_qmsg_op, recover_all,
 };
 use crate::queue::{
     ConsumerEntry, EffectiveQueueLimits, InMemoryPayload, MessageStorage, QueueItem, QueueRuntime,
@@ -1619,6 +1619,39 @@ impl RabbitMqBroker {
         self.state.lock().vhosts.get(name).cloned()
     }
 
+    /// Returns persisted MQTT session metadata (owner user + subscriptions) if present.
+    pub fn get_mqtt_session_meta(&self, vhost: &str, client_id: &str) -> Option<Vec<u8>> {
+        self.kv
+            .get(KvNamespace::RabbitMqMeta, &key_mqtt_session(vhost, client_id))
+            .ok()
+            .flatten()
+    }
+
+    /// Persists MQTT session metadata (owner user + subscriptions) durably in `RabbitMqMeta`.
+    pub fn put_mqtt_session_meta(
+        &self,
+        vhost: &str,
+        client_id: &str,
+        value: &[u8],
+    ) -> RmqResult<()> {
+        self.kv
+            .put(
+                KvNamespace::RabbitMqMeta,
+                &key_mqtt_session(vhost, client_id),
+                value,
+            )
+            .map_err(AmqpError::from)
+    }
+
+    /// Deletes persisted MQTT session metadata for `(vhost, client_id)`.
+    pub fn delete_mqtt_session_meta(&self, vhost: &str, client_id: &str) -> RmqResult<()> {
+        let _ = self
+            .kv
+            .delete(KvNamespace::RabbitMqMeta, &key_mqtt_session(vhost, client_id))
+            .map_err(AmqpError::from)?;
+        Ok(())
+    }
+
     pub fn put_vhost(&self, meta: VHostMeta) -> RmqResult<()> {
         self.put_vhost_inner(meta, true)
     }
@@ -1685,6 +1718,16 @@ impl RabbitMqBroker {
                     .parameters
                     .remove(&(comp.clone(), v.clone(), pname.clone()));
                 kv_ops.push(del_meta_op(key_param(&comp, &v, &pname)));
+            }
+
+            let mqtt_sess_prefix = key_mqtt_session_vhost_prefix(name);
+            if let Ok(entries) = self
+                .kv
+                .scan_prefix(KvNamespace::RabbitMqMeta, &mqtt_sess_prefix)
+            {
+                for (k, _) in entries {
+                    kv_ops.push(del_meta_op(k));
+                }
             }
 
             let ex_keys: Vec<_> = state

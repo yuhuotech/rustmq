@@ -1664,3 +1664,198 @@ async fn mqtt_v5_jwt_session_cleans_up_own_queues_with_configure_scope_on_discon
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn mqtt_restart_preserves_session_ownership_enforces_qos2_auth_caps_preauth_and_supports_password_jwt() {
+    let dir = tempdir().unwrap();
+    let mut cfg = RustMqConfig::default();
+    cfg.node.data_dir = dir.path().to_path_buf();
+    cfg.rocketmq.enabled = false;
+    cfg.rabbitmq.management_listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.observability.admin_listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.rabbitmq.jwt_auth.enabled = true;
+    cfg.rabbitmq.jwt_auth.hs256_secret = "mqtt-sec-jwt-key".into();
+    cfg.rabbitmq.jwt_auth.resource_server_id = "rustmq".into();
+    cfg.validate().unwrap();
+
+    // Boot 1: alice establishes a persistent QoS 1 session on client_id "alice-device".
+    {
+        let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+        let broker = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+        for (u, p, read_rx, write_rx) in [
+            ("alice", "alicepw", ".*", ".*"),
+            ("bob", "bobpw", "^mqtt-subscription-.*", "^$"),
+        ] {
+            broker.put_user(u, Some(p), None, vec![]).unwrap();
+            broker
+                .set_permission(rustmq_core_rmq::PermissionMeta {
+                    user: u.into(),
+                    vhost: "/".into(),
+                    configure: ".*".into(),
+                    write: write_rx.into(),
+                    read: read_rx.into(),
+                })
+                .unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let b_ref = Arc::clone(&broker);
+        let srv = tokio::spawn(async move {
+            let _ = start_mqtt_server(listener, b_ref, shutdown_rx).await;
+        });
+
+        let mut pkt = connect_pkt(ProtocolVersion::V311, "alice-device", false);
+        pkt.username = Some("alice".into());
+        pkt.password = Some(Bytes::from_static(b"alicepw"));
+        let (mut c, ack) = MqttTestClient::connect(addr, pkt).await;
+        assert_eq!(ack.code, connack_v3::ACCEPTED);
+        c.send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple("secrets/vault", QoS::AtLeastOnce)],
+        }))
+        .await;
+        assert!(matches!(c.recv().await, MqttPacket::SubAck(_)));
+        c.send(&MqttPacket::Disconnect(DisconnectPacket::default()))
+            .await;
+        drop(c);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let _ = shutdown_tx.send(true);
+        let _ = srv.await;
+        broker.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
+    }
+
+    // Boot 2 (fresh in-memory MqttServerState after restart):
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let b_ref = Arc::clone(&broker);
+    let srv = tokio::spawn(async move {
+        let _ = start_mqtt_server(listener, b_ref, shutdown_rx).await;
+    });
+
+    // 1) bob must NOT hijack alice's persisted session after restart!
+    let mut bob_hijack = connect_pkt(ProtocolVersion::V311, "alice-device", false);
+    bob_hijack.username = Some("bob".into());
+    bob_hijack.password = Some(Bytes::from_static(b"bobpw"));
+    let (_, bob_ack) = MqttTestClient::connect(addr, bob_hijack).await;
+    assert_eq!(
+        bob_ack.code,
+        connack_v3::NOT_AUTHORIZED,
+        "different user must not hijack persisted MQTT session after restart"
+    );
+
+    // 2) bob (zero write permission) publishing QoS 2 in MQTT 5.0 must be rejected at PUBREC immediately.
+    let mut bob_v5 = connect_pkt(ProtocolVersion::V5, "bob-dev", true);
+    bob_v5.username = Some("bob".into());
+    bob_v5.password = Some(Bytes::from_static(b"bobpw"));
+    let (mut bob_c, ack2) = MqttTestClient::connect(addr, bob_v5).await;
+    assert_eq!(ack2.code, reason_v5::SUCCESS);
+    bob_c
+        .send(&MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::ExactlyOnce,
+            retain: false,
+            topic: "denied/topic".into(),
+            packet_id: Some(7),
+            properties: MqttProperties::default(),
+            payload: Bytes::from_static(b"unauthorized-qos2"),
+        }))
+        .await;
+    match bob_c.recv().await {
+        MqttPacket::PubRec(rec) => {
+            assert_eq!(rec.packet_id, 7);
+            assert_eq!(
+                rec.reason_code,
+                reason_v5::NOT_AUTHORIZED,
+                "unauthorized QoS 2 publish must be rejected at PUBREC, not buffered until PUBREL"
+            );
+        }
+        other => panic!("expected PubRec(NOT_AUTHORIZED), got {other:?}"),
+    }
+    drop(bob_c);
+
+    // 3) Oversized (> 64 KiB) pre-auth CONNECT must be rejected by closing connection without CONNACK.
+    {
+        let mut raw_stream = TcpStream::connect(addr).await.unwrap();
+        let mut huge_conn = connect_pkt(ProtocolVersion::V5, "huge-preauth", true);
+        huge_conn.username = Some("alice".into());
+        huge_conn.password = Some(Bytes::from(vec![b'x'; 40 * 1024]));
+        huge_conn.will = Some(rustmq_proto_mqtt::LastWill {
+            topic: "will/huge".into(),
+            payload: Bytes::from(vec![b'y'; 40 * 1024]),
+            qos: QoS::AtMostOnce,
+            retain: false,
+            properties: MqttProperties::default(),
+        });
+        let wire = encode_packet_to_bytes(&MqttPacket::Connect(Box::new(huge_conn)), ProtocolVersion::V5).unwrap();
+        assert!(wire.len() > 64 * 1024);
+        let _ = raw_stream.write_all(&wire).await;
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(2), raw_stream.read(&mut buf))
+            .await
+            .expect("server must promptly close oversized pre-auth CONNECT")
+            .unwrap_or(0);
+        assert_eq!(n, 0, "oversized pre-auth CONNECT must close without CONNACK");
+    }
+
+    // 4) MQTT 5.0 password-only JWT (omitted username) must authenticate consistently with STOMP/Stream.
+    fn b64url(data: &[u8]) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(triple & 0x3f) as usize] as char);
+            }
+        }
+        out
+    }
+    let exp = (rustmq_common::now_millis() / 1000) + 3600;
+    let payload_str = format!(
+        r#"{{"sub":"pw-only-jwt","exp":{exp},"scope":"rustmq.configure:*/* rustmq.write:*/* rustmq.read:*/*"}}"#
+    );
+    let signing_input = format!(
+        "{}.{}",
+        b64url(br#"{"alg":"HS256","typ":"JWT"}"#),
+        b64url(payload_str.as_bytes())
+    );
+    let mut key_block = [0u8; 64];
+    key_block[..b"mqtt-sec-jwt-key".len()].copy_from_slice(b"mqtt-sec-jwt-key");
+    let mut inner = Vec::with_capacity(64 + signing_input.len());
+    inner.extend(key_block.iter().map(|b| b ^ 0x36));
+    inner.extend_from_slice(signing_input.as_bytes());
+    let inner_hash = rustmq_core_rmq::auth::sha256(&inner);
+    let mut outer = Vec::with_capacity(96);
+    outer.extend(key_block.iter().map(|b| b ^ 0x5c));
+    outer.extend_from_slice(&inner_hash);
+    let jwt_token = format!("{signing_input}.{}", b64url(&rustmq_core_rmq::auth::sha256(&outer)));
+    let mut jwt_conn = connect_pkt(ProtocolVersion::V5, "pw-jwt-dev", true);
+    jwt_conn.username = None;
+    jwt_conn.password = Some(Bytes::from(jwt_token));
+    let (_jwt_c, jwt_ack) = MqttTestClient::connect(addr, jwt_conn).await;
+    assert_eq!(
+        jwt_ack.code,
+        reason_v5::SUCCESS,
+        "MQTT 5.0 omitted username + JWT password must authenticate"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

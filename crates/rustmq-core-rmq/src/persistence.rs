@@ -23,6 +23,7 @@ pub const PREFIX_DELAYED: &[u8] = b"delayed/";
 pub const PREFIX_QMSG: &[u8] = b"qmsg/";
 pub const PREFIX_STREAM_OFFSET: &[u8] = b"soff/";
 pub const PREFIX_STREAM_PUB_SEQ: &[u8] = b"spubseq/";
+pub const PREFIX_MQTT_SESSION: &[u8] = b"mqtt_sess/";
 
 /// Lightweight index pointer persisted in `KvNamespace::RabbitMqQueueState`.
 /// Full message properties + body live in `SegmentLog` at `log_offset`.
@@ -243,6 +244,20 @@ pub fn key_stream_pub_seq_prefix(vhost: &str, queue: &str) -> Vec<u8> {
     k.push(0);
     k.extend_from_slice(queue.as_bytes());
     k.push(0);
+    k
+}
+
+pub fn key_mqtt_session_vhost_prefix(vhost: &str) -> Vec<u8> {
+    let mut k = Vec::with_capacity(PREFIX_MQTT_SESSION.len() + vhost.len() + 1);
+    k.extend_from_slice(PREFIX_MQTT_SESSION);
+    k.extend_from_slice(vhost.as_bytes());
+    k.push(0);
+    k
+}
+
+pub fn key_mqtt_session(vhost: &str, client_id: &str) -> Vec<u8> {
+    let mut k = key_mqtt_session_vhost_prefix(vhost);
+    k.extend_from_slice(client_id.as_bytes());
     k
 }
 
