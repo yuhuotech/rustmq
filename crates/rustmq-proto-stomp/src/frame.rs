@@ -246,25 +246,35 @@ impl std::error::Error for StompParseError {}
 
 /// Escape a header name or value according to STOMP 1.1/1.2 rules.
 ///
-/// - STOMP 1.2 escapes: `\` -> `\\`, `\r` -> `\r`, `\n` -> `\n`, `:` -> `\c`.
-/// - STOMP 1.1 escapes: `\` -> `\\`, `\n` -> `\n`, `:` -> `\c`.
-/// - STOMP 1.0 performs no escaping.
+/// - STOMP 1.2 escapes: `\` -> `\\`, `\r` -> `\r`, `\n` -> `\n`, `:` -> `\c` (strips `\0`).
+/// - STOMP 1.1 escapes: `\` -> `\\`, `\n` -> `\n`, `:` -> `\c` (strips `\r` and `\0`).
+/// - STOMP 1.0 defines no escape syntax; strips raw `\r`, `\n`, and `\0` to prevent frame injection.
 pub fn encode_header_value(raw: &str, version: StompVersion) -> String {
     if version == StompVersion::V1_0 {
-        // STOMP 1.0 defines no escape syntax; strip raw CR/LF so header values cannot inject frames.
-        return raw.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        return raw
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+            .collect();
     }
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
+            '\0' => {}
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' if version == StompVersion::V1_2 => out.push_str("\\r"),
+            '\r' => {}
             ':' => out.push_str("\\c"),
             other => out.push(other),
         }
     }
     out
+}
+
+fn sanitize_raw_header(raw: &str, strip_colon: bool) -> String {
+    raw.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0' && (!strip_colon || c != ':'))
+        .collect()
 }
 
 /// Unescape a header name or value according to STOMP 1.1/1.2 rules.
@@ -541,9 +551,11 @@ pub fn serialize_frame(frame: &StompFrame, version: StompVersion) -> Bytes {
             out.put_slice(ev.as_bytes());
             out.put_u8(b'\n');
         } else {
-            out.put_slice(key.as_bytes());
+            let sk = sanitize_raw_header(key, true);
+            let sv = sanitize_raw_header(value, false);
+            out.put_slice(sk.as_bytes());
             out.put_u8(b':');
-            out.put_slice(value.as_bytes());
+            out.put_slice(sv.as_bytes());
             out.put_u8(b'\n');
         }
     }
@@ -740,5 +752,41 @@ mod tests {
             }
             other => panic!("expected second frame, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn serialize_frame_sanitizes_stomp10_and_non_escaped_headers_against_frame_injection() {
+        let injected = StompFrame::new(StompCommand::Message)
+            .with_header("subscription", "sub-1")
+            .with_header("message-id", "m1")
+            .with_header("destination", "/queue/test")
+            .with_header("x-evil", "ok\n\nMESSAGE\ndestination:/queue/pwned\n\nforged\x00")
+            .with_body(Bytes::from_static(b"real-body"));
+
+        let wire = serialize_frame(&injected, StompVersion::V1_0);
+        let mut buf = BytesMut::from(wire.as_ref());
+        let Some(StompPacket::Frame(decoded)) = parse_frame_with_version(&mut buf, StompVersion::V1_0).unwrap() else {
+            panic!("expected single MESSAGE frame");
+        };
+        assert!(
+            buf.is_empty(),
+            "STOMP 1.0 header value must not inject trailing frames, leftover bytes: {:?}",
+            buf
+        );
+        assert_eq!(decoded.body.as_ref(), b"real-body");
+        let val = decoded.header("x-evil").unwrap();
+        assert!(!val.contains('\n') && !val.contains('\r') && !val.contains('\0'));
+
+        // CONNECTED frame in STOMP 1.2 also skips escaping per spec; raw CR/LF/NUL must still be stripped.
+        let connected = StompFrame::new(StompCommand::Connected)
+            .with_header("version", "1.2")
+            .with_header("server", "rustmq\nforged:yes\r\x00");
+        let wire_conn = serialize_frame(&connected, StompVersion::V1_2);
+        let mut buf_conn = BytesMut::from(wire_conn.as_ref());
+        let Some(StompPacket::Frame(dec_conn)) = parse_frame_with_version(&mut buf_conn, StompVersion::V1_2).unwrap() else {
+            panic!("expected CONNECTED frame");
+        };
+        assert!(buf_conn.is_empty());
+        assert_eq!(dec_conn.header("forged"), None);
     }
 }
