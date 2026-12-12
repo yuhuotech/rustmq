@@ -67,6 +67,7 @@ pub mod error_condition {
     pub const ILLEGAL_STATE: &str = "amqp:illegal-state";
     pub const FRAME_SIZE_TOO_SMALL: &str = "amqp:frame-size-too-small";
     pub const CONNECTION_FORCED: &str = "amqp:connection:forced";
+    pub const HANDLE_IN_USE: &str = "amqp:session:handle-in-use";
 }
 
 fn trim_trailing_nulls(fields: &mut Vec<Value>) {
@@ -1584,12 +1585,13 @@ pub fn value_to_field_value(val: &Value) -> FieldValue {
         Value::Long(v) => FieldValue::LongLongInt(*v),
         Value::Ulong(v) => match i64::try_from(*v) {
             Ok(signed) => FieldValue::LongLongInt(signed),
-            Err(_) => FieldValue::Timestamp(*v),
+            Err(_) => FieldValue::LongString(v.to_string()),
         },
         Value::Float(v) => FieldValue::Float(*v),
         Value::Double(v) => FieldValue::Double(*v),
         Value::Char(c) => FieldValue::LongString(c.to_string()),
-        Value::Timestamp(ms) => FieldValue::Timestamp(u64::try_from(*ms).unwrap_or(0)),
+        // AMQP 1.0 timestamp is ms since Unix epoch; AMQP 0-9-1 FieldValue::Timestamp is seconds.
+        Value::Timestamp(ms) => FieldValue::Timestamp(u64::try_from(*ms).unwrap_or(0) / 1000),
         Value::Uuid(u) => FieldValue::LongString(Uuid::from_bytes(*u).to_string()),
         Value::Binary(b) => FieldValue::ByteArray(b.to_vec()),
         Value::String(s) | Value::Symbol(s) => FieldValue::LongString(s.clone()),
@@ -1631,7 +1633,10 @@ pub fn field_value_to_value(fv: &FieldValue) -> Value {
         FieldValue::FieldArray(items) => {
             Value::List(items.iter().map(field_value_to_value).collect())
         }
-        FieldValue::Timestamp(ts) => Value::Timestamp(*ts as i64),
+        // AMQP 0-9-1 FieldValue::Timestamp is seconds; AMQP 1.0 timestamp is ms since Unix epoch.
+        FieldValue::Timestamp(ts) => {
+            Value::Timestamp(i64::try_from(ts.saturating_mul(1000)).unwrap_or(i64::MAX))
+        }
         FieldValue::FieldTable(tbl) => Value::Map(
             tbl.iter()
                 .map(|(k, v)| (Value::String(k.clone()), field_value_to_value(v)))

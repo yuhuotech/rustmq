@@ -4365,6 +4365,18 @@ impl RabbitMqBroker {
         channel_id: u16,
         req: PublishRequest,
     ) -> RmqResult<()> {
+        self.basic_publish_detailed(conn_id, channel_id, req)
+            .await
+            .map(|_| ())
+    }
+
+    /// Channel publish entry point returning the detailed `PublishOutcome` (including overflow rejection).
+    pub async fn basic_publish_detailed(
+        &self,
+        conn_id: u64,
+        channel_id: u16,
+        req: PublishRequest,
+    ) -> RmqResult<PublishOutcome> {
         let (vhost, user, confirm_seq, tx_buffered, event_tx) = {
             let mut state = self.state.lock();
             let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) else {
@@ -4424,7 +4436,12 @@ impl RabbitMqBroker {
                 .expect("channel verified open");
             if ch.tx_mode {
                 ch.tx_actions.push(TxAction::Publish(Box::new(req)));
-                return Ok(());
+                return Ok(PublishOutcome {
+                    routed: false,
+                    rejected_by_overflow: false,
+                    delayed: false,
+                    returned: None,
+                });
             }
 
             let confirm_seq = if ch.confirm_mode {
@@ -4443,7 +4460,7 @@ impl RabbitMqBroker {
             .await?;
 
         // Per RabbitMQ spec: send Basic.Return BEFORE Basic.Ack/Nack (Publisher Confirm).
-        if let Some(ret) = outcome.returned {
+        if let Some(ret) = outcome.returned.clone() {
             let _ = event_tx.send((channel_id, ChannelEvent::Return(ret)));
         }
 
@@ -4460,14 +4477,14 @@ impl RabbitMqBroker {
                 }
             };
             let _ = event_tx.send((channel_id, ev));
-            return Ok(());
+            return Ok(outcome);
         }
 
         if let Some(err) = quorum_err {
             return Err(err);
         }
 
-        Ok(())
+        Ok(outcome)
     }
 
     /// Management API publish entry point (no AMQP channel required).

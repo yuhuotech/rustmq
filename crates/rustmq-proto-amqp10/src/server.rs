@@ -30,6 +30,8 @@ const DEFAULT_SESSION_WINDOW: u32 = 65_535;
 const DEFAULT_INCOMING_LINK_CREDIT: u32 = 1000;
 const INCOMING_CREDIT_REPLENISH_THRESHOLD: u32 = 500;
 const INITIAL_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_PENDING_TRANSFER_BYTES: usize = 64 * 1024 * 1024;
+const MAX_EVENTS_PER_TICK: usize = 64;
 
 struct ConnCleanupGuard {
     broker: Arc<RabbitMqBroker>,
@@ -94,13 +96,14 @@ struct SessionState {
     next_incoming_id: u32,
     incoming_window: u32,
     next_outgoing_id: u32,
+    next_delivery_id: u32,
     outgoing_window: u32,
     remote_incoming_window: u32,
     remote_outgoing_window: u32,
     next_local_handle: u32,
     links_by_remote_handle: HashMap<u32, u32>,
     links: HashMap<u32, LinkState>,
-    in_progress_transfer: Option<PendingTransfer>,
+    in_progress_transfers: HashMap<u32, PendingTransfer>,
     outgoing_deliveries: BTreeMap<u32, OutgoingDelivery>,
 }
 
@@ -116,13 +119,14 @@ impl SessionState {
             next_incoming_id: begin.next_outgoing_id,
             incoming_window: DEFAULT_SESSION_WINDOW,
             next_outgoing_id: 0,
+            next_delivery_id: 0,
             outgoing_window: DEFAULT_SESSION_WINDOW,
             remote_incoming_window: begin.incoming_window,
             remote_outgoing_window: begin.outgoing_window,
             next_local_handle: 0,
             links_by_remote_handle: HashMap::new(),
             links: HashMap::new(),
-            in_progress_transfer: None,
+            in_progress_transfers: HashMap::new(),
             outgoing_deliveries: BTreeMap::new(),
         }
     }
@@ -251,6 +255,20 @@ impl ConnectionState {
             )
             .map(|res| res.queue)
             .map_err(|e| Amqp10Error::from_rmq_error(&e))
+    }
+
+    fn cleanup_dynamic_queue(&self, queue: &Option<String>) {
+        if let Some(q) = queue.as_deref() {
+            let _ = self.broker.delete_queue(
+                Some(self.conn_id),
+                Some(&self.user),
+                &self.vhost,
+                q,
+                false,
+                false,
+                false,
+            );
+        }
     }
 
     fn sync_outgoing_link_flow(&self, link: &OutgoingLink) {
@@ -730,8 +748,13 @@ where
             maybe_ev = event_rx.recv() => {
                 if let Some((broker_ch_id, ev)) = maybe_ev {
                     handle_broker_event(&mut conn, broker_ch_id, ev, &mut writer).await?;
-                    while let Ok((bch, extra_ev)) = event_rx.try_recv() {
-                        handle_broker_event(&mut conn, bch, extra_ev, &mut writer).await?;
+                    for _ in 0..MAX_EVENTS_PER_TICK {
+                        match event_rx.try_recv() {
+                            Ok((bch, extra_ev)) => {
+                                handle_broker_event(&mut conn, bch, extra_ev, &mut writer).await?;
+                            }
+                            Err(_) => break,
+                        }
                     }
                     writer.flush().await?;
                     last_outbound = Instant::now();
@@ -985,20 +1008,39 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
     attach: Attach,
     writer: &mut W,
 ) -> Result<()> {
-    let Some((local_channel, local_handle)) = conn.sessions.get_mut(&remote_channel).map(|s| {
-        let lh = s.alloc_local_handle(attach.handle);
-        (s.local_channel, lh)
-    }) else {
-        return Err(RustMqError::Protocol(format!(
-            "AMQP 1.0 Attach on unknown session channel {remote_channel}"
-        )));
+    let (local_channel, local_handle) = {
+        let Some(session) = conn.sessions.get_mut(&remote_channel) else {
+            return Err(RustMqError::Protocol(format!(
+                "AMQP 1.0 Attach on unknown session channel {remote_channel}"
+            )));
+        };
+        if session.links_by_remote_handle.contains_key(&attach.handle) {
+            let lch = session.local_channel;
+            conn.close_session_resources(remote_channel);
+            send_performative(
+                writer,
+                lch,
+                &Performative::End(End {
+                    error: Some(Amqp10Error::new(
+                        error_condition::HANDLE_IN_USE,
+                        format!("remote link handle {} is already attached", attach.handle),
+                    )),
+                }),
+            )
+            .await?;
+            return Ok(());
+        }
+        let lh = session.alloc_local_handle(attach.handle);
+        (session.local_channel, lh)
     };
 
     if !attach.role {
         // Client is Sender -> publishing into RabbitMqBroker. Server role is Receiver (true).
         let mut reply_target = attach.target.clone().unwrap_or_default();
+        let mut created_dynamic_queue: Option<String> = None;
         let resolved: std::result::Result<TargetDest, Amqp10Error> = if reply_target.dynamic {
             conn.declare_dynamic_queue().map(|q| {
+                created_dynamic_queue = Some(q.clone());
                 reply_target.address = Some(format!("/queues/{q}"));
                 TargetDest::Queue(q)
             })
@@ -1047,8 +1089,13 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
                     initial_delivery_count: None,
                     max_message_size: None,
                 };
-                send_performative(writer, local_channel, &Performative::Attach(reply_attach))
-                    .await?;
+                if let Err(e) =
+                    send_performative(writer, local_channel, &Performative::Attach(reply_attach))
+                        .await
+                {
+                    conn.cleanup_dynamic_queue(&created_dynamic_queue);
+                    return Err(e);
+                }
 
                 let session = conn
                     .sessions
@@ -1082,6 +1129,7 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
                 send_performative(writer, local_channel, &Performative::Flow(flow)).await?;
             }
             Err(err) => {
+                conn.cleanup_dynamic_queue(&created_dynamic_queue);
                 // Per ISO/IEC 19464 §2.6.3: refuse attach by replying Attach(target=None) + Detach(error).
                 let refuse_attach = Attach {
                     name: attach.name,
@@ -1112,8 +1160,10 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
     } else {
         // Client is Receiver -> consuming from RabbitMqBroker. Server role is Sender (false).
         let mut reply_source = attach.source.clone().unwrap_or_default();
+        let mut created_dynamic_queue: Option<String> = None;
         let resolved_queue: std::result::Result<String, Amqp10Error> = if reply_source.dynamic {
             conn.declare_dynamic_queue().map(|q| {
+                created_dynamic_queue = Some(q.clone());
                 reply_source.address = Some(format!("/queues/{q}"));
                 q
             })
@@ -1138,6 +1188,7 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
                         ))
                     } else {
                         conn.declare_dynamic_queue().and_then(|q| {
+                            created_dynamic_queue = Some(q.clone());
                             conn.broker
                                 .bind_queue(
                                     Some(conn.conn_id),
@@ -1220,8 +1271,17 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
                     initial_delivery_count: Some(0),
                     max_message_size: None,
                 };
-                send_performative(writer, local_channel, &Performative::Attach(reply_attach))
-                    .await?;
+                if let Err(e) =
+                    send_performative(writer, local_channel, &Performative::Attach(reply_attach))
+                        .await
+                {
+                    let _ = conn
+                        .broker
+                        .basic_cancel(conn.conn_id, broker_ch_id, &consumer_tag);
+                    conn.release_broker_channel(broker_ch_id);
+                    conn.cleanup_dynamic_queue(&created_dynamic_queue);
+                    return Err(e);
+                }
 
                 conn.broker_channel_to_link
                     .insert(broker_ch_id, (remote_channel, local_handle));
@@ -1247,6 +1307,7 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
                 );
             }
             Err(err) => {
+                conn.cleanup_dynamic_queue(&created_dynamic_queue);
                 let refuse_attach = Attach {
                     name: attach.name,
                     handle: local_handle,
@@ -1278,6 +1339,43 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+async fn flush_outgoing_link_buffer<W: AsyncWrite + Unpin>(
+    conn: &mut ConnectionState,
+    remote_channel: u16,
+    local_handle: u32,
+    writer: &mut W,
+) -> Result<()> {
+    loop {
+        let next_msg = {
+            let Some(session) = conn.sessions.get_mut(&remote_channel) else {
+                return Ok(());
+            };
+            if session.remote_incoming_window == 0 {
+                return Ok(());
+            }
+            let Some(LinkState::Outgoing(out_link)) = session.links.get_mut(&local_handle) else {
+                return Ok(());
+            };
+            if out_link.credit == 0 {
+                return Ok(());
+            }
+            let Some(msg) = out_link.buffered.pop_front() else {
+                return Ok(());
+            };
+            // Buffered messages were already counted in `unacked_count`.
+            out_link.unacked_count = out_link.unacked_count.saturating_sub(1);
+            msg
+        };
+        let delivered =
+            deliver_to_outgoing_link(conn, remote_channel, local_handle, next_msg, true, writer)
+                .await?;
+        if !delivered {
+            break;
+        }
+    }
+    Ok(())
+}
+
 async fn handle_flow<W: AsyncWrite + Unpin>(
     conn: &mut ConnectionState,
     remote_channel: u16,
@@ -1291,78 +1389,102 @@ async fn handle_flow<W: AsyncWrite + Unpin>(
         };
         session.remote_outgoing_window = flow.outgoing_window;
         session.remote_incoming_window = match flow.next_incoming_id {
-            Some(next_in) => next_in
-                .wrapping_add(flow.incoming_window)
-                .wrapping_sub(session.next_outgoing_id),
+            Some(next_in) => {
+                // RFC 1982 wrap-safe delta so lag clamps to 0 while u32::MAX windows remain intact.
+                let delta = i64::from(next_in.wrapping_sub(session.next_outgoing_id) as i32);
+                (delta + i64::from(flow.incoming_window)).clamp(0, i64::from(u32::MAX)) as u32
+            }
             None => flow.incoming_window,
         };
         flow.handle
             .and_then(|rh| session.links_by_remote_handle.get(&rh).copied())
     };
 
+    let mut is_target_outgoing = false;
     if let Some(local_handle) = local_handle_opt {
-        let mut is_outgoing = false;
-        let mut buffered_to_send = Vec::new();
-
+        if let Some(session) = conn.sessions.get_mut(&remote_channel)
+            && let Some(LinkState::Outgoing(out_link)) = session.links.get_mut(&local_handle)
         {
-            let session = conn
-                .sessions
-                .get_mut(&remote_channel)
-                .expect("session exists");
-            if let Some(LinkState::Outgoing(out_link)) = session.links.get_mut(&local_handle) {
-                is_outgoing = true;
-                if let Some(lc) = flow.link_credit {
-                    let dc = flow.delivery_count.unwrap_or(0);
-                    let limit = dc.wrapping_add(lc);
-                    let diff = limit.wrapping_sub(out_link.delivery_count);
-                    out_link.credit = if (diff as i32) < 0 { 0 } else { diff };
-                }
-                let max_pop = (out_link.credit as usize)
-                    .min(session.remote_incoming_window as usize)
-                    .min(out_link.buffered.len());
-                for _ in 0..max_pop {
-                    if let Some(msg) = out_link.buffered.pop_front() {
-                        // Buffered messages were already counted in `unacked_count`.
-                        out_link.unacked_count = out_link.unacked_count.saturating_sub(1);
-                        buffered_to_send.push(msg);
-                    }
-                }
+            is_target_outgoing = true;
+            if let Some(lc) = flow.link_credit {
+                let dc = flow.delivery_count.unwrap_or(0);
+                let delta = i64::from(dc.wrapping_sub(out_link.delivery_count) as i32);
+                out_link.credit = (delta + i64::from(lc)).clamp(0, i64::from(u32::MAX)) as u32;
             }
         }
-
-        for msg in buffered_to_send {
-            deliver_to_outgoing_link(conn, remote_channel, local_handle, msg, writer).await?;
+        if is_target_outgoing {
+            flush_outgoing_link_buffer(conn, remote_channel, local_handle, writer).await?;
         }
+    }
 
-        if is_outgoing {
-            // Update broker QoS & flow so ready queue messages are dispatched immediately.
-            let link_snapshot = conn
-                .sessions
-                .get(&remote_channel)
-                .and_then(|s| s.links.get(&local_handle))
-                .and_then(|l| match l {
-                    LinkState::Outgoing(o) => Some((o.broker_ch_id, o.credit, o.unacked_count)),
-                    LinkState::Incoming(_) => None,
-                });
-            if let Some((broker_ch_id, credit, unacked_count)) = link_snapshot {
-                if credit == 0 {
-                    let _ = conn.broker.set_channel_flow(conn.conn_id, broker_ch_id, false);
-                } else {
-                    let prefetch = unacked_count
-                        .saturating_add(credit as usize)
-                        .clamp(1, usize::from(u16::MAX)) as u16;
-                    let _ = conn
-                        .broker
-                        .set_qos(conn.conn_id, broker_ch_id, 0, prefetch, true);
-                    let _ = conn.broker.set_channel_flow(conn.conn_id, broker_ch_id, true);
+    // Wake any other outgoing links in this session whose delivery was paused on remote_incoming_window.
+    let other_outgoing_handles: Vec<u32> = conn
+        .sessions
+        .get(&remote_channel)
+        .map(|s| {
+            if s.remote_incoming_window == 0 {
+                Vec::new()
+            } else {
+                s.links
+                    .iter()
+                    .filter_map(|(&lh, link)| match link {
+                        LinkState::Outgoing(o)
+                            if Some(lh) != local_handle_opt && o.credit > 0 =>
+                        {
+                            Some(lh)
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            }
+        })
+        .unwrap_or_default();
+
+    for lh in &other_outgoing_handles {
+        flush_outgoing_link_buffer(conn, remote_channel, *lh, writer).await?;
+    }
+
+    // Sync broker flow for woken outgoing links and the targeted outgoing link.
+    let mut sync_targets: Vec<(u16, u32, usize)> = Vec::new();
+    if let Some(session) = conn.sessions.get(&remote_channel) {
+        if is_target_outgoing
+            && let Some(lh) = local_handle_opt
+            && let Some(LinkState::Outgoing(o)) = session.links.get(&lh)
+        {
+            sync_targets.push((o.broker_ch_id, o.credit, o.unacked_count));
+        }
+        for lh in &other_outgoing_handles {
+            if let Some(LinkState::Outgoing(o)) = session.links.get(lh)
+                && o.buffered.is_empty()
+                && session.remote_incoming_window > 0
+            {
+                sync_targets.push((o.broker_ch_id, o.credit, o.unacked_count));
+            }
+        }
+    }
+    for (broker_ch_id, credit, unacked_count) in sync_targets {
+        sync_broker_flow_params(&conn.broker, conn.conn_id, broker_ch_id, credit, unacked_count);
+    }
+
+    if is_target_outgoing || !other_outgoing_handles.is_empty() {
+        // Flush any messages the broker just pushed into `event_rx` without starving inbound control.
+        let max_drain = if flow.drain {
+            usize::from(u16::MAX)
+        } else {
+            MAX_EVENTS_PER_TICK
+        };
+        for _ in 0..max_drain {
+            match event_rx.try_recv() {
+                Ok((bch, ev)) => {
+                    handle_broker_event(conn, bch, ev, writer).await?;
                 }
+                Err(_) => break,
             }
+        }
+    }
 
-            // Flush any messages the broker just pushed into `event_rx`.
-            while let Ok((bch, ev)) = event_rx.try_recv() {
-                handle_broker_event(conn, bch, ev, writer).await?;
-            }
-
+    if let Some(local_handle) = local_handle_opt {
+        if is_target_outgoing {
             // Handle AMQP 1.0 drain / echo on outgoing link.
             let drain_or_echo_reply = {
                 let session = conn
@@ -1485,26 +1607,28 @@ async fn handle_transfer<W: AsyncWrite + Unpin>(
         session.next_incoming_id = session.next_incoming_id.wrapping_add(1);
 
         if transfer.aborted {
-            if session
-                .in_progress_transfer
-                .as_ref()
-                .is_some_and(|p| p.remote_handle == transfer.handle)
-            {
-                session.in_progress_transfer = None;
-            }
+            session.in_progress_transfers.remove(&transfer.handle);
             return Ok(());
         }
 
-        if let Some(mut pending) = session.in_progress_transfer.take() {
-            if pending.remote_handle != transfer.handle {
+        if let Some(mut pending) = session.in_progress_transfers.remove(&transfer.handle) {
+            if let Some(id) = transfer.delivery_id
+                && id != pending.delivery_id
+            {
+                return Err(RustMqError::Protocol(format!(
+                    "AMQP 1.0 Transfer on handle {} changed delivery_id mid-message",
+                    transfer.handle
+                )));
+            }
+            if pending.payload.len().saturating_add(payload.len()) > MAX_PENDING_TRANSFER_BYTES {
                 return Err(RustMqError::Protocol(
-                    "AMQP 1.0 interleaved multi-frame Transfer on different handle".into(),
+                    "AMQP 1.0 multi-frame transfer exceeds maximum message size".into(),
                 ));
             }
             pending.payload.extend_from_slice(&payload);
             pending.settled |= transfer.settled.unwrap_or(false);
             if transfer.more {
-                session.in_progress_transfer = Some(pending);
+                session.in_progress_transfers.insert(transfer.handle, pending);
                 return Ok(());
             }
             (
@@ -1514,17 +1638,25 @@ async fn handle_transfer<W: AsyncWrite + Unpin>(
                 pending.payload.freeze(),
             )
         } else {
+            if payload.len() > MAX_PENDING_TRANSFER_BYTES {
+                return Err(RustMqError::Protocol(
+                    "AMQP 1.0 transfer exceeds maximum message size".into(),
+                ));
+            }
             let delivery_id = transfer
                 .delivery_id
                 .unwrap_or_else(|| session.next_incoming_id.wrapping_sub(1));
             let settled = transfer.settled.unwrap_or(false);
             if transfer.more {
-                session.in_progress_transfer = Some(PendingTransfer {
-                    remote_handle: transfer.handle,
-                    delivery_id,
-                    settled,
-                    payload: BytesMut::from(payload.as_ref()),
-                });
+                session.in_progress_transfers.insert(
+                    transfer.handle,
+                    PendingTransfer {
+                        remote_handle: transfer.handle,
+                        delivery_id,
+                        settled,
+                        payload: BytesMut::from(payload.as_ref()),
+                    },
+                );
                 return Ok(());
             }
             (transfer.handle, delivery_id, settled, payload)
@@ -1663,10 +1795,18 @@ async fn publish_amqp10_message(
         body,
     };
 
-    conn.broker
-        .basic_publish(conn.conn_id, publish_broker_ch, req)
+    let outcome = conn
+        .broker
+        .basic_publish_detailed(conn.conn_id, publish_broker_ch, req)
         .await
-        .map_err(|e| Amqp10Error::from_rmq_error(&e))
+        .map_err(|e| Amqp10Error::from_rmq_error(&e))?;
+    if outcome.rejected_by_overflow {
+        return Err(Amqp10Error::new(
+            error_condition::RESOURCE_LIMIT_EXCEEDED,
+            "message rejected by queue overflow policy",
+        ));
+    }
+    Ok(())
 }
 
 async fn handle_broker_event<W: AsyncWrite + Unpin>(
@@ -1682,7 +1822,8 @@ async fn handle_broker_event<W: AsyncWrite + Unpin>(
 
     match ev {
         ChannelEvent::Deliver(msg) => {
-            deliver_to_outgoing_link(conn, remote_channel, local_handle, msg, writer).await?;
+            let _ = deliver_to_outgoing_link(conn, remote_channel, local_handle, msg, false, writer)
+                .await?;
         }
         ChannelEvent::ConsumerCancelled { .. } => {
             let local_ch = conn.sessions.get_mut(&remote_channel).and_then(|s| {
@@ -1718,59 +1859,94 @@ async fn handle_broker_event<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Deliver a broker message onto an AMQP 1.0 outgoing link.
+/// Returns `Ok(true)` if the message was transmitted on the wire, or `Ok(false)` if buffered
+/// due to exhausted link credit or insufficient session incoming window.
 async fn deliver_to_outgoing_link<W: AsyncWrite + Unpin>(
     conn: &mut ConnectionState,
     remote_channel: u16,
     local_handle: u32,
     msg: DeliveredMessage,
+    from_buffer: bool,
     writer: &mut W,
-) -> Result<()> {
-    let (local_channel, delivery_id, broker_ch_id, pre_settled, pause_flow) = {
-        let Some(session) = conn.sessions.get_mut(&remote_channel) else {
-            return Ok(());
+) -> Result<bool> {
+    let preview = {
+        let Some(session) = conn.sessions.get(&remote_channel) else {
+            return Ok(false);
         };
-        let local_ch = session.local_channel;
-        let can_send = session.remote_incoming_window > 0;
+        let Some(LinkState::Outgoing(out_link)) = session.links.get(&local_handle) else {
+            return Ok(false);
+        };
+        (
+            session.local_channel,
+            session.next_delivery_id,
+            out_link.pre_settled,
+            out_link.credit,
+            !out_link.buffered.is_empty(),
+            session.remote_incoming_window,
+        )
+    };
+    let (local_channel, delivery_id, pre_settled, credit, has_buffered, remote_in_window) = preview;
+
+    let frames_to_send = if credit > 0 && remote_in_window > 0 && (from_buffer || !has_buffered) {
+        let amqp_msg = Amqp10Message::from_delivered(&msg);
+        let encoded_msg = amqp_msg.encode()?;
+        let delivery_tag = Bytes::copy_from_slice(&msg.delivery_tag.to_be_bytes());
+        let max_frame = conn.peer_max_frame_size as usize;
+        let frames = build_transfer_frames(
+            local_channel,
+            local_handle,
+            delivery_id,
+            delivery_tag,
+            pre_settled,
+            &encoded_msg,
+            max_frame,
+        )?;
+        let needed_frames = u32::try_from(frames.len()).unwrap_or(u32::MAX);
+        if needed_frames <= remote_in_window {
+            Some(frames)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let (broker_ch_id, pause_flow, frames) = {
+        let Some(session) = conn.sessions.get_mut(&remote_channel) else {
+            return Ok(false);
+        };
         let Some(LinkState::Outgoing(out_link)) = session.links.get_mut(&local_handle) else {
-            return Ok(());
+            return Ok(false);
         };
 
-        if out_link.credit == 0 || !can_send {
+        let Some(frames) = frames_to_send else {
             out_link.unacked_count += 1;
-            out_link.buffered.push_back(msg);
+            if from_buffer {
+                out_link.buffered.push_front(msg);
+            } else {
+                out_link.buffered.push_back(msg);
+            }
             let bch = out_link.broker_ch_id;
             let _ = conn.broker.set_channel_flow(conn.conn_id, bch, false);
-            return Ok(());
-        }
+            return Ok(false);
+        };
 
         out_link.credit -= 1;
         out_link.delivery_count = out_link.delivery_count.wrapping_add(1);
-        let delivery_id = session.next_outgoing_id;
-        let pre_settled = out_link.pre_settled;
+        session.next_delivery_id = session.next_delivery_id.wrapping_add(1);
         let broker_ch_id = out_link.broker_ch_id;
         let pause_flow = out_link.credit == 0;
         if !pre_settled {
             out_link.unacked_count += 1;
         }
-        (local_ch, delivery_id, broker_ch_id, pre_settled, pause_flow)
+        (broker_ch_id, pause_flow, frames)
     };
 
-    let amqp_msg = Amqp10Message::from_delivered(&msg);
-    let encoded_msg = amqp_msg.encode()?;
-    let delivery_tag = Bytes::copy_from_slice(&msg.delivery_tag.to_be_bytes());
-    let max_frame = conn.peer_max_frame_size as usize;
-
-    let frames_sent = send_transfer_frames(
-        writer,
-        local_channel,
-        local_handle,
-        delivery_id,
-        delivery_tag,
-        pre_settled,
-        &encoded_msg,
-        max_frame,
-    )
-    .await?;
+    let frames_sent = frames.len() as u32;
+    for raw_frame in frames {
+        writer.write_all(&raw_frame).await?;
+    }
 
     if let Some(session) = conn.sessions.get_mut(&remote_channel) {
         session.next_outgoing_id = session.next_outgoing_id.wrapping_add(frames_sent);
@@ -1805,12 +1981,11 @@ async fn deliver_to_outgoing_link<W: AsyncWrite + Unpin>(
             .set_channel_flow(conn.conn_id, broker_ch_id, false);
     }
 
-    Ok(())
+    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn send_transfer_frames<W: AsyncWrite + Unpin>(
-    writer: &mut W,
+fn build_transfer_frames(
     channel: u16,
     local_handle: u32,
     delivery_id: u32,
@@ -1818,7 +1993,7 @@ async fn send_transfer_frames<W: AsyncWrite + Unpin>(
     settled: bool,
     payload: &Bytes,
     max_frame_size: usize,
-) -> Result<u32> {
+) -> Result<Vec<Bytes>> {
     let single_perf = Performative::Transfer(Transfer {
         handle: local_handle,
         delivery_id: Some(delivery_id),
@@ -1839,13 +2014,12 @@ async fn send_transfer_frames<W: AsyncWrite + Unpin>(
             channel,
             body: body.freeze(),
         };
-        writer.write_all(&frame.to_bytes()?).await?;
-        return Ok(1);
+        return Ok(vec![frame.to_bytes()?]);
     }
 
     // Fragment payload across multiple Transfer frames respecting negotiated max_frame_size.
     let mut offset = 0usize;
-    let mut frames_sent = 0u32;
+    let mut frames = Vec::new();
 
     while offset < payload.len() {
         let is_first = offset == 0;
@@ -1896,13 +2070,12 @@ async fn send_transfer_frames<W: AsyncWrite + Unpin>(
             channel,
             body: body.freeze(),
         };
-        writer.write_all(&frame.to_bytes()?).await?;
+        frames.push(frame.to_bytes()?);
 
         offset = end;
-        frames_sent += 1;
     }
 
-    Ok(frames_sent.max(1))
+    Ok(frames)
 }
 
 async fn handle_disposition<W: AsyncWrite + Unpin>(
@@ -1916,14 +2089,17 @@ async fn handle_disposition<W: AsyncWrite + Unpin>(
         return Ok(());
     }
 
-    // Non-terminal Received state does not settle the delivery in the broker yet.
-    if matches!(disp.state, Some(DeliveryState::Received { .. })) {
+    // Non-terminal Received state or state-less non-settling disposition does not settle yet.
+    if matches!(disp.state, Some(DeliveryState::Received { .. }))
+        || (disp.state.is_none() && !disp.settled)
+    {
         return Ok(());
     }
 
     let first = disp.first;
     let last = disp.last.unwrap_or(first);
-    if last < first {
+    // Support RFC 1982 wrap-around while rejecting reversed ranges.
+    if (last.wrapping_sub(first) as i32) < 0 {
         return Ok(());
     }
 
@@ -1931,11 +2107,20 @@ async fn handle_disposition<W: AsyncWrite + Unpin>(
         let Some(session) = conn.sessions.get(&remote_channel) else {
             return Ok(());
         };
-        let ids: Vec<u32> = session
-            .outgoing_deliveries
-            .range(first..=last)
-            .map(|(&id, _)| id)
-            .collect();
+        let ids: Vec<u32> = if first <= last {
+            session
+                .outgoing_deliveries
+                .range(first..=last)
+                .map(|(&id, _)| id)
+                .collect()
+        } else {
+            session
+                .outgoing_deliveries
+                .range(first..=u32::MAX)
+                .chain(session.outgoing_deliveries.range(0..=last))
+                .map(|(&id, _)| id)
+                .collect()
+        };
         (session.local_channel, ids)
     };
 
@@ -2063,13 +2248,7 @@ async fn handle_detach<W: AsyncWrite + Unpin>(
             return Ok(());
         };
         let link = session.links.remove(&local_handle);
-        if session
-            .in_progress_transfer
-            .as_ref()
-            .is_some_and(|p| p.remote_handle == detach.handle)
-        {
-            session.in_progress_transfer = None;
-        }
+        session.in_progress_transfers.remove(&detach.handle);
         session
             .outgoing_deliveries
             .retain(|_, d| d.link_handle != local_handle);

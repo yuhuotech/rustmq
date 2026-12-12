@@ -374,6 +374,19 @@ where
         },
         user_meta.jwt,
     );
+    struct ConnCleanupGuard {
+        broker: Arc<RabbitMqBroker>,
+        conn_id: u64,
+    }
+    impl Drop for ConnCleanupGuard {
+        fn drop(&mut self) {
+            self.broker.close_connection(self.conn_id);
+        }
+    }
+    let _conn_guard = ConnCleanupGuard {
+        broker: Arc::clone(&broker),
+        conn_id,
+    };
 
     send_method_and_flush(
         &mut stream,
@@ -398,6 +411,13 @@ where
             }
         }
     });
+    struct TaskAbortGuard(tokio::task::JoinHandle<()>);
+    impl Drop for TaskAbortGuard {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _reader_guard = TaskAbortGuard(reader_task);
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<(u16, ChannelEvent)>();
     let mut blocked_rx = broker.subscribe_blocked();
@@ -445,7 +465,7 @@ where
         client_caps: &client_caps,
     };
 
-    loop {
+    'conn: loop {
         tokio::select! {
             maybe_in = inbound_rx.recv() => {
                 match maybe_in {
@@ -479,7 +499,7 @@ where
                     match event_rx.try_recv() {
                         Ok(ev) => {
                             if send_channel_event(&session_ctx, &mut writer, ev).await.is_err() {
-                                break;
+                                break 'conn;
                             }
                         }
                         Err(_) => break,
@@ -553,8 +573,6 @@ where
         }
     }
 
-    reader_task.abort();
-    broker.close_connection(conn_id);
     Ok(())
 }
 
@@ -637,15 +655,19 @@ async fn handle_inbound_frame<W: AsyncWrite + Unpin>(
         return Ok(false);
     }
 
-    // If this channel was closed by us due to a soft error, ignore stale frames until Channel.CloseOk.
+    // If this channel was closed by us due to a soft error, ignore stale frames until Channel.CloseOk,
+    // while replying Channel.CloseOk to simultaneous peer Channel.Close per AMQP 0-9-1 §2.2.4.
     if ctx.closing_channels.contains(&channel) {
-        if frame.frame_type == FRAME_METHOD
-            && matches!(
-                AmqpMethod::decode(&frame.payload),
-                Ok(AmqpMethod::ChannelCloseOk)
-            )
-        {
-            ctx.closing_channels.remove(&channel);
+        if frame.frame_type == FRAME_METHOD {
+            match AmqpMethod::decode(&frame.payload) {
+                Ok(AmqpMethod::ChannelCloseOk) => {
+                    ctx.closing_channels.remove(&channel);
+                }
+                Ok(AmqpMethod::ChannelClose { .. }) => {
+                    send_method_and_flush(writer, channel, &AmqpMethod::ChannelCloseOk).await?;
+                }
+                _ => {}
+            }
         }
         return Ok(true);
     }
@@ -869,6 +891,7 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
         AmqpMethod::ChannelCloseOk => {
             ctx.open_channels.remove(&channel);
             ctx.closing_channels.remove(&channel);
+            ctx.broker.close_channel(ctx.conn_id, channel);
         }
 
         // Exchange

@@ -1894,3 +1894,456 @@ async fn unauthenticated_amqp10_header_and_sasl_anonymous_are_rejected() {
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn amqp10_state_machine_delivery_ids_interleaved_transfers_flow_disposition_overflow_timestamps_and_handle_reuse()
+{
+    use rustmq_proto_amqp10::{
+        error_condition, field_value_to_value, value_to_field_value,
+    };
+
+    // 1) Timestamp unit conversion: AMQP 1.0 uses ms while AMQP 0-9-1 FieldValue uses seconds.
+    assert_eq!(
+        value_to_field_value(&Value::Timestamp(1_700_000_000_000)),
+        FieldValue::Timestamp(1_700_000_000)
+    );
+    assert_eq!(
+        field_value_to_value(&FieldValue::Timestamp(1_700_000_000)),
+        Value::Timestamp(1_700_000_000_000)
+    );
+
+    let dir = tempdir().unwrap();
+    let (addr, broker, storage, shutdown_tx, server_task) = start_test_broker(dir.path()).await;
+
+    // Prepare queues: multi.q, inter.a, inter.b, and overflow.q (x-max-length=1, reject-publish)
+    for q in ["multi.q", "inter.a", "inter.b"] {
+        broker
+            .declare_queue(None, Some("guest"), "/", q, QueueDeclareOptions::default())
+            .unwrap();
+    }
+    let mut ov_args = FieldTable::new();
+    ov_args.insert("x-max-length".into(), FieldValue::LongInt(1));
+    ov_args.insert(
+        "x-overflow".into(),
+        FieldValue::LongString("reject-publish".into()),
+    );
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "overflow.q",
+            QueueDeclareOptions {
+                arguments: ov_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Seed two messages into multi.q: one 2000-byte payload (multi-frame at 512B) + one small payload.
+    let big_body = Bytes::from(vec![b'X'; 2000]);
+    broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "multi.q".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: big_body.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "multi.q".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"second-small"),
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut client =
+        TestAmqp10Client::connect_sasl_plain(addr, "guest", "guest", None, Some(512)).await;
+
+    // Begin session with incoming_window = 0 so outgoing link must wait for session Flow!
+    client
+        .send_perf(
+            0,
+            &Performative::Begin(Begin {
+                remote_channel: None,
+                next_outgoing_id: 0,
+                incoming_window: 0,
+                outgoing_window: 100,
+                handle_max: Some(64),
+            }),
+        )
+        .await;
+    assert!(matches!(client.recv_perf().await.1, Performative::Begin(_)));
+
+    // Attach receiver handle 0 to /queues/multi.q
+    client
+        .send_perf(
+            0,
+            &Performative::Attach(Attach {
+                name: "multi-rcv".into(),
+                handle: 0,
+                role: true,
+                source: Some(Source {
+                    address: Some("/queues/multi.q".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+    assert!(matches!(client.recv_perf().await.1, Performative::Attach(_)));
+
+    // Grant link credit = 2 while keeping session incoming_window = 0 (must buffer, not send).
+    client
+        .send_perf(
+            0,
+            &Performative::Flow(Flow {
+                next_incoming_id: Some(0),
+                incoming_window: 0,
+                next_outgoing_id: 0,
+                outgoing_window: 100,
+                handle: Some(0),
+                delivery_count: Some(0),
+                link_credit: Some(2),
+                ..Default::default()
+            }),
+        )
+        .await;
+
+    // 2) Send session-level Flow (handle=None) opening incoming_window -> MUST wake paused link!
+    client
+        .send_perf(
+            0,
+            &Performative::Flow(Flow {
+                next_incoming_id: Some(0),
+                incoming_window: 20,
+                next_outgoing_id: 0,
+                outgoing_window: 100,
+                handle: None,
+                ..Default::default()
+            }),
+        )
+        .await;
+
+    let (_, tr1, msg1) = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.recv_complete_transfer(),
+    )
+    .await
+    .expect("session-level Flow must wake paused outgoing link");
+    let (_, tr2, msg2) = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.recv_complete_transfer(),
+    )
+    .await
+    .expect("second delivery should follow");
+    assert_eq!(msg1.body_bytes().unwrap(), big_body);
+    assert_eq!(msg2.body_bytes().unwrap().as_ref(), b"second-small");
+    // Multi-frame delivery 0 must advance delivery_id by 1 (not by frame count!).
+    assert_eq!(tr1.delivery_id, Some(0));
+    assert_eq!(
+        tr2.delivery_id,
+        Some(1),
+        "delivery_id must increment by 1 per delivery even after multi-frame transfer"
+    );
+
+    // 3) Non-settling state-less Disposition(state=None, settled=false) must NOT drop deliveries!
+    client
+        .send_perf(
+            0,
+            &Performative::Disposition(Disposition {
+                role: true,
+                first: 0,
+                last: Some(1),
+                settled: false,
+                state: None,
+                batchable: false,
+            }),
+        )
+        .await;
+    // Sync with a Flow echo so server has definitely processed the Disposition above.
+    client
+        .send_perf(
+            0,
+            &Performative::Flow(Flow {
+                next_incoming_id: Some(20),
+                incoming_window: 20,
+                next_outgoing_id: 0,
+                outgoing_window: 100,
+                handle: None,
+                echo: true,
+                ..Default::default()
+            }),
+        )
+        .await;
+    assert!(matches!(client.recv_perf().await.1, Performative::Flow(_)));
+    assert_eq!(
+        broker
+            .get_queue_stats("/", "multi.q")
+            .unwrap()
+            .messages_unacknowledged,
+        2,
+        "non-settling state-less Disposition must not remove outgoing deliveries"
+    );
+
+    // Now actually Accept deliveries 0..=1.
+    client
+        .send_perf(
+            0,
+            &Performative::Disposition(Disposition {
+                role: true,
+                first: 0,
+                last: Some(1),
+                settled: true,
+                state: Some(DeliveryState::Accepted),
+                batchable: false,
+            }),
+        )
+        .await;
+    client
+        .send_perf(
+            0,
+            &Performative::Flow(Flow {
+                next_incoming_id: Some(20),
+                incoming_window: 20,
+                next_outgoing_id: 0,
+                outgoing_window: 100,
+                handle: None,
+                echo: true,
+                ..Default::default()
+            }),
+        )
+        .await;
+    assert!(matches!(client.recv_perf().await.1, Performative::Flow(_)));
+    assert_eq!(
+        broker
+            .get_queue_stats("/", "multi.q")
+            .unwrap()
+            .messages_unacknowledged,
+        0,
+        "subsequent Accepted Disposition must settle both deliveries"
+    );
+
+    // 4) Interleaved multi-frame Transfers on two links (handle 10 and handle 11) in the same session.
+    for (h, name, q) in [(10u32, "snd-a", "/queues/inter.a"), (11u32, "snd-b", "/queues/inter.b")] {
+        client
+            .send_perf(
+                0,
+                &Performative::Attach(Attach {
+                    name: name.into(),
+                    handle: h,
+                    role: false,
+                    target: Some(Target {
+                        address: Some(q.into()),
+                        ..Default::default()
+                    }),
+                    initial_delivery_count: Some(0),
+                    ..Default::default()
+                }),
+            )
+            .await;
+        assert!(matches!(client.recv_perf().await.1, Performative::Attach(_)));
+        assert!(matches!(client.recv_perf().await.1, Performative::Flow(_)));
+    }
+    let payload_a = Amqp10Message {
+        body: MessageBody::Data(vec![Bytes::from_static(b"interleaved-alpha-payload")]),
+        ..Default::default()
+    }
+    .encode()
+    .unwrap();
+    let payload_b = Amqp10Message {
+        body: MessageBody::Data(vec![Bytes::from_static(b"interleaved-beta-payload")]),
+        ..Default::default()
+    }
+    .encode()
+    .unwrap();
+    let mid_a = payload_a.len() / 2;
+    let mid_b = payload_b.len() / 2;
+    client
+        .send_transfer(
+            0,
+            &Transfer {
+                handle: 10,
+                delivery_id: Some(0),
+                delivery_tag: Some(Bytes::from_static(b"a")),
+                message_format: Some(0),
+                settled: Some(false),
+                more: true,
+                ..Default::default()
+            },
+            &payload_a[..mid_a],
+        )
+        .await;
+    client
+        .send_transfer(
+            0,
+            &Transfer {
+                handle: 11,
+                delivery_id: Some(1),
+                delivery_tag: Some(Bytes::from_static(b"b")),
+                message_format: Some(0),
+                settled: Some(false),
+                more: true,
+                ..Default::default()
+            },
+            &payload_b[..mid_b],
+        )
+        .await;
+    client
+        .send_transfer(
+            0,
+            &Transfer {
+                handle: 10,
+                more: false,
+                ..Default::default()
+            },
+            &payload_a[mid_a..],
+        )
+        .await;
+    let (_, da, _) = client.recv_perf().await;
+    assert!(
+        matches!(da, Performative::Disposition(ref d) if d.first == 0 && matches!(d.state, Some(DeliveryState::Accepted))),
+        "interleaved transfer A must be Accepted, got {da:?}"
+    );
+    client
+        .send_transfer(
+            0,
+            &Transfer {
+                handle: 11,
+                more: false,
+                ..Default::default()
+            },
+            &payload_b[mid_b..],
+        )
+        .await;
+    let (_, db, _) = client.recv_perf().await;
+    assert!(
+        matches!(db, Performative::Disposition(ref d) if d.first == 1 && matches!(d.state, Some(DeliveryState::Accepted))),
+        "interleaved transfer B must be Accepted, got {db:?}"
+    );
+    assert_eq!(broker.get_queue_stats("/", "inter.a").unwrap().messages_ready, 1);
+    assert_eq!(broker.get_queue_stats("/", "inter.b").unwrap().messages_ready, 1);
+
+    // 5) Overflow reject-publish must return DeliveryState::Rejected(RESOURCE_LIMIT_EXCEEDED).
+    client
+        .send_perf(
+            0,
+            &Performative::Attach(Attach {
+                name: "snd-ov".into(),
+                handle: 12,
+                role: false,
+                target: Some(Target {
+                    address: Some("/queues/overflow.q".into()),
+                    ..Default::default()
+                }),
+                initial_delivery_count: Some(0),
+                ..Default::default()
+            }),
+        )
+        .await;
+    assert!(matches!(client.recv_perf().await.1, Performative::Attach(_)));
+    assert!(matches!(client.recv_perf().await.1, Performative::Flow(_)));
+    let ov_bytes = Amqp10Message {
+        body: MessageBody::Data(vec![Bytes::from_static(b"ov-msg")]),
+        ..Default::default()
+    }
+    .encode()
+    .unwrap();
+    client
+        .send_transfer(
+            0,
+            &Transfer {
+                handle: 12,
+                delivery_id: Some(2),
+                delivery_tag: Some(Bytes::from_static(b"ov1")),
+                message_format: Some(0),
+                settled: Some(false),
+                more: false,
+                ..Default::default()
+            },
+            &ov_bytes,
+        )
+        .await;
+    let (_, ov_d1, _) = client.recv_perf().await;
+    assert!(matches!(
+        ov_d1,
+        Performative::Disposition(d) if d.first == 2 && matches!(d.state, Some(DeliveryState::Accepted))
+    ));
+    client
+        .send_transfer(
+            0,
+            &Transfer {
+                handle: 12,
+                delivery_id: Some(3),
+                delivery_tag: Some(Bytes::from_static(b"ov2")),
+                message_format: Some(0),
+                settled: Some(false),
+                more: false,
+                ..Default::default()
+            },
+            &ov_bytes,
+        )
+        .await;
+    let (_, ov_d2, _) = client.recv_perf().await;
+    assert!(
+        matches!(
+            ov_d2,
+            Performative::Disposition(ref d)
+                if d.first == 3
+                    && matches!(
+                        d.state,
+                        Some(DeliveryState::Rejected { error: Some(ref e) })
+                            if e.condition == error_condition::RESOURCE_LIMIT_EXCEEDED
+                    )
+        ),
+        "reject-publish overflow must return Rejected(RESOURCE_LIMIT_EXCEEDED), got {ov_d2:?}"
+    );
+
+    // 6) Reusing active remote handle 10 must end the session with amqp:session:handle-in-use.
+    client
+        .send_perf(
+            0,
+            &Performative::Attach(Attach {
+                name: "dup-handle".into(),
+                handle: 10,
+                role: false,
+                target: Some(Target {
+                    address: Some("/queues/inter.a".into()),
+                    ..Default::default()
+                }),
+                initial_delivery_count: Some(0),
+                ..Default::default()
+            }),
+        )
+        .await;
+    let (_, dup_resp, _) = client.recv_perf().await;
+    assert!(
+        matches!(
+            dup_resp,
+            Performative::End(End { error: Some(ref e) })
+                if e.condition == "amqp:session:handle-in-use"
+        ),
+        "duplicate remote handle must trigger session End(handle-in-use), got {dup_resp:?}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

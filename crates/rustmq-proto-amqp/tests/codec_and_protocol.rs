@@ -1055,3 +1055,121 @@ async fn sasl_external_without_client_cert_is_rejected() {
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn amqp091_simultaneous_channel_close_and_unsolicited_close_ok() {
+    let dir = tempdir().unwrap();
+    let (addr, broker, storage, shutdown_tx, handle) = spawn_test_amqp_server(dir.path(), 60).await;
+
+    let mut client = RawAmqpClient::connect(addr, "guest", "guest", "/", "PLAIN", 131_072, 60).await;
+    client.open_channel(1).await;
+
+    // 1) Trigger a soft channel error on channel 1 (passive declare of missing queue),
+    //    so server transitions channel 1 into `closing_channels` and sends Channel.Close.
+    client
+        .send_method(
+            1,
+            AmqpMethod::QueueDeclare {
+                reserved_1: 0,
+                queue: "does-not-exist-simul".into(),
+                passive: true,
+                durable: false,
+                exclusive: false,
+                auto_delete: false,
+                nowait: false,
+                arguments: FieldTable::new(),
+            },
+        )
+        .await;
+    let (ch, m) = client.next_method().await;
+    assert_eq!(ch, 1);
+    assert!(matches!(m, AmqpMethod::ChannelClose { .. }));
+
+    // Simulate simultaneous close: client sends Channel.Close before Channel.CloseOk.
+    // Per AMQP 0-9-1 §2.2.4, server must reply with Channel.CloseOk so client does not deadlock.
+    client
+        .send_method(
+            1,
+            AmqpMethod::ChannelClose {
+                reply_code: 200,
+                reply_text: "normal".into(),
+                class_id: 0,
+                method_id: 0,
+            },
+        )
+        .await;
+    let reply = tokio::time::timeout(Duration::from_secs(2), client.next_method())
+        .await
+        .expect("server must reply Channel.CloseOk to simultaneous Channel.Close");
+    assert_eq!(reply, (1, AmqpMethod::ChannelCloseOk));
+
+    // Complete server-initiated close handshake and verify channel 1 can be reopened.
+    client.send_method(1, AmqpMethod::ChannelCloseOk).await;
+    client.open_channel(1).await;
+
+    // 2) Open channel 2 with a consumer, then send unsolicited Channel.CloseOk.
+    //    Broker must close channel 2 (releasing its consumer) rather than leaking a zombie channel.
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "closeok.q",
+            rustmq_core_rmq::QueueDeclareOptions::default(),
+        )
+        .unwrap();
+    client.open_channel(2).await;
+    client
+        .send_method(
+            2,
+            AmqpMethod::BasicConsume {
+                reserved_1: 0,
+                queue: "closeok.q".into(),
+                consumer_tag: "c-closeok".into(),
+                no_local: false,
+                no_ack: false,
+                exclusive: false,
+                nowait: false,
+                arguments: FieldTable::new(),
+            },
+        )
+        .await;
+    assert!(matches!(
+        client.next_method().await,
+        (2, AmqpMethod::BasicConsumeOk { .. })
+    ));
+    assert_eq!(broker.get_queue_stats("/", "closeok.q").unwrap().consumers, 1);
+
+    client.send_method(2, AmqpMethod::ChannelCloseOk).await;
+    // Synchronize via a roundtrip on channel 1 so server has processed channel 2's CloseOk.
+    client
+        .send_method(
+            1,
+            AmqpMethod::QueueDeclare {
+                reserved_1: 0,
+                queue: "closeok.q".into(),
+                passive: true,
+                durable: false,
+                exclusive: false,
+                auto_delete: false,
+                nowait: false,
+                arguments: FieldTable::new(),
+            },
+        )
+        .await;
+    assert!(matches!(
+        client.next_method().await,
+        (1, AmqpMethod::QueueDeclareOk { .. })
+    ));
+    assert_eq!(
+        broker.get_queue_stats("/", "closeok.q").unwrap().consumers,
+        0,
+        "unsolicited Channel.CloseOk must close the broker channel and release its consumer"
+    );
+
+    drop(client);
+    let _ = shutdown_tx.send(true);
+    let _ = handle.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
