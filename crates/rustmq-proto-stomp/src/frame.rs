@@ -307,6 +307,206 @@ pub fn parse_frame(buf: &mut BytesMut) -> std::result::Result<Option<StompPacket
     parse_frame_with_version(buf, StompVersion::V1_2)
 }
 
+#[derive(Debug)]
+struct PendingStompHeader {
+    command: StompCommand,
+    headers: Vec<(String, String)>,
+    body_start: usize,
+    content_length: Option<usize>,
+    /// Next byte offset in `buf` to scan for terminating NUL (0x00) when `content-length` is absent.
+    nul_scan_pos: usize,
+}
+
+/// Incremental STOMP frame decoder that retains parsed header state and NUL-terminator scan
+/// progress across fragmented TCP reads, keeping body scanning O(N) instead of O(N^2).
+#[derive(Debug, Default)]
+pub struct StompFrameDecoder {
+    pending: Option<PendingStompHeader>,
+}
+
+impl StompFrameDecoder {
+    pub fn decode(
+        &mut self,
+        buf: &mut BytesMut,
+        version: StompVersion,
+    ) -> std::result::Result<Option<StompPacket>, StompParseError> {
+        if self.pending.is_none() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+
+            // Empty EOL heartbeat (`\n` or `\r\n`).
+            if buf[0] == b'\n' {
+                buf.advance(1);
+                return Ok(Some(StompPacket::Heartbeat));
+            }
+            if buf[0] == b'\r' {
+                if buf.len() < 2 {
+                    return Ok(None);
+                }
+                if buf[1] == b'\n' {
+                    buf.advance(2);
+                    return Ok(Some(StompPacket::Heartbeat));
+                }
+                return Err(StompParseError::MalformedEol);
+            }
+
+            // Parse command line.
+            let Some(cmd_lf) = find_byte(buf, 0, b'\n') else {
+                if buf.len() > MAX_HEADER_SECTION_BYTES {
+                    return Err(StompParseError::HeaderTooLarge);
+                }
+                return Ok(None);
+            };
+            if cmd_lf > MAX_HEADER_SECTION_BYTES {
+                return Err(StompParseError::HeaderTooLarge);
+            }
+            let cmd_slice = strip_optional_cr(&buf[..cmd_lf]);
+            let cmd_str =
+                std::str::from_utf8(cmd_slice).map_err(|_| StompParseError::InvalidUtf8)?;
+            let command = StompCommand::parse(cmd_str)
+                .ok_or_else(|| StompParseError::UnknownCommand(cmd_str.to_owned()))?;
+
+            let unescape = command.uses_header_escaping(version);
+            let mut headers: Vec<(String, String)> = Vec::new();
+            let mut pos = cmd_lf + 1;
+
+            // Parse header lines until blank line separator.
+            let body_start = loop {
+                let Some(lf) = find_byte(buf, pos, b'\n') else {
+                    if buf.len() > MAX_HEADER_SECTION_BYTES {
+                        return Err(StompParseError::HeaderTooLarge);
+                    }
+                    return Ok(None);
+                };
+                if lf > MAX_HEADER_SECTION_BYTES {
+                    return Err(StompParseError::HeaderTooLarge);
+                }
+                let line = strip_optional_cr(&buf[pos..lf]);
+                pos = lf + 1;
+
+                if line.is_empty() {
+                    break pos;
+                }
+                if headers.len() >= MAX_HEADERS {
+                    return Err(StompParseError::TooManyHeaders);
+                }
+
+                let Some(colon_idx) = line.iter().position(|&b| b == b':') else {
+                    let text = String::from_utf8_lossy(line).into_owned();
+                    return Err(StompParseError::InvalidHeader(format!(
+                        "missing ':' separator in '{text}'"
+                    )));
+                };
+
+                let raw_key = std::str::from_utf8(&line[..colon_idx])
+                    .map_err(|_| StompParseError::InvalidUtf8)?;
+                let raw_val = std::str::from_utf8(&line[colon_idx + 1..])
+                    .map_err(|_| StompParseError::InvalidUtf8)?;
+
+                let (key, val) = if unescape {
+                    (
+                        decode_header_value(raw_key, version)?,
+                        decode_header_value(raw_val, version)?,
+                    )
+                } else {
+                    (raw_key.to_owned(), raw_val.to_owned())
+                };
+
+                if key.is_empty() {
+                    return Err(StompParseError::InvalidHeader(
+                        "empty header key".to_owned(),
+                    ));
+                }
+
+                headers.push((key, val));
+            };
+
+            // Determine content-length from the first matching header entry.
+            let content_length = match headers
+                .iter()
+                .find(|(k, _)| k == "content-length")
+                .map(|(_, v)| v.as_str())
+            {
+                Some(raw_len) => {
+                    if raw_len.is_empty() || !raw_len.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(StompParseError::InvalidContentLength(raw_len.to_owned()));
+                    }
+                    let parsed = raw_len
+                        .parse::<usize>()
+                        .map_err(|_| StompParseError::InvalidContentLength(raw_len.to_owned()))?;
+                    if parsed > MAX_BODY_BYTES {
+                        return Err(StompParseError::BodyTooLarge);
+                    }
+                    Some(parsed)
+                }
+                None => None,
+            };
+
+            self.pending = Some(PendingStompHeader {
+                command,
+                headers,
+                body_start,
+                content_length,
+                nul_scan_pos: body_start,
+            });
+        }
+
+        // Parse body bytes and terminating NUL octet using cached header & scan cursor.
+        let pending = self.pending.as_mut().expect("pending header set");
+        if let Some(len) = pending.content_length {
+            let Some(nul_pos) = pending.body_start.checked_add(len) else {
+                self.pending = None;
+                return Err(StompParseError::BodyTooLarge);
+            };
+            let Some(frame_end) = nul_pos.checked_add(1) else {
+                self.pending = None;
+                return Err(StompParseError::BodyTooLarge);
+            };
+            if buf.len() < frame_end {
+                return Ok(None);
+            }
+            if buf[nul_pos] != 0x00 {
+                self.pending = None;
+                return Err(StompParseError::MissingNullTerminator);
+            }
+            let p = self.pending.take().expect("pending header");
+            buf.advance(p.body_start);
+            let body = buf.split_to(len).freeze();
+            buf.advance(1); // consume terminating NUL
+            Ok(Some(StompPacket::Frame(StompFrame {
+                command: p.command,
+                headers: p.headers,
+                body,
+            })))
+        } else {
+            let scan_from = pending.nul_scan_pos.min(buf.len());
+            let Some(nul_pos) = find_byte(buf, scan_from, 0x00) else {
+                if buf.len().saturating_sub(pending.body_start) > MAX_BODY_BYTES {
+                    self.pending = None;
+                    return Err(StompParseError::BodyTooLarge);
+                }
+                pending.nul_scan_pos = buf.len();
+                return Ok(None);
+            };
+            let len = nul_pos - pending.body_start;
+            if len > MAX_BODY_BYTES {
+                self.pending = None;
+                return Err(StompParseError::BodyTooLarge);
+            }
+            let p = self.pending.take().expect("pending header");
+            buf.advance(p.body_start);
+            let body = buf.split_to(len).freeze();
+            buf.advance(1); // consume terminating NUL
+            Ok(Some(StompPacket::Frame(StompFrame {
+                command: p.command,
+                headers: p.headers,
+                body,
+            })))
+        }
+    }
+}
+
 /// Parse the next STOMP packet (heartbeat EOL or complete frame) using the negotiated STOMP version.
 ///
 /// Leaves `buf` unmodified and returns `Ok(None)` when more bytes are required.
@@ -314,157 +514,7 @@ pub fn parse_frame_with_version(
     buf: &mut BytesMut,
     version: StompVersion,
 ) -> std::result::Result<Option<StompPacket>, StompParseError> {
-    if buf.is_empty() {
-        return Ok(None);
-    }
-
-    // Empty EOL heartbeat (`\n` or `\r\n`).
-    if buf[0] == b'\n' {
-        buf.advance(1);
-        return Ok(Some(StompPacket::Heartbeat));
-    }
-    if buf[0] == b'\r' {
-        if buf.len() < 2 {
-            return Ok(None);
-        }
-        if buf[1] == b'\n' {
-            buf.advance(2);
-            return Ok(Some(StompPacket::Heartbeat));
-        }
-        return Err(StompParseError::MalformedEol);
-    }
-
-    // Parse command line.
-    let Some(cmd_lf) = find_byte(buf, 0, b'\n') else {
-        if buf.len() > MAX_HEADER_SECTION_BYTES {
-            return Err(StompParseError::HeaderTooLarge);
-        }
-        return Ok(None);
-    };
-    if cmd_lf > MAX_HEADER_SECTION_BYTES {
-        return Err(StompParseError::HeaderTooLarge);
-    }
-    let cmd_slice = strip_optional_cr(&buf[..cmd_lf]);
-    let cmd_str = std::str::from_utf8(cmd_slice).map_err(|_| StompParseError::InvalidUtf8)?;
-    let command = StompCommand::parse(cmd_str)
-        .ok_or_else(|| StompParseError::UnknownCommand(cmd_str.to_owned()))?;
-
-    let unescape = command.uses_header_escaping(version);
-    let mut headers: Vec<(String, String)> = Vec::new();
-    let mut pos = cmd_lf + 1;
-
-    // Parse header lines until blank line separator.
-    let body_start = loop {
-        let Some(lf) = find_byte(buf, pos, b'\n') else {
-            if buf.len() > MAX_HEADER_SECTION_BYTES {
-                return Err(StompParseError::HeaderTooLarge);
-            }
-            return Ok(None);
-        };
-        if lf > MAX_HEADER_SECTION_BYTES {
-            return Err(StompParseError::HeaderTooLarge);
-        }
-        let line = strip_optional_cr(&buf[pos..lf]);
-        pos = lf + 1;
-
-        if line.is_empty() {
-            break pos;
-        }
-        if headers.len() >= MAX_HEADERS {
-            return Err(StompParseError::TooManyHeaders);
-        }
-
-        let Some(colon_idx) = line.iter().position(|&b| b == b':') else {
-            let text = String::from_utf8_lossy(line).into_owned();
-            return Err(StompParseError::InvalidHeader(format!(
-                "missing ':' separator in '{text}'"
-            )));
-        };
-
-        let raw_key =
-            std::str::from_utf8(&line[..colon_idx]).map_err(|_| StompParseError::InvalidUtf8)?;
-        let raw_val = std::str::from_utf8(&line[colon_idx + 1..])
-            .map_err(|_| StompParseError::InvalidUtf8)?;
-
-        let (key, val) = if unescape {
-            (
-                decode_header_value(raw_key, version)?,
-                decode_header_value(raw_val, version)?,
-            )
-        } else {
-            (raw_key.to_owned(), raw_val.to_owned())
-        };
-
-        if key.is_empty() {
-            return Err(StompParseError::InvalidHeader(
-                "empty header key".to_owned(),
-            ));
-        }
-
-        headers.push((key, val));
-    };
-
-    // Determine content-length from the first matching header entry.
-    let content_length = match headers
-        .iter()
-        .find(|(k, _)| k == "content-length")
-        .map(|(_, v)| v.as_str())
-    {
-        Some(raw_len) => {
-            if raw_len.is_empty() || !raw_len.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(StompParseError::InvalidContentLength(raw_len.to_owned()));
-            }
-            let parsed = raw_len
-                .parse::<usize>()
-                .map_err(|_| StompParseError::InvalidContentLength(raw_len.to_owned()))?;
-            if parsed > MAX_BODY_BYTES {
-                return Err(StompParseError::BodyTooLarge);
-            }
-            Some(parsed)
-        }
-        None => None,
-    };
-
-    // Parse body bytes and terminating NUL octet.
-    let body = if let Some(len) = content_length {
-        let Some(nul_pos) = body_start.checked_add(len) else {
-            return Err(StompParseError::BodyTooLarge);
-        };
-        let Some(frame_end) = nul_pos.checked_add(1) else {
-            return Err(StompParseError::BodyTooLarge);
-        };
-        if buf.len() < frame_end {
-            return Ok(None);
-        }
-        if buf[nul_pos] != 0x00 {
-            return Err(StompParseError::MissingNullTerminator);
-        }
-        buf.advance(body_start);
-        let body = buf.split_to(len).freeze();
-        buf.advance(1); // consume terminating NUL
-        body
-    } else {
-        let Some(nul_pos) = find_byte(buf, body_start, 0x00) else {
-            if buf.len().saturating_sub(body_start) > MAX_BODY_BYTES {
-                return Err(StompParseError::BodyTooLarge);
-            }
-            return Ok(None);
-        };
-        let len = nul_pos - body_start;
-        if len > MAX_BODY_BYTES {
-            return Err(StompParseError::BodyTooLarge);
-        }
-        buf.advance(body_start);
-        let body = buf.split_to(len).freeze();
-        buf.advance(1); // consume terminating NUL
-        body
-    };
-
-    Ok(Some(StompPacket::Frame(StompFrame {
-        command,
-        headers,
-        body,
-    })))
+    StompFrameDecoder::default().decode(buf, version)
 }
 
 /// Serialize a STOMP frame into wire bytes with proper version-specific header escaping and
@@ -657,5 +707,38 @@ mod tests {
             panic!("expected frame");
         };
         assert_eq!(frame.header("destination"), Some("/queue/first"));
+    }
+
+    #[test]
+    fn incremental_decoder_handles_fragmented_nul_and_pipelined_frames() {
+        let mut decoder = StompFrameDecoder::default();
+        let mut buf = BytesMut::new();
+        let wire = b"\nSEND\ndestination:/queue/chunked\n\nhello-fragmented-world\x00\r\nSEND\ndestination:/queue/cl\ncontent-length:4\n\nab\x00d\x00";
+
+        let mut packets = Vec::new();
+        for chunk in wire.chunks(3) {
+            buf.extend_from_slice(chunk);
+            while let Some(pkt) = decoder.decode(&mut buf, StompVersion::V1_2).unwrap() {
+                packets.push(pkt);
+            }
+        }
+        assert!(buf.is_empty());
+        assert_eq!(packets.len(), 4);
+        assert_eq!(packets[0], StompPacket::Heartbeat);
+        match &packets[1] {
+            StompPacket::Frame(f) => {
+                assert_eq!(f.header("destination"), Some("/queue/chunked"));
+                assert_eq!(f.body.as_ref(), b"hello-fragmented-world");
+            }
+            other => panic!("expected first frame, got {other:?}"),
+        }
+        assert_eq!(packets[2], StompPacket::Heartbeat);
+        match &packets[3] {
+            StompPacket::Frame(f) => {
+                assert_eq!(f.header("destination"), Some("/queue/cl"));
+                assert_eq!(f.body.as_ref(), b"ab\x00d");
+            }
+            other => panic!("expected second frame, got {other:?}"),
+        }
     }
 }

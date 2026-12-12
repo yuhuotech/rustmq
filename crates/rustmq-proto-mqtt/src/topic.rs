@@ -17,13 +17,12 @@ pub fn is_valid_topic_filter(filter: &str) -> bool {
     if filter.is_empty() || filter.contains('\0') {
         return false;
     }
-    let levels: Vec<&str> = filter.split('/').collect();
-    let last_idx = levels.len() - 1;
-    for (idx, level) in levels.iter().enumerate() {
-        if level.contains('#') && (*level != "#" || idx != last_idx) {
+    let mut levels = filter.split('/').peekable();
+    while let Some(level) = levels.next() {
+        if level.contains('#') && (level != "#" || levels.peek().is_some()) {
             return false;
         }
-        if level.contains('+') && *level != "+" {
+        if level.contains('+') && level != "+" {
             return false;
         }
     }
@@ -48,22 +47,24 @@ pub fn mqtt_topic_matches(filter: &str, topic: &str) -> bool {
         return false;
     }
 
-    let f_levels: Vec<&str> = filter.split('/').collect();
-    let t_levels: Vec<&str> = topic.split('/').collect();
+    let mut f_levels = filter.split('/');
+    let mut t_levels = topic.split('/');
 
-    for (i, fl) in f_levels.iter().enumerate() {
-        if *fl == "#" {
-            return i == f_levels.len() - 1;
-        }
-        if i >= t_levels.len() {
-            return false;
-        }
-        if *fl != "+" && *fl != t_levels[i] {
-            return false;
+    loop {
+        match f_levels.next() {
+            Some("#") => return f_levels.next().is_none(),
+            Some("+") => {
+                if t_levels.next().is_none() {
+                    return false;
+                }
+            }
+            Some(fl) => match t_levels.next() {
+                Some(tl) if tl == fl => {}
+                _ => return false,
+            },
+            None => return t_levels.next().is_none(),
         }
     }
-
-    f_levels.len() == t_levels.len()
 }
 
 /// Convert an MQTT publish topic (`sensors/room1/temp`) into an AMQP `amq.topic`

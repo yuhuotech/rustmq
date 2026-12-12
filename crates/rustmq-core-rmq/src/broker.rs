@@ -539,13 +539,20 @@ impl BrokerState {
             };
 
             let mut matched_exchanges: Vec<String> = Vec::new();
+            let binding_range_start = (
+                vhost.to_owned(),
+                exchange_name.to_owned(),
+                BindingDestinationType::Queue,
+                String::new(),
+                String::new(),
+            );
 
             match effective_type {
                 ExchangeType::ConsistentHash => {
                     let bindings: Vec<&BindingMeta> = self
                         .bindings
-                        .iter()
-                        .filter(|((bv, bs, _, _, _), _)| bv == vhost && bs == exchange_name)
+                        .range(binding_range_start..)
+                        .take_while(|((bv, bs, _, _, _), _)| bv == vhost && bs == exchange_name)
                         .map(|(_, b)| b)
                         .collect();
                     if !bindings.is_empty() {
@@ -581,8 +588,8 @@ impl BrokerState {
                 ExchangeType::Random => {
                     let bindings: Vec<&BindingMeta> = self
                         .bindings
-                        .iter()
-                        .filter(|((bv, bs, _, _, _), _)| bv == vhost && bs == exchange_name)
+                        .range(binding_range_start..)
+                        .take_while(|((bv, bs, _, _, _), _)| bv == vhost && bs == exchange_name)
                         .map(|(_, b)| b)
                         .collect();
                     if let Some(binding) = select_random_binding(&bindings) {
@@ -603,10 +610,11 @@ impl BrokerState {
                     }
                 }
                 _ => {
-                    for ((bv, bs, _, _, _), binding) in &self.bindings {
-                        if bv != vhost || bs != exchange_name {
-                            continue;
-                        }
+                    for (_, binding) in self
+                        .bindings
+                        .range(binding_range_start..)
+                        .take_while(|((bv, bs, _, _, _), _)| bv == vhost && bs == exchange_name)
+                    {
                         let matched = match effective_type {
                             ExchangeType::Fanout => true,
                             ExchangeType::Direct => {

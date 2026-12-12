@@ -1115,7 +1115,14 @@ fn message_ext_to_proto(
         .map(|s| s.split_whitespace().map(ToOwned::to_owned).collect())
         .unwrap_or_default();
     let message_group = msg.properties.get(PROPERTY_SHARDING_KEY).cloned();
-    let checksum = format!("{:08X}", crc32(&msg.body));
+    let body_crc = if msg.body_crc != 0 {
+        msg.body_crc as u32
+    } else if msg.body.is_empty() {
+        0
+    } else {
+        crc32(&msg.body)
+    };
+    let checksum = format!("{body_crc:08X}");
 
     let tx_type = msg.sys_flag & SYS_FLAG_TRANSACTION_TYPE_MASK;
     let msg_type = if msg.properties.contains_key(PROPERTY_SHARDING_KEY) {

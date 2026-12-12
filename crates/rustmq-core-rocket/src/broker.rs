@@ -48,7 +48,7 @@ use crate::constants::{
     retry_topic,
 };
 use crate::message::{MessageExt, decode_message_id, validate_properties};
-use crate::sql92::{Sql92Expr, match_tag_expression};
+use crate::sql92::Sql92Expr;
 use crate::types::{
     BrokerError, BrokerResult, BrokerRuntimeStats, BrokerStorageOptions, ClientConnectionInfo,
     ClientHeartbeat, ClusterBrokerEndpoint, ConsumeStatsInfo, EndTransactionRequest, MessageQueue,
@@ -103,6 +103,107 @@ struct ConsumeQueueHandle {
     last_update_ms: AtomicU64,
 }
 
+#[derive(Default)]
+struct PopCheckpointInner {
+    by_handle: HashMap<String, PopCheckPoint>,
+    /// Per `(group, source_topic, queue_id)` ordered set of in-flight `(queue_offset, receipt_handle)`
+    /// so `has_older_inflight` runs in O(1) without scanning all checkpoints.
+    by_queue: HashMap<(String, String, i32), BTreeSet<(i64, String)>>,
+    /// Ordered by `(expire_at_ms, receipt_handle)` so 20 Hz revive checks are O(1) when idle
+    /// and O(expired log N) when checkpoints expire.
+    by_expire: BTreeSet<(u64, String)>,
+}
+
+#[derive(Default)]
+struct PopCheckpointStore {
+    inner: Mutex<PopCheckpointInner>,
+}
+
+impl PopCheckpointStore {
+    fn insert(&self, ck: PopCheckPoint) {
+        let mut inner = self.inner.lock();
+        if let Some(old) = inner.by_handle.remove(&ck.receipt_handle) {
+            Self::remove_indices(&mut inner, &old);
+        }
+        let qkey = (ck.group.clone(), ck.source_topic.clone(), ck.queue_id);
+        inner
+            .by_queue
+            .entry(qkey)
+            .or_default()
+            .insert((ck.queue_offset, ck.receipt_handle.clone()));
+        inner
+            .by_expire
+            .insert((ck.expire_at_ms, ck.receipt_handle.clone()));
+        inner.by_handle.insert(ck.receipt_handle.clone(), ck);
+    }
+
+    fn remove(&self, receipt_handle: &str) -> Option<PopCheckPoint> {
+        let mut inner = self.inner.lock();
+        let ck = inner.by_handle.remove(receipt_handle)?;
+        Self::remove_indices(&mut inner, &ck);
+        Some(ck)
+    }
+
+    fn has_older_inflight(
+        &self,
+        group: &str,
+        source_topic: &str,
+        queue_id: i32,
+        queue_offset: i64,
+    ) -> bool {
+        let inner = self.inner.lock();
+        let key = (group.to_string(), source_topic.to_string(), queue_id);
+        inner
+            .by_queue
+            .get(&key)
+            .and_then(|set| set.first())
+            .is_some_and(|&(min_off, _)| min_off < queue_offset)
+    }
+
+    fn take_expired(&self, now_ms: u64) -> Vec<PopCheckPoint> {
+        let mut inner = self.inner.lock();
+        if inner
+            .by_expire
+            .first()
+            .is_none_or(|&(exp, _)| exp > now_ms)
+        {
+            return Vec::new();
+        }
+        let mut due_keys = Vec::new();
+        for &(exp, ref handle) in &inner.by_expire {
+            if exp <= now_ms {
+                due_keys.push((exp, handle.clone()));
+            } else {
+                break;
+            }
+        }
+        let mut expired = Vec::with_capacity(due_keys.len());
+        for (_, handle) in due_keys {
+            if let Some(ck) = inner.by_handle.remove(&handle) {
+                Self::remove_indices(&mut inner, &ck);
+                expired.push(ck);
+            }
+        }
+        expired
+    }
+
+    fn remove_indices(inner: &mut PopCheckpointInner, ck: &PopCheckPoint) {
+        inner
+            .by_expire
+            .remove(&(ck.expire_at_ms, ck.receipt_handle.clone()));
+        let qkey = (ck.group.clone(), ck.source_topic.clone(), ck.queue_id);
+        let remove_entry = if let Some(set) = inner.by_queue.get_mut(&qkey) {
+            set.remove(&(ck.queue_offset, ck.receipt_handle.clone()));
+            set.is_empty()
+        } else {
+            false
+        };
+        if remove_entry {
+            inner.by_queue.remove(&qkey);
+        }
+    }
+}
+
 /// Core RocketMQ 4.x & 5.x broker engine backed by `StorageHub`.
 pub struct RocketMqBroker {
     cluster_name: String,
@@ -130,7 +231,7 @@ pub struct RocketMqBroker {
     offsets: DashMap<(String, String, i32), i64>,
     pop_offsets: DashMap<(String, String, i32), i64>,
     pop_locks: DashMap<(String, String), Arc<AsyncMutex<()>>>,
-    pop_checkpoints: DashMap<String, PopCheckPoint>,
+    pop_checkpoints: PopCheckpointStore,
     /// Strict FIFO Pop lock keyed by `(group, logical_topic, message_group)` -> `receipt_handle`.
     pop_fifo_locks: DashMap<(String, String, String), String>,
     kv_configs: DashMap<(String, String), String>,
@@ -158,6 +259,7 @@ pub struct RocketMqBroker {
     client_registry: ClientRegistry,
     cluster_brokers: RwLock<Vec<ClusterBrokerEndpoint>>,
     system_busy: AtomicBool,
+    write_queue_rr: AtomicU64,
     pop_rr_counter: AtomicU64,
     msg_put_total: AtomicU64,
     msg_get_total: AtomicU64,
@@ -245,7 +347,7 @@ impl RocketMqBroker {
             offsets: DashMap::new(),
             pop_offsets: DashMap::new(),
             pop_locks: DashMap::new(),
-            pop_checkpoints: DashMap::new(),
+            pop_checkpoints: PopCheckpointStore::default(),
             pop_fifo_locks: DashMap::new(),
             kv_configs: DashMap::new(),
             dynamic_broker_config: DashMap::new(),
@@ -267,6 +369,7 @@ impl RocketMqBroker {
             client_registry: ClientRegistry::new(DEFAULT_CLIENT_EXPIRE_MS, DEFAULT_MQ_LOCK_TTL_MS),
             cluster_brokers: RwLock::new(vec![local_endpoint]),
             system_busy: AtomicBool::new(false),
+            write_queue_rr: AtomicU64::new(0),
             pop_rr_counter: AtomicU64::new(0),
             msg_put_total: AtomicU64::new(0),
             msg_get_total: AtomicU64::new(0),
@@ -1828,6 +1931,12 @@ impl RocketMqBroker {
             let entry = ConsumeQueueEntry::from_bytes(&raw);
             let q_offset = cursor;
 
+            // Fast-path: skip CommitLog read for non-matching tag hashes on primary queues.
+            if !is_retry_queue && !filter.fast_tag_hash_might_match(entry.tags_code) {
+                cursor += 1;
+                continue;
+            }
+
             let mut msg = match self.read_message_at(entry.commit_log_offset, Some(q_offset)) {
                 Ok(m) => m,
                 Err(_) => {
@@ -1953,7 +2062,7 @@ impl RocketMqBroker {
                 );
             }
             for ck in new_checkpoints {
-                self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
+                self.pop_checkpoints.insert(ck);
             }
         }
 
@@ -2019,19 +2128,19 @@ impl RocketMqBroker {
                 "ack_message requires non-empty group and topic".into(),
             ));
         }
-        let Some((_, ck)) = self.pop_checkpoints.remove(receipt_handle) else {
+        let Some(ck) = self.pop_checkpoints.remove(receipt_handle) else {
             return Err(BrokerError::InvalidReceiptHandle(format!(
                 "receipt handle not found or already expired/acked: '{receipt_handle}'"
             )));
         };
         if ck.group != group {
-            self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
+            self.pop_checkpoints.insert(ck);
             return Err(BrokerError::InvalidReceiptHandle(
                 "receipt handle group mismatch".into(),
             ));
         }
         if ck.topic != topic && ck.source_topic != topic {
-            self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
+            self.pop_checkpoints.insert(ck);
             return Err(BrokerError::InvalidReceiptHandle(
                 "receipt handle topic mismatch".into(),
             ));
@@ -2042,7 +2151,7 @@ impl RocketMqBroker {
             .meta_kv
             .delete(KvNamespace::RocketMqMeta, ck_key.as_bytes())
         {
-            self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
+            self.pop_checkpoints.insert(ck);
             return Err(e.into());
         }
 
@@ -2050,13 +2159,12 @@ impl RocketMqBroker {
 
         // Advance committed consumer offset watermark for primary topics if no older checkpoint remains.
         if ck.source_topic == ck.topic {
-            let has_older_inflight = self.pop_checkpoints.iter().any(|e| {
-                let v = e.value();
-                v.group == ck.group
-                    && v.source_topic == ck.source_topic
-                    && v.queue_id == ck.queue_id
-                    && v.queue_offset < ck.queue_offset
-            });
+            let has_older_inflight = self.pop_checkpoints.has_older_inflight(
+                &ck.group,
+                &ck.source_topic,
+                ck.queue_id,
+                ck.queue_offset,
+            );
             if !has_older_inflight {
                 let next = ck.queue_offset + 1;
                 let cur = self
@@ -2084,14 +2192,13 @@ impl RocketMqBroker {
                 "change_invisible_duration requires non-empty group and topic".into(),
             ));
         }
-        let Some((_, orig_ck)) = self.pop_checkpoints.remove(receipt_handle) else {
+        let Some(orig_ck) = self.pop_checkpoints.remove(receipt_handle) else {
             return Err(BrokerError::InvalidReceiptHandle(format!(
                 "receipt handle not found or expired: '{receipt_handle}'"
             )));
         };
         if orig_ck.group != group || (orig_ck.topic != topic && orig_ck.source_topic != topic) {
-            self.pop_checkpoints
-                .insert(orig_ck.receipt_handle.clone(), orig_ck);
+            self.pop_checkpoints.insert(orig_ck);
             return Err(BrokerError::InvalidReceiptHandle(
                 "receipt handle group/topic mismatch".into(),
             ));
@@ -2116,8 +2223,7 @@ impl RocketMqBroker {
         let raw = match serde_json::to_vec(&ck) {
             Ok(v) => v,
             Err(e) => {
-                self.pop_checkpoints
-                    .insert(orig_ck.receipt_handle.clone(), orig_ck);
+                self.pop_checkpoints.insert(orig_ck);
                 return Err(BrokerError::Internal(e.to_string()));
             }
         };
@@ -2132,8 +2238,7 @@ impl RocketMqBroker {
                 value: raw,
             },
         ]) {
-            self.pop_checkpoints
-                .insert(orig_ck.receipt_handle.clone(), orig_ck);
+            self.pop_checkpoints.insert(orig_ck);
             return Err(e.into());
         }
         if let Some(ref mg) = ck.message_group {
@@ -2142,7 +2247,7 @@ impl RocketMqBroker {
                 new_handle.clone(),
             );
         }
-        self.pop_checkpoints.insert(new_handle.clone(), ck);
+        self.pop_checkpoints.insert(ck);
         Ok(new_handle)
     }
 
@@ -2158,13 +2263,13 @@ impl RocketMqBroker {
                 "forward_to_dlq requires non-empty group and topic".into(),
             ));
         }
-        let Some((_, ck)) = self.pop_checkpoints.remove(receipt_handle) else {
+        let Some(ck) = self.pop_checkpoints.remove(receipt_handle) else {
             return Err(BrokerError::InvalidReceiptHandle(format!(
                 "receipt handle not found: '{receipt_handle}'"
             )));
         };
         if ck.group != group || (ck.topic != topic && ck.source_topic != topic) {
-            self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
+            self.pop_checkpoints.insert(ck);
             return Err(BrokerError::InvalidReceiptHandle(
                 "receipt handle group/topic mismatch".into(),
             ));
@@ -2175,7 +2280,7 @@ impl RocketMqBroker {
         let orig = match self.read_message_at(ck.commit_log_offset, Some(ck.queue_offset)) {
             Ok(m) => m,
             Err(e) => {
-                self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
+                self.pop_checkpoints.insert(ck);
                 return Err(e);
             }
         };
@@ -2185,7 +2290,7 @@ impl RocketMqBroker {
         {
             Ok(r) => r,
             Err(e) => {
-                self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
+                self.pop_checkpoints.insert(ck);
                 return Err(e);
             }
         };
@@ -3208,7 +3313,7 @@ impl RocketMqBroker {
                         ck.receipt_handle.clone(),
                     );
                 }
-                self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
+                self.pop_checkpoints.insert(ck);
             }
         }
 
@@ -3663,18 +3768,10 @@ impl RocketMqBroker {
             }
 
             let now = now_millis();
-            let expired_handles: Vec<String> = self
-                .pop_checkpoints
-                .iter()
-                .filter(|e| e.value().expire_at_ms <= now)
-                .map(|e| e.key().clone())
-                .collect();
+            let expired_checkpoints = self.pop_checkpoints.take_expired(now);
 
-            for handle in expired_handles {
-                let Some((_, ck)) = self.pop_checkpoints.remove(&handle) else {
-                    continue;
-                };
-                let ck_key = format!("{KV_PREFIX_POP_CK}{handle}");
+            for ck in expired_checkpoints {
+                let ck_key = format!("{KV_PREFIX_POP_CK}{}", ck.receipt_handle);
                 let _ = self
                     .meta_kv
                     .delete(KvNamespace::RocketMqMeta, ck_key.as_bytes());
@@ -3803,7 +3900,7 @@ impl RocketMqBroker {
         let max_q = cfg.write_queue_nums.max(1) as i32;
         match requested {
             Some(qid) if qid >= 0 && qid < max_q => qid,
-            _ => (self.msg_put_total.load(Ordering::Relaxed) as i32).rem_euclid(max_q),
+            _ => (self.write_queue_rr.fetch_add(1, Ordering::Relaxed) % (max_q as u64)) as i32,
         }
     }
 
@@ -3964,7 +4061,7 @@ impl RocketMqBroker {
 enum CompiledFilter {
     All,
     SingleTag { tag: String, hash: i64 },
-    MultiTag(String),
+    MultiTag { tags: Vec<String>, hashes: Vec<i64> },
     Sql92(Sql92Expr),
 }
 
@@ -3981,7 +4078,28 @@ impl CompiledFilter {
                         hash: crate::message::java_string_hash_code(t) as i64,
                     })
                 } else {
-                    Ok(Self::MultiTag(t.to_string()))
+                    let mut tags = Vec::new();
+                    let mut hashes = Vec::new();
+                    for part in t.split("||") {
+                        let branch = part.trim();
+                        if branch == "*" {
+                            return Ok(Self::All);
+                        }
+                        if !branch.is_empty() && !tags.iter().any(|existing| existing == branch) {
+                            hashes.push(crate::message::java_string_hash_code(branch) as i64);
+                            tags.push(branch.to_string());
+                        }
+                    }
+                    if tags.is_empty() {
+                        Ok(Self::All)
+                    } else if tags.len() == 1 {
+                        Ok(Self::SingleTag {
+                            tag: tags.remove(0),
+                            hash: hashes[0],
+                        })
+                    } else {
+                        Ok(Self::MultiTag { tags, hashes })
+                    }
                 }
             }
             SubscriptionFilter::Sql92(expr) => {
@@ -3994,6 +4112,7 @@ impl CompiledFilter {
     fn fast_tag_hash_might_match(&self, tags_code: i64) -> bool {
         match self {
             Self::SingleTag { hash, .. } => *hash == tags_code,
+            Self::MultiTag { hashes, .. } => hashes.contains(&tags_code),
             _ => true,
         }
     }
@@ -4002,7 +4121,9 @@ impl CompiledFilter {
         match self {
             Self::All => true,
             Self::SingleTag { tag, .. } => msg.tags() == Some(tag.as_str()),
-            Self::MultiTag(expr) => match_tag_expression(expr, msg.tags()),
+            Self::MultiTag { tags, .. } => msg
+                .tags()
+                .is_some_and(|t| tags.iter().any(|cand| cand == t)),
             Self::Sql92(sql) => sql.evaluate(&msg.properties),
         }
     }
@@ -4112,4 +4233,74 @@ fn consume_queue_contains_offset(
         idx -= 1;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_ck(handle: &str, queue_offset: i64, expire_at_ms: u64) -> PopCheckPoint {
+        PopCheckPoint {
+            receipt_handle: handle.to_string(),
+            group: "g1".to_string(),
+            topic: "t1".to_string(),
+            source_topic: "t1".to_string(),
+            queue_id: 0,
+            queue_offset,
+            commit_log_offset: queue_offset * 100,
+            pop_time_ms: 1000,
+            invisible_time_ms: 5000,
+            expire_at_ms,
+            reconsume_times: 0,
+            msg_id: format!("m-{queue_offset}"),
+            message_group: None,
+            origin_queue_id: Some(0),
+        }
+    }
+
+    #[test]
+    fn pop_checkpoint_store_tracks_oldest_offset_and_expiry_indices() {
+        let store = PopCheckpointStore::default();
+        store.insert(sample_ck("h1", 5, 200));
+        store.insert(sample_ck("h2", 8, 100));
+        store.insert(sample_ck("h3", 12, 300));
+
+        assert!(!store.has_older_inflight("g1", "t1", 0, 5));
+        assert!(store.has_older_inflight("g1", "t1", 0, 8));
+        assert!(store.has_older_inflight("g1", "t1", 0, 12));
+
+        // Nothing due before 100.
+        assert!(store.take_expired(99).is_empty());
+
+        // Expire h2 (offset 8, expire 100) only.
+        let exp1 = store.take_expired(100);
+        assert_eq!(exp1.len(), 1);
+        assert_eq!(exp1[0].receipt_handle, "h2");
+        assert!(store.has_older_inflight("g1", "t1", 0, 12));
+
+        // Remove h1 (offset 5) -> no older inflight for offset 12.
+        assert!(store.remove("h1").is_some());
+        assert!(!store.has_older_inflight("g1", "t1", 0, 12));
+
+        // Expire remaining h3.
+        let exp2 = store.take_expired(300);
+        assert_eq!(exp2.len(), 1);
+        assert_eq!(exp2[0].receipt_handle, "h3");
+        assert!(store.take_expired(u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn compiled_filter_multi_tag_fast_hash_and_wildcard_collapse() {
+        let f = CompiledFilter::compile(&SubscriptionFilter::Tag("TagA || TagB".into())).unwrap();
+        let h_a = crate::message::java_string_hash_code("TagA") as i64;
+        let h_b = crate::message::java_string_hash_code("TagB") as i64;
+        let h_c = crate::message::java_string_hash_code("TagC") as i64;
+        assert!(f.fast_tag_hash_might_match(h_a));
+        assert!(f.fast_tag_hash_might_match(h_b));
+        assert!(!f.fast_tag_hash_might_match(h_c));
+
+        let wild = CompiledFilter::compile(&SubscriptionFilter::Tag("TagA || *".into())).unwrap();
+        assert!(matches!(wild, CompiledFilter::All));
+        assert!(wild.fast_tag_hash_might_match(h_c));
+    }
 }

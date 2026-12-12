@@ -255,7 +255,27 @@ pub fn select_random_binding<'a>(bindings: &[&'a BindingMeta]) -> Option<&'a Bin
     if bindings.is_empty() {
         return None;
     }
-    let idx = (Uuid::new_v4().as_u128() % (bindings.len() as u128)) as usize;
+    std::thread_local! {
+        // Thread-local xorshift64* seeded once per thread to avoid per-publish OS CSPRNG syscalls.
+        static FAST_RNG: std::cell::Cell<u64> = std::cell::Cell::new({
+            let seed = Uuid::new_v4().as_u128();
+            let mixed = (seed as u64) ^ ((seed >> 64) as u64);
+            if mixed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                mixed
+            }
+        });
+    }
+    let next = FAST_RNG.with(|cell| {
+        let mut x = cell.get();
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        cell.set(x);
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    });
+    let idx = (next as usize) % bindings.len();
     Some(bindings[idx])
 }
 

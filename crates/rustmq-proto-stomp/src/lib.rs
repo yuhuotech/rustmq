@@ -6,9 +6,9 @@ pub mod frame;
 pub mod server;
 
 pub use frame::{
-    MAX_BODY_BYTES, MAX_HEADER_SECTION_BYTES, MAX_HEADERS, StompCommand, StompFrame, StompPacket,
-    StompParseError, StompVersion, decode_header_value, encode_header_value, parse_frame,
-    parse_frame_with_version, serialize_frame,
+    MAX_BODY_BYTES, MAX_HEADER_SECTION_BYTES, MAX_HEADERS, StompCommand, StompFrame,
+    StompFrameDecoder, StompPacket, StompParseError, StompVersion, decode_header_value,
+    encode_header_value, parse_frame, parse_frame_with_version, serialize_frame,
 };
 pub use server::{
     DEFAULT_STOMP_PORT, STOMP_SERVER_HEADER, StompDestination, handle_stomp_stream,

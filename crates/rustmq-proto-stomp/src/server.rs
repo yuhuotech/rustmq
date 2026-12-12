@@ -18,7 +18,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::frame::{
-    StompCommand, StompFrame, StompPacket, StompVersion, parse_frame_with_version, serialize_frame,
+    StompCommand, StompFrame, StompFrameDecoder, StompPacket, StompVersion, serialize_frame,
 };
 
 /// Default STOMP TCP listen port matching the official RabbitMQ STOMP plugin.
@@ -1683,12 +1683,13 @@ where
 
     let mut last_sent = Instant::now();
     let mut last_recv = Instant::now();
+    let mut frame_decoder = StompFrameDecoder::default();
 
     // 2. Main session loop.
     loop {
         // First drain all complete frames/heartbeats already present in `read_buf`.
         loop {
-            match parse_frame_with_version(&mut read_buf, session.version) {
+            match frame_decoder.decode(&mut read_buf, session.version) {
                 Ok(Some(StompPacket::Heartbeat)) => {
                     last_recv = Instant::now();
                 }
@@ -1918,6 +1919,7 @@ async fn read_connect_frame<R: AsyncRead + Unpin>(
 ) -> std::result::Result<Option<StompFrame>, StompCommandError> {
     const MAX_PREAUTH_CONNECT_BYTES: usize = 64 * 1024;
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let mut connect_decoder = StompFrameDecoder::default();
     loop {
         if read_buf.len() > MAX_PREAUTH_CONNECT_BYTES {
             return Err(StompCommandError::new(
@@ -1926,7 +1928,7 @@ async fn read_connect_frame<R: AsyncRead + Unpin>(
                 None,
             ));
         }
-        match parse_frame_with_version(read_buf, StompVersion::V1_2) {
+        match connect_decoder.decode(read_buf, StompVersion::V1_2) {
             Ok(Some(StompPacket::Heartbeat)) => continue,
             Ok(Some(StompPacket::Frame(frame))) => return Ok(Some(frame)),
             Ok(None) => {}

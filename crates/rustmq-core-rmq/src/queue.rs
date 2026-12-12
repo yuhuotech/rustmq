@@ -168,9 +168,29 @@ pub struct PriorityMessageStore {
     buckets: BTreeMap<u8, VecDeque<QueueItem>>,
     len: usize,
     total_bytes: usize,
+    expiring_count: usize,
+    /// Sound lower bound on `expire_at_ms` across all items currently in the store.
+    /// Allows `drain_expired` to return in O(1) with zero allocations when nothing is due.
+    min_expire_at_ms: Option<u64>,
 }
 
 impl PriorityMessageStore {
+    fn record_push_expiry(&mut self, expire_at_ms: Option<u64>) {
+        if let Some(exp) = expire_at_ms {
+            self.expiring_count += 1;
+            self.min_expire_at_ms = Some(self.min_expire_at_ms.map_or(exp, |m| m.min(exp)));
+        }
+    }
+
+    fn record_pop_expiry(&mut self, expire_at_ms: Option<u64>) {
+        if expire_at_ms.is_some() {
+            self.expiring_count = self.expiring_count.saturating_sub(1);
+            if self.expiring_count == 0 {
+                self.min_expire_at_ms = None;
+            }
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -186,6 +206,7 @@ impl PriorityMessageStore {
     pub fn push_back(&mut self, item: QueueItem, max_priority: u8) {
         self.len += 1;
         self.total_bytes += item.storage.body_len();
+        self.record_push_expiry(item.expire_at_ms);
         if max_priority == 0 {
             self.fifo.push_back(item);
         } else {
@@ -197,6 +218,7 @@ impl PriorityMessageStore {
     pub fn push_front(&mut self, item: QueueItem, max_priority: u8) {
         self.len += 1;
         self.total_bytes += item.storage.body_len();
+        self.record_push_expiry(item.expire_at_ms);
         if max_priority == 0 {
             self.fifo.push_front(item);
         } else {
@@ -213,6 +235,7 @@ impl PriorityMessageStore {
         if let Some(item) = self.fifo.pop_front() {
             self.len -= 1;
             self.total_bytes = self.total_bytes.saturating_sub(item.storage.body_len());
+            self.record_pop_expiry(item.expire_at_ms);
             return Some(item);
         }
         let highest_prio = *self.buckets.keys().next_back()?;
@@ -226,6 +249,7 @@ impl PriorityMessageStore {
         }
         self.len -= 1;
         self.total_bytes = self.total_bytes.saturating_sub(item.storage.body_len());
+        self.record_pop_expiry(item.expire_at_ms);
         Some(item)
     }
 
@@ -254,12 +278,22 @@ impl PriorityMessageStore {
         }
         self.len -= 1;
         self.total_bytes = self.total_bytes.saturating_sub(item.storage.body_len());
+        self.record_pop_expiry(item.expire_at_ms);
         Some(item)
     }
 
     /// Drain all messages whose `expire_at_ms <= now_ms`.
     pub fn drain_expired(&mut self, now_ms: u64) -> Vec<QueueItem> {
+        if self.expiring_count == 0
+            || self.min_expire_at_ms.is_some_and(|min_exp| min_exp > now_ms)
+        {
+            return Vec::new();
+        }
+
         let mut expired = Vec::new();
+        let mut remaining_expiring = 0usize;
+        let mut next_min_expire: Option<u64> = None;
+
         if !self.fifo.is_empty() {
             let mut kept = VecDeque::with_capacity(self.fifo.len());
             while let Some(item) = self.fifo.pop_front() {
@@ -268,6 +302,10 @@ impl PriorityMessageStore {
                     self.total_bytes = self.total_bytes.saturating_sub(item.storage.body_len());
                     expired.push(item);
                 } else {
+                    if let Some(exp) = item.expire_at_ms {
+                        remaining_expiring += 1;
+                        next_min_expire = Some(next_min_expire.map_or(exp, |m| m.min(exp)));
+                    }
                     kept.push_back(item);
                 }
             }
@@ -284,6 +322,10 @@ impl PriorityMessageStore {
                             self.total_bytes.saturating_sub(item.storage.body_len());
                         expired.push(item);
                     } else {
+                        if let Some(exp) = item.expire_at_ms {
+                            remaining_expiring += 1;
+                            next_min_expire = Some(next_min_expire.map_or(exp, |m| m.min(exp)));
+                        }
                         kept.push_back(item);
                     }
                 }
@@ -296,6 +338,8 @@ impl PriorityMessageStore {
                 self.buckets.remove(&k);
             }
         }
+        self.expiring_count = remaining_expiring;
+        self.min_expire_at_ms = next_min_expire;
         expired
     }
 
@@ -304,6 +348,8 @@ impl PriorityMessageStore {
         while let Some(item) = self.pop_front() {
             all.push(item);
         }
+        self.expiring_count = 0;
+        self.min_expire_at_ms = None;
         all
     }
 
@@ -338,6 +384,7 @@ impl PriorityMessageStore {
             let item = self.fifo.remove(pos)?;
             self.len -= 1;
             self.total_bytes = self.total_bytes.saturating_sub(item.storage.body_len());
+            self.record_pop_expiry(item.expire_at_ms);
             return Some(item);
         }
 
@@ -355,6 +402,7 @@ impl PriorityMessageStore {
         }
         self.len -= 1;
         self.total_bytes = self.total_bytes.saturating_sub(item.storage.body_len());
+        self.record_pop_expiry(item.expire_at_ms);
         Some(item)
     }
 }
@@ -596,5 +644,48 @@ mod tests {
         let got = store.pop_first_matching(|it| it.origin_connection_id != Some(10));
         assert_eq!(got.map(|it| it.msg_id), Some(2));
         assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn priority_store_drain_expired_tracks_min_expiry_across_pushes_and_pops() {
+        use std::sync::Arc;
+
+        use bytes::Bytes;
+
+        use super::{InMemoryPayload, MessageStorage, PriorityMessageStore, QueueItem};
+
+        let mut store = PriorityMessageStore::default();
+        let make_item = |id: u64, exp: Option<u64>| QueueItem {
+            msg_id: id,
+            exchange: String::new(),
+            routing_key: "rk".into(),
+            priority: 1,
+            redelivered: false,
+            delivery_count: 0,
+            origin_connection_id: None,
+            enqueue_ts_ms: 0,
+            expire_at_ms: exp,
+            persisted_in_kv: false,
+            storage: MessageStorage::Memory(Arc::new(InMemoryPayload {
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"x"),
+            })),
+        };
+        store.push_back(make_item(1, None), 0);
+        assert!(store.drain_expired(u64::MAX).is_empty());
+
+        store.push_back(make_item(2, Some(100)), 0);
+        store.push_back(make_item(3, Some(200)), 5);
+        assert!(store.drain_expired(99).is_empty());
+
+        // Pop item 2 (min expiry 100); remaining item 3 still expires cleanly at 200.
+        assert_eq!(store.pop_front().map(|i| i.msg_id), Some(1));
+        assert_eq!(store.pop_front().map(|i| i.msg_id), Some(2));
+        assert!(store.drain_expired(150).is_empty());
+        let expired = store.drain_expired(200);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].msg_id, 3);
+        assert!(store.is_empty());
+        assert!(store.drain_expired(300).is_empty());
     }
 }
