@@ -91,7 +91,7 @@ impl TestAmqp10Client {
         match SaslPerformative::decode(&mechs_frame.body).unwrap() {
             SaslPerformative::Mechanisms { mechanisms } => {
                 assert!(mechanisms.contains(&"PLAIN".to_owned()));
-                assert!(mechanisms.contains(&"ANONYMOUS".to_owned()));
+                assert!(!mechanisms.contains(&"ANONYMOUS".to_owned()));
             }
             other => panic!("expected SaslMechanisms, got {other:?}"),
         }
@@ -1280,7 +1280,7 @@ async fn live_tcp_multiframe_transfer_vhost_sasl_and_requeue_on_close() {
         );
     }
 
-    // 2) SASL ANONYMOUS login succeeds with default user
+    // 2) SASL ANONYMOUS login is rejected (authentication required)
     {
         let mut s = TcpStream::connect(addr).await.unwrap();
         s.write_all(&AMQP10_SASL_HEADER).await.unwrap();
@@ -1306,7 +1306,7 @@ async fn live_tcp_multiframe_transfer_vhost_sasl_and_requeue_on_close() {
         assert_eq!(
             SaslPerformative::decode(&out.body).unwrap(),
             SaslPerformative::Outcome {
-                code: SaslCode::Ok,
+                code: SaslCode::Auth,
                 additional_data: None,
             }
         );
@@ -1535,11 +1535,38 @@ async fn live_tcp_multiplexed_stream_anonymous_relay_drain_errors_and_range_disp
             .unwrap();
     });
 
-    // Connect directly with AMQP10_HEADER (no SASL layer -> uses default guest user)
+    // Connect via SASL PLAIN on the multiplexed AMQP 1.0 stream handler
     let mut raw = TcpStream::connect(addr).await.unwrap();
     raw.set_nodelay(true).unwrap();
-    raw.write_all(&AMQP10_HEADER).await.unwrap();
+    raw.write_all(&AMQP10_SASL_HEADER).await.unwrap();
     let mut hdr = [0u8; 8];
+    raw.read_exact(&mut hdr).await.unwrap();
+    assert_eq!(hdr, AMQP10_SASL_HEADER);
+    let _mechs = read_frame(&mut raw, 131_072).await.unwrap().unwrap();
+    let init = SaslPerformative::Init {
+        mechanism: "PLAIN".into(),
+        initial_response: Some(Bytes::from_static(b"\0guest\0guest")),
+        hostname: None,
+    };
+    write_frame(
+        &mut raw,
+        &Amqp10Frame {
+            frame_type: FRAME_TYPE_SASL,
+            channel: 0,
+            body: init.encode().unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let out = read_frame(&mut raw, 131_072).await.unwrap().unwrap();
+    assert_eq!(
+        SaslPerformative::decode(&out.body).unwrap(),
+        SaslPerformative::Outcome {
+            code: SaslCode::Ok,
+            additional_data: None,
+        }
+    );
+    raw.write_all(&AMQP10_HEADER).await.unwrap();
     raw.read_exact(&mut hdr).await.unwrap();
     assert_eq!(hdr, AMQP10_HEADER);
 
@@ -1798,4 +1825,72 @@ async fn live_tcp_multiplexed_stream_anonymous_relay_drain_errors_and_range_disp
             .messages_unacknowledged,
         0
     );
+}
+
+#[tokio::test]
+async fn unauthenticated_amqp10_header_and_sasl_anonymous_are_rejected() {
+    let dir = tempdir().unwrap();
+    let (addr, broker, storage, shutdown_tx, server_task) = start_test_broker(dir.path()).await;
+
+    // 1) Bare AMQP 1.0 header without SASL must be rejected with AMQP10_SASL_HEADER per ISO 19464 §5.3.1.
+    {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(&AMQP10_HEADER).await.unwrap();
+        let mut hdr = [0u8; 8];
+        s.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(
+            hdr, AMQP10_SASL_HEADER,
+            "server must reply with AMQP10_SASL_HEADER when rejecting unauthenticated bare AMQP 1.0 header"
+        );
+        let mut eof = [0u8; 1];
+        assert_eq!(s.read(&mut eof).await.unwrap(), 0);
+    }
+
+    // 2) SASL ANONYMOUS must NOT be advertised and must be rejected with SaslCode::Auth.
+    {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(&AMQP10_SASL_HEADER).await.unwrap();
+        let mut hdr = [0u8; 8];
+        s.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr, AMQP10_SASL_HEADER);
+        let mechs_frame = read_frame(&mut s, 65_536).await.unwrap().unwrap();
+        match SaslPerformative::decode(&mechs_frame.body).unwrap() {
+            SaslPerformative::Mechanisms { mechanisms } => {
+                assert!(
+                    !mechanisms.contains(&"ANONYMOUS".to_owned()),
+                    "AMQP 1.0 must not advertise ANONYMOUS: {mechanisms:?}"
+                );
+            }
+            other => panic!("expected SaslMechanisms, got {other:?}"),
+        }
+
+        let anon_init = SaslPerformative::Init {
+            mechanism: "ANONYMOUS".into(),
+            initial_response: None,
+            hostname: None,
+        };
+        write_frame(
+            &mut s,
+            &Amqp10Frame {
+                frame_type: FRAME_TYPE_SASL,
+                channel: 0,
+                body: anon_init.encode().unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        let out = read_frame(&mut s, 65_536).await.unwrap().unwrap();
+        assert_eq!(
+            SaslPerformative::decode(&out.body).unwrap(),
+            SaslPerformative::Outcome {
+                code: SaslCode::Auth,
+                additional_data: None,
+            }
+        );
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
 }

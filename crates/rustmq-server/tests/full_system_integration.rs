@@ -215,10 +215,12 @@ async fn standalone_all_protocols_live_simultaneously_and_recover_across_restart
     // Stream 5552, MQTT 1883, STOMP 61613).
     {
         let mut s10 = TcpStream::connect(addrs.amqp.unwrap()).await.unwrap();
-        s10.write_all(&rustmq_proto_amqp10::AMQP10_HEADER).await.unwrap();
+        s10.write_all(&rustmq_proto_amqp10::AMQP10_SASL_HEADER)
+            .await
+            .unwrap();
         let mut hdr = [0u8; 8];
         s10.read_exact(&mut hdr).await.unwrap();
-        assert_eq!(hdr, rustmq_proto_amqp10::AMQP10_HEADER);
+        assert_eq!(hdr, rustmq_proto_amqp10::AMQP10_SASL_HEADER);
     }
     assert!(TcpStream::connect(addrs.rabbitmq_stream.unwrap()).await.is_ok());
     assert!(TcpStream::connect(addrs.mqtt.unwrap()).await.is_ok());

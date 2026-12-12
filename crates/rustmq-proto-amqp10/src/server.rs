@@ -379,7 +379,7 @@ where
     let (authenticated_user, sasl_hostname) = if first_8_bytes == AMQP10_SASL_HEADER {
         writer.write_all(&AMQP10_SASL_HEADER).await?;
         let mechs = SaslPerformative::Mechanisms {
-            mechanisms: vec!["PLAIN".into(), "ANONYMOUS".into()],
+            mechanisms: vec!["PLAIN".into()],
         };
         let mechs_frame = Amqp10Frame {
             frame_type: FRAME_TYPE_SASL,
@@ -453,12 +453,12 @@ where
         writer.flush().await?;
         (Some(user), hostname)
     } else if first_8_bytes == AMQP10_HEADER {
-        writer.write_all(&AMQP10_HEADER).await?;
+        // ISO/IEC 19464 §5.3.1: when SASL is required, reply with the SASL protocol header and close.
+        writer.write_all(&AMQP10_SASL_HEADER).await?;
         writer.flush().await?;
-        let default_user = broker
-            .authenticate(&broker.config().default_user, &broker.config().default_pass)
-            .map(|u| u.name);
-        (default_user, None)
+        return Err(RustMqError::Protocol(
+            "AMQP 1.0 connection rejected: SASL authentication required".into(),
+        ));
     } else {
         writer.write_all(&AMQP10_HEADER).await?;
         writer.flush().await?;
@@ -805,17 +805,18 @@ fn authenticate_sasl(
     match mechanism {
         "PLAIN" => {
             let raw = initial_response?;
-            let mut parts = raw.splitn(3, |&b| b == 0);
-            let _authzid = parts.next()?;
-            let user_bytes = parts.next()?;
-            let pass_bytes = parts.next()?;
+            let parts: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
+            let [authzid_bytes, user_bytes, pass_bytes] = parts.as_slice() else {
+                return None;
+            };
+            let authzid = std::str::from_utf8(authzid_bytes).ok()?;
             let user = std::str::from_utf8(user_bytes).ok()?;
             let pass = std::str::from_utf8(pass_bytes).ok()?;
+            if !authzid.is_empty() && authzid != user {
+                return None;
+            }
             broker.authenticate(user, pass).map(|u| u.name)
         }
-        "ANONYMOUS" => broker
-            .authenticate(&broker.config().default_user, &broker.config().default_pass)
-            .map(|u| u.name),
         _ => None,
     }
 }

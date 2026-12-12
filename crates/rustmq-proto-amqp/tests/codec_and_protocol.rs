@@ -433,11 +433,9 @@ async fn tcp_protocol_header_auth_routing_and_multiframe_body() {
         ));
     }
 
-    // 3. AMQPLAIN and EXTERNAL auth both succeed!
+    // 3. AMQPLAIN auth succeeds (EXTERNAL is restricted to mTLS connections with mapped client certs).
     let mut c_amqplain = RawAmqpClient::connect(addr, "guest", "guest", "/", "AMQPLAIN", 4096, 60).await;
-    let mut c_ext = RawAmqpClient::connect(addr, "", "", "/", "EXTERNAL", 131_072, 60).await;
     c_amqplain.open_channel(1).await;
-    c_ext.open_channel(1).await;
 
     // 4. Test Topic, Fanout, Headers, E2E bindings, Mandatory Basic.Return, and 20KiB multi-frame body!
     c_amqplain
@@ -687,7 +685,6 @@ async fn tcp_protocol_header_auth_routing_and_multiframe_body() {
         .await;
     assert_eq!(c_amqplain.next_method().await, (0, AmqpMethod::ConnectionCloseOk));
 
-    drop(c_ext);
     let _ = shutdown_tx.send(true);
     let _ = handle.await;
     broker.shutdown().await.unwrap();
@@ -1005,6 +1002,53 @@ async fn tcp_tx_confirms_dlx_disconnect_requeue_blocked_and_heartbeat() {
         .await;
         assert!(closed_res.is_ok(), "server must disconnect silent client after heartbeat timeout");
     }
+
+    let _ = shutdown_tx.send(true);
+    let _ = handle.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sasl_external_without_client_cert_is_rejected() {
+    let dir = tempdir().unwrap();
+    let (addr, broker, storage, shutdown_tx, handle) = spawn_test_amqp_server(dir.path(), 60).await;
+
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(&AMQP_PROTOCOL_HEADER).await.unwrap();
+    let start_f = read_frame(&mut s, 131_072).await.unwrap();
+    match AmqpMethod::decode(&start_f.payload).unwrap() {
+        AmqpMethod::ConnectionStart { mechanisms, .. } => {
+            assert!(
+                !mechanisms.split_whitespace().any(|m| m == "EXTERNAL"),
+                "plaintext listener must not advertise EXTERNAL SASL: {mechanisms}"
+            );
+        }
+        other => panic!("expected ConnectionStart, got {other:?}"),
+    }
+
+    let mut caps = FieldTable::new();
+    caps.insert("authentication_failure_close".into(), FieldValue::Bool(true));
+    let mut client_props = FieldTable::new();
+    client_props.insert("capabilities".into(), FieldValue::FieldTable(caps));
+    let start_ok = AmqpMethod::ConnectionStartOk {
+        client_properties: client_props,
+        mechanism: "EXTERNAL".into(),
+        response: Vec::new(),
+        locale: "en_US".into(),
+    };
+    write_frame(&mut s, &RawFrame::method(0, start_ok.encode()))
+        .await
+        .unwrap();
+    s.flush().await.unwrap();
+    let close = read_frame(&mut s, 131_072).await.unwrap();
+    assert!(matches!(
+        AmqpMethod::decode(&close.payload).unwrap(),
+        AmqpMethod::ConnectionClose {
+            reply_code: reply_code::ACCESS_REFUSED,
+            ..
+        }
+    ));
 
     let _ = shutdown_tx.send(true);
     let _ = handle.await;

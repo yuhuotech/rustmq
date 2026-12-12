@@ -1386,10 +1386,10 @@ impl RabbitMqBroker {
             hash_password(pw)
         } else if let Some(h) = password_hash {
             h.to_owned()
-        } else if let Some(h) = existing_hash {
-            h
         } else {
-            hash_password("")
+            // Preserve existing hash on metadata-only update; new passwordless accounts
+            // store an empty hash that verify_password always rejects.
+            existing_hash.unwrap_or_default()
         };
         let meta = UserMeta {
             name: name.to_owned(),
@@ -3855,6 +3855,7 @@ impl RabbitMqBroker {
                     40,
                 )?;
             }
+            validate_published_user_id(&state, &user, &req.properties)?;
 
             // Re-borrow channel mutably after validation.
             let ch = state
@@ -3944,6 +3945,7 @@ impl RabbitMqBroker {
                     40,
                 )?;
             }
+            validate_published_user_id(&state, user, &req.properties)?;
         }
         self.publish_internal(Some(user), vhost, req, false, true, None)
             .await
@@ -6192,6 +6194,32 @@ fn queue_stats_snapshot(q: &QueueRuntime, stream_info: Option<&StreamInfo>) -> Q
         messages_redelivered: q.messages_redelivered,
         messages_get: q.messages_get,
     }
+}
+
+fn validate_published_user_id(
+    state: &BrokerState,
+    user: &str,
+    props: &BasicProperties,
+) -> RmqResult<()> {
+    if let Some(ref uid) = props.user_id
+        && !uid.is_empty()
+        && uid != user
+    {
+        let is_impersonator = state
+            .users
+            .get(user)
+            .is_some_and(|u| u.tags.iter().any(|t| t == "impersonator"));
+        if !is_impersonator {
+            return Err(AmqpError::precondition_failed(
+                60,
+                40,
+                format!(
+                    "PRECONDITION_FAILED - user_id property set to '{uid}' but authenticated user was '{user}'"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn flush_events(events: Vec<OutboundEvent>) {

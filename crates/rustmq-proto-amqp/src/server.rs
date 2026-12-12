@@ -213,11 +213,16 @@ where
     }
 
     // 2. Send Connection.Start advertising full RabbitMQ capabilities.
+    let mechanisms = if peer_cert_id.is_some() {
+        "PLAIN AMQPLAIN EXTERNAL"
+    } else {
+        "PLAIN AMQPLAIN"
+    };
     let start_method = AmqpMethod::ConnectionStart {
         version_major: 0,
         version_minor: 9,
         server_properties: build_server_properties(&broker),
-        mechanisms: "PLAIN AMQPLAIN EXTERNAL".into(),
+        mechanisms: mechanisms.into(),
         locales: "en_US".into(),
     };
     send_method_and_flush(&mut stream, 0, &start_method).await?;
@@ -1515,15 +1520,19 @@ fn authenticate_sasl(
 ) -> Option<String> {
     match mechanism {
         "PLAIN" => {
-            // SASL PLAIN format: [authzid]\0authcid\0passwd
+            // SASL PLAIN format (RFC 4616): [authzid]\0authcid\0passwd
             let parts: Vec<&[u8]> = response.split(|&b| b == 0).collect();
-            let (user_bytes, pass_bytes) = match parts.as_slice() {
-                [_, u, p] => (*u, *p),
-                [u, p] => (*u, *p),
+            let (authzid_bytes, user_bytes, pass_bytes) = match parts.as_slice() {
+                [z, u, p] => (*z, *u, *p),
+                [u, p] => (&[][..], *u, *p),
                 _ => return None,
             };
+            let authzid = std::str::from_utf8(authzid_bytes).ok()?;
             let user = std::str::from_utf8(user_bytes).ok()?;
             let pass = std::str::from_utf8(pass_bytes).ok()?;
+            if !authzid.is_empty() && authzid != user {
+                return None;
+            }
             broker.authenticate(user, pass).map(|u| u.name)
         }
         "AMQPLAIN" => {
@@ -1539,13 +1548,9 @@ fn authenticate_sasl(
             broker.authenticate(user, pass).map(|u| u.name)
         }
         "EXTERNAL" => {
-            if let Some(cert_id) = peer_cert_id
-                && let Some(u) = broker.get_user(cert_id)
-            {
-                return Some(u.name);
-            }
-            let default_user = &broker.config().default_user;
-            broker.get_user(default_user).map(|u| u.name)
+            // Only permit SASL EXTERNAL when mTLS presented a verified peer certificate mapped to a broker user.
+            let cert_id = peer_cert_id?;
+            broker.get_user(cert_id).map(|u| u.name)
         }
         _ => None,
     }

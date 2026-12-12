@@ -867,3 +867,107 @@ async fn e2e_cycle_detection_alternate_exchange_cc_bcc_and_replication() {
     storage_a.shutdown().await.unwrap();
     storage_b.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn passwordless_user_cannot_login_with_empty_password_and_user_id_spoofing_is_rejected() {
+    let dir = tempdir().unwrap();
+    let (storage, broker) = open_test_broker(dir.path());
+
+    // Creating a passwordless user (for cert/JWT) must NOT create a usable empty-password account.
+    broker
+        .put_user("cert-only", None, None, vec!["administrator".into()])
+        .unwrap();
+    assert!(
+        broker.authenticate("cert-only", "").is_none(),
+        "passwordless user must not authenticate with empty password"
+    );
+
+    // Non-impersonator user must not spoof another user's user_id on publish.
+    broker
+        .put_user("alice", Some("alice-pass"), None, vec![])
+        .unwrap();
+    broker
+        .set_permission(PermissionMeta {
+            user: "alice".into(),
+            vhost: "/".into(),
+            configure: ".*".into(),
+            write: ".*".into(),
+            read: ".*".into(),
+        })
+        .unwrap();
+
+    let (conn, ch, _rx) = register_and_open_channel(&broker, "/", "alice");
+    broker
+        .declare_queue(
+            Some(conn),
+            Some("alice"),
+            "/",
+            "spoof-q",
+            QueueDeclareOptions::default(),
+        )
+        .unwrap();
+
+    let err = broker
+        .basic_publish(
+            conn,
+            ch,
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "spoof-q".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties {
+                    user_id: Some("guest".into()),
+                    ..Default::default()
+                },
+                body: Bytes::from_static(b"forged"),
+            },
+        )
+        .await
+        .expect_err("spoofed user_id must be rejected on basic_publish");
+    assert_eq!(err.code, reply_code::PRECONDITION_FAILED);
+
+    let mgmt_err = broker
+        .management_publish(
+            "alice",
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "spoof-q".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties {
+                    user_id: Some("guest".into()),
+                    ..Default::default()
+                },
+                body: Bytes::from_static(b"forged-mgmt"),
+            },
+        )
+        .await
+        .expect_err("spoofed user_id must be rejected on management_publish");
+    assert_eq!(mgmt_err.code, reply_code::PRECONDITION_FAILED);
+
+    // Matching user_id succeeds.
+    broker
+        .basic_publish(
+            conn,
+            ch,
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "spoof-q".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties {
+                    user_id: Some("alice".into()),
+                    ..Default::default()
+                },
+                body: Bytes::from_static(b"authentic"),
+            },
+        )
+        .await
+        .unwrap();
+
+    broker.close_connection(conn);
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
