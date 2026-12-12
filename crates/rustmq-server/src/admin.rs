@@ -69,6 +69,8 @@ struct CreateTopicBody {
     write_queue_nums: u32,
 }
 
+const MAX_ADMIN_TOPIC_QUEUES: u32 = 1024;
+
 fn default_queues() -> u32 {
     4
 }
@@ -105,13 +107,26 @@ async fn healthz() -> Json<HealthResponse> {
     Json(HealthResponse { status: "ok" })
 }
 
-async fn readyz(State(state): State<AdminState>) -> Json<ReadyResponse> {
-    Json(ReadyResponse {
-        status: "ready",
-        node_id: state.config.node.node_id,
-        mode: state.config.cluster.mode,
-        metadata_leader_id: state.cluster.metadata_leader_id(),
-    })
+async fn readyz(State(state): State<AdminState>) -> impl IntoResponse {
+    let leader_id = state.cluster.metadata_leader_id();
+    let is_ready = match state.config.cluster.mode {
+        ClusterMode::Standalone => true,
+        ClusterMode::Cluster => leader_id.is_some(),
+    };
+    let (code, status) = if is_ready {
+        (StatusCode::OK, "ready")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "not_ready")
+    };
+    (
+        code,
+        Json(ReadyResponse {
+            status,
+            node_id: state.config.node.node_id,
+            mode: state.config.cluster.mode,
+            metadata_leader_id: leader_id,
+        }),
+    )
 }
 
 async fn node_info(State(state): State<AdminState>) -> Json<NodeInfoResponse> {
@@ -204,6 +219,26 @@ async fn create_rocket_topic(
     let Some(b) = &state.rocketmq else {
         return (StatusCode::NOT_FOUND, "rocketmq disabled").into_response();
     };
+    if body.topic_name.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "topic_name cannot be empty"})),
+        )
+            .into_response();
+    }
+    if !(1..=MAX_ADMIN_TOPIC_QUEUES).contains(&body.read_queue_nums)
+        || !(1..=MAX_ADMIN_TOPIC_QUEUES).contains(&body.write_queue_nums)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "read_queue_nums and write_queue_nums must be in 1..={MAX_ADMIN_TOPIC_QUEUES}"
+                )
+            })),
+        )
+            .into_response();
+    }
     let cfg = TopicConfig::new(body.topic_name, body.read_queue_nums, body.write_queue_nums);
     match b.upsert_topic(cfg) {
         Ok(()) => (StatusCode::CREATED, Json(serde_json::json!({"status": "created"}))).into_response(),
@@ -292,4 +327,114 @@ async fn metrics_handler(State(state): State<AdminState>) -> impl IntoResponse {
     }
 
     (StatusCode::OK, handle.render())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::response::IntoResponse;
+    use rustmq_config::{PeerConfig, RustMqConfig};
+    use rustmq_storage::StorageHub;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn readyz_returns_503_without_cluster_leader_and_create_topic_validates_queue_bounds() {
+        let dir = tempdir().unwrap();
+        let mut cfg = RustMqConfig::default();
+        cfg.node.node_id = 1;
+        cfg.node.data_dir = dir.path().to_path_buf();
+        cfg.cluster.mode = ClusterMode::Cluster;
+        cfg.cluster.raft_listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.cluster.default_replication_factor = 2;
+        cfg.cluster.data_shard_count = 1;
+        // 3-node cluster with unreachable peers 2 & 3 -> cannot elect leader!
+        cfg.cluster.peers = vec![
+            PeerConfig {
+                id: 1,
+                addr: "127.0.0.1:19911".parse().unwrap(),
+            },
+            PeerConfig {
+                id: 2,
+                addr: "127.0.0.1:19912".parse().unwrap(),
+            },
+            PeerConfig {
+                id: 3,
+                addr: "127.0.0.1:19913".parse().unwrap(),
+            },
+        ];
+
+        let cfg = Arc::new(cfg);
+        let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+        let cluster = ClusterNode::start(&cfg, storage.meta_kv()).await.unwrap();
+        let rocket = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+        let state = AdminState {
+            config: Arc::clone(&cfg),
+            storage: Arc::clone(&storage),
+            cluster: Arc::clone(&cluster),
+            rabbitmq: None,
+            rocketmq: Some(Arc::clone(&rocket)),
+            bound_addrs: BoundAddresses {
+                admin: "127.0.0.1:0".parse().unwrap(),
+                raft: cluster.local_raft_addr(),
+                amqp: None,
+                amqps: None,
+                rabbitmq_management: None,
+                rabbitmq_stream: None,
+                mqtt: None,
+                stomp: None,
+                rocketmq_namesrv: None,
+                rocketmq_broker: None,
+                rocketmq_vip: None,
+                rocketmq_grpc: None,
+            },
+            resources: Arc::new(RwLock::new(ResourcePressureSnapshot {
+                disk_usage_ratio: None,
+                disk_watermark: 0.85,
+                process_rss_bytes: None,
+                max_memory_bytes: cfg.node.max_memory_bytes.as_u64(),
+                backpressure_active: false,
+                reason: String::new(),
+            })),
+            prometheus: None,
+        };
+
+        // 1) Cluster with no metadata leader must return 503 Service Unavailable on /readyz.
+        assert!(state.cluster.metadata_leader_id().is_none());
+        let ready_resp = readyz(State(state.clone())).await.into_response();
+        assert_eq!(
+            ready_resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "/readyz must return 503 when cluster has no metadata leader"
+        );
+
+        // 2) create_rocket_topic must reject 0 or >1024 queue counts with 400 Bad Request.
+        let bad_zero = create_rocket_topic(
+            State(state.clone()),
+            Json(CreateTopicBody {
+                topic_name: "bad-zero".into(),
+                read_queue_nums: 0,
+                write_queue_nums: 4,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(bad_zero.status(), StatusCode::BAD_REQUEST);
+
+        let bad_huge = create_rocket_topic(
+            State(state.clone()),
+            Json(CreateTopicBody {
+                topic_name: "bad-huge".into(),
+                read_queue_nums: 4,
+                write_queue_nums: 4096,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(bad_huge.status(), StatusCode::BAD_REQUEST);
+
+        cluster.transfer_leadership_and_shutdown().await.unwrap();
+        rocket.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
+    }
 }
