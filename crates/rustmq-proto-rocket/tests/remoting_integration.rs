@@ -1901,3 +1901,65 @@ async fn namesrv_hides_tbw102_when_auto_create_topic_disabled() {
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn query_consume_time_span_enforces_group_acl_permission() {
+    use rustmq_core_rocket::TopicConfig;
+
+    let dir = tempdir().unwrap();
+    let mut cfg = make_cfg(dir.path());
+    cfg.rocketmq.acl_enabled = true;
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    broker
+        .upsert_acl_account(AclCredential {
+            access_key: "topic-sub-only".into(),
+            secret_key: "topic-sub-sk".into(),
+            admin: false,
+            default_topic_perm: "DENY".into(),
+            default_group_perm: "DENY".into(),
+            topic_perms: std::collections::BTreeMap::from([(
+                "shared.events".into(),
+                "SUB".into(),
+            )]),
+            group_perms: std::collections::BTreeMap::new(),
+        })
+        .unwrap();
+    broker
+        .upsert_topic(TopicConfig::new("shared.events", 1, 1))
+        .unwrap();
+
+    let br_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let br_addr = br_listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let br_task = tokio::spawn(start_broker_remoting(
+        br_listener,
+        Arc::clone(&broker),
+        shutdown_rx,
+    ));
+
+    let mut br = TcpStream::connect(br_addr).await.unwrap();
+    let mut cmd = RemotingCommand::new_request(
+        request_code::QUERY_CONSUME_TIME_SPAN,
+        1,
+        SerializeType::Json,
+    )
+    .with_ext("topic", "shared.events")
+    .with_ext("group", "billing-group");
+    cmd.ext_fields
+        .insert(ACL_ACCESS_KEY.into(), "topic-sub-only".into());
+    let sig = compute_signature("topic-sub-sk", &cmd.ext_fields, &cmd.body);
+    cmd.ext_fields.insert(ACL_SIGNATURE.into(), sig);
+    let resp = rpc(&mut br, &cmd).await;
+    assert_eq!(
+        resp.code,
+        response_code::NO_PERMISSION,
+        "QUERY_CONSUME_TIME_SPAN must require SUB permission on group, not only topic"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = br_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

@@ -985,21 +985,65 @@ impl MessagingService for RocketMqGrpcService {
             .as_ref()
             .filter(|g| !g.name.is_empty())
             .map(|g| self.broker.qualify_resource(&g.resource_namespace, &g.name));
-        let auth_res = match group.as_deref() {
-            Some(g) => self
-                .authorize_grpc(&metadata, None, Some(g), false, true)
-                .or_else(|_| self.authorize_grpc(&metadata, None, Some(g), true, false)),
-            None => self.authorize_grpc(&metadata, None, None, false, false),
+
+        let (prod_group, cons_group) = if self.broker.acl_enabled() {
+            let (ak, dt, sig) = match Self::extract_grpc_acl_creds(&metadata) {
+                Ok(c) => c,
+                Err(e) => {
+                    return Ok(Response::new(NotifyClientTerminationResponse {
+                        status: Some(broker_err_to_status(e)),
+                    }));
+                }
+            };
+            let cred = match self.broker.authenticate_grpc_acl_cred(&ak, &dt, &sig) {
+                Ok(c) => c,
+                Err(e) => {
+                    return Ok(Response::new(NotifyClientTerminationResponse {
+                        status: Some(broker_err_to_status(e)),
+                    }));
+                }
+            };
+            match group.as_deref() {
+                None => {
+                    if !cred.admin {
+                        return Ok(Response::new(NotifyClientTerminationResponse {
+                            status: Some(status(
+                                Code::Forbidden,
+                                format!(
+                                    "ACL access_key '{}' requires group on NotifyClientTermination",
+                                    cred.access_key
+                                ),
+                            )),
+                        }));
+                    }
+                    (None, None)
+                }
+                Some(g) => {
+                    let has_pub = cred.check_permissions(None, Some(g), true, false).is_ok();
+                    let has_sub = cred.check_permissions(None, Some(g), false, true).is_ok();
+                    if !has_pub && !has_sub {
+                        return Ok(Response::new(NotifyClientTerminationResponse {
+                            status: Some(status(
+                                Code::Forbidden,
+                                format!(
+                                    "ACL access_key '{}' has neither PUB nor SUB permission on group '{g}'",
+                                    cred.access_key
+                                ),
+                            )),
+                        }));
+                    }
+                    (has_pub.then_some(g), has_sub.then_some(g))
+                }
+            }
+        } else {
+            (group.as_deref(), group.as_deref())
         };
-        if let Err(st) = auth_res {
-            return Ok(Response::new(NotifyClientTerminationResponse {
-                status: Some(st),
-            }));
-        }
+
         self.broker
-            .unregister_client(&client_id, group.as_deref(), group.as_deref());
-        if let Some(ref g) = group
+            .unregister_client(&client_id, prod_group, cons_group);
+        if let Some(g) = cons_group
             && self.broker.consumer_ids_by_group(g).is_empty()
+            && self.broker.get_subscription_group(g).is_none()
         {
             self.fifo_groups.remove(g);
         }

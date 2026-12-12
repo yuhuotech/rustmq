@@ -2076,3 +2076,131 @@ async fn grpc_query_assignment_enforces_auto_create_group_and_asymmetric_queue_p
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn grpc_notify_client_termination_blocks_non_admin_wildcard_and_pub_only_consumer_eviction() {
+    use std::collections::BTreeMap;
+
+    use rustmq_core_rocket::acl::compute_grpc_v2_authorization;
+    use rustmq_core_rocket::{AclCredential, ClientHeartbeat, ConsumerGroupHeartbeat};
+    use tonic::metadata::MetadataValue;
+
+    fn signed_req<T>(body: T, ak: &str, sk: &str, client_id: &str) -> tonic::Request<T> {
+        let dt = rustmq_core_rocket::format_grpc_v2_utc_now();
+        let auth = compute_grpc_v2_authorization(ak, sk, &dt);
+        let mut req = tonic::Request::new(body);
+        req.metadata_mut()
+            .insert("x-mq-client-id", MetadataValue::try_from(client_id).unwrap());
+        req.metadata_mut()
+            .insert("x-mq-date-time", MetadataValue::try_from(dt.as_str()).unwrap());
+        req.metadata_mut()
+            .insert("authorization", MetadataValue::try_from(auth.as_str()).unwrap());
+        req
+    }
+
+    let dir = tempdir().unwrap();
+    let mut cfg = make_cfg(dir.path());
+    cfg.rocketmq.acl_enabled = true;
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    // Attacker 1: DENY-all non-admin. Attacker 2: PUB-only on "victim-cg" (no SUB).
+    broker
+        .upsert_acl_account(AclCredential {
+            access_key: "deny-ak".into(),
+            secret_key: "deny-sk".into(),
+            admin: false,
+            default_topic_perm: "DENY".into(),
+            default_group_perm: "DENY".into(),
+            topic_perms: BTreeMap::new(),
+            group_perms: BTreeMap::new(),
+        })
+        .unwrap();
+    broker
+        .upsert_acl_account(AclCredential {
+            access_key: "pub-cg-ak".into(),
+            secret_key: "pub-cg-sk".into(),
+            admin: false,
+            default_topic_perm: "DENY".into(),
+            default_group_perm: "DENY".into(),
+            topic_perms: BTreeMap::new(),
+            group_perms: BTreeMap::from([("victim-cg".into(), "PUB".into())]),
+        })
+        .unwrap();
+
+    // Register victim consumer in "victim-cg".
+    broker.record_heartbeat(&ClientHeartbeat {
+        client_id: "victim-c1".into(),
+        client_addr: "127.0.0.1:42001".into(),
+        language: "RUST".into(),
+        version: 1,
+        producer_groups: Vec::new(),
+        consumer_groups: vec![ConsumerGroupHeartbeat {
+            group_name: "victim-cg".into(),
+            consume_type: "CONSUME_PASSIVELY".into(),
+            message_model: "CLUSTERING".into(),
+            consume_from_where: "CONSUME_FROM_LAST_OFFSET".into(),
+            subscriptions: Vec::new(),
+        }],
+    });
+    assert_eq!(broker.consumer_ids_by_group("victim-cg"), vec!["victim-c1"]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(start_grpc_proxy(listener, Arc::clone(&broker), shutdown_rx));
+
+    let mut client = MessagingServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    // 1) Non-admin wildcard termination (group: None) with victim client_id MUST be Forbidden and preserve victim.
+    let resp1 = client
+        .notify_client_termination(signed_req(
+            NotifyClientTerminationRequest { group: None },
+            "deny-ak",
+            "deny-sk",
+            "victim-c1",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        resp1.status.unwrap().code,
+        Code::Forbidden as i32,
+        "non-admin wildcard NotifyClientTermination(group=None) must be Forbidden"
+    );
+    assert_eq!(
+        broker.consumer_ids_by_group("victim-cg"),
+        vec!["victim-c1"],
+        "victim consumer must survive denied wildcard termination"
+    );
+
+    // 2) PUB-only caller on victim-cg MUST NOT evict consumer membership from victim-cg.
+    let resp2 = client
+        .notify_client_termination(signed_req(
+            NotifyClientTerminationRequest {
+                group: Some(Resource {
+                    resource_namespace: String::new(),
+                    name: "victim-cg".into(),
+                }),
+            },
+            "pub-cg-ak",
+            "pub-cg-sk",
+            "victim-c1",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp2.status.unwrap().code, Code::Ok as i32);
+    assert_eq!(
+        broker.consumer_ids_by_group("victim-cg"),
+        vec!["victim-c1"],
+        "PUB-only NotifyClientTermination must NOT evict consumer group clients"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

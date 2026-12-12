@@ -307,6 +307,9 @@ pub struct RocketMqBroker {
     half_txs: DashMap<i64, HalfTxEntry>,
     /// Secondary O(1) index from `transaction_id` -> pending half-tx commit_log_offsets.
     half_tx_by_tx_id: DashMap<String, Vec<i64>>,
+    /// Serializes `tx_half/` meta_kv updates (tx-check worker) against deletes (end_transaction)
+    /// without holding a DashMap shard guard across blocking redb I/O.
+    tx_kv_lock: Mutex<()>,
     tx_check_listeners: DashMap<String, Vec<(u64, mpsc::UnboundedSender<TransactionCheckEvent>)>>,
     tx_listener_seq: AtomicU64,
     tx_timeout_ms: AtomicU64,
@@ -422,6 +425,7 @@ impl RocketMqBroker {
             delay_seq: AtomicU64::new(1),
             half_txs: DashMap::new(),
             half_tx_by_tx_id: DashMap::new(),
+            tx_kv_lock: Mutex::new(()),
             tx_check_listeners: DashMap::new(),
             tx_listener_seq: AtomicU64::new(1),
             tx_timeout_ms: AtomicU64::new(DEFAULT_TRANSACTION_TIMEOUT_MS),
@@ -695,6 +699,17 @@ impl RocketMqBroker {
             "ACL access_key '{}' has neither PUB nor SUB permission on topic '{topic}'",
             cred.access_key
         )))
+    }
+
+    /// Verifies RocketMQ 5.x gRPC `MQv2-HMAC-SHA1` credentials and returns the authenticated
+    /// credential so callers can evaluate distinct permissions without re-verifying HMAC.
+    pub fn authenticate_grpc_acl_cred(
+        &self,
+        access_key: &str,
+        date_time: &str,
+        sig_hex: &str,
+    ) -> BrokerResult<AclCredential> {
+        self.authenticate_grpc_acl(access_key, date_time, sig_hex)
     }
 
     /// Verifies RocketMQ 5.x gRPC `MQv2-HMAC-SHA1` credentials and fine-grained Topic/Group ACL.
@@ -2738,18 +2753,21 @@ impl RocketMqBroker {
         if ck.source_topic != ck.topic {
             return None;
         }
+        // Read `pop_offsets` BEFORE `pop_checkpoints.min_inflight_offset` (reverse of
+        // `pop_from_single_queue`'s write order: checkpoints first, pop_offsets second)
+        // so observing an advanced pop cursor guarantees its newly popped checkpoints are visible.
+        let pop_cursor = self
+            .pop_offsets
+            .get(&(ck.group.clone(), ck.source_topic.clone(), ck.queue_id))
+            .map(|v| *v)
+            .unwrap_or(0);
         let target = match self.pop_checkpoints.min_inflight_offset(
             &ck.group,
             &ck.source_topic,
             ck.queue_id,
         ) {
             Some(oldest_inflight) => oldest_inflight,
-            None => self
-                .pop_offsets
-                .get(&(ck.group.clone(), ck.source_topic.clone(), ck.queue_id))
-                .map(|v| *v)
-                .unwrap_or(0)
-                .max(ck.queue_offset + 1),
+            None => pop_cursor.max(ck.queue_offset + 1),
         };
         let cur = self
             .query_consumer_offset(&ck.group, &ck.source_topic, ck.queue_id)
@@ -3267,6 +3285,7 @@ impl RocketMqBroker {
         if req.commit_or_rollback == TransactionCommitState::Commit {
             if !self.topics.contains_key(&entry.real_topic) {
                 let kv_key = format!("{KV_PREFIX_TX_HALF}{:020}", entry.commit_log_offset);
+                let _kv_guard = self.tx_kv_lock.lock();
                 let _ = self
                     .meta_kv
                     .delete(KvNamespace::RocketMqMeta, kv_key.as_bytes());
@@ -3313,10 +3332,12 @@ impl RocketMqBroker {
         }
 
         let kv_key = format!("{KV_PREFIX_TX_HALF}{:020}", entry.commit_log_offset);
-        if let Err(e) = self
-            .meta_kv
-            .delete(KvNamespace::RocketMqMeta, kv_key.as_bytes())
-        {
+        let del_res = {
+            let _kv_guard = self.tx_kv_lock.lock();
+            self.meta_kv
+                .delete(KvNamespace::RocketMqMeta, kv_key.as_bytes())
+        };
+        if let Err(e) = del_res {
             if req.commit_or_rollback != TransactionCommitState::Commit {
                 self.insert_half_tx(entry);
             }
@@ -4552,6 +4573,7 @@ impl RocketMqBroker {
                 };
 
                 if discard {
+                    let _kv_guard = self.tx_kv_lock.lock();
                     self.remove_half_tx(offset);
                     let kv_key = format!("{KV_PREFIX_TX_HALF}{offset:020}");
                     let _ = self
@@ -4560,15 +4582,28 @@ impl RocketMqBroker {
                     continue;
                 }
 
-                // Perform blocking redb & CommitLog reads AFTER releasing DashMap shard guard.
+                // Perform blocking redb & CommitLog reads AFTER releasing DashMap shard guard,
+                // serialized against `end_transaction` deletion via `tx_kv_lock` so a resolved
+                // transaction can never be resurrected on disk.
                 if let Some(snapshot) = snapshot {
                     let kv_key = format!("{KV_PREFIX_TX_HALF}{:020}", snapshot.commit_log_offset);
-                    if let Ok(raw) = serde_json::to_vec(&snapshot) {
-                        let _ = self.meta_kv.put(
-                            KvNamespace::RocketMqMeta,
-                            kv_key.as_bytes(),
-                            &raw,
-                        );
+                    let still_pending = {
+                        let _kv_guard = self.tx_kv_lock.lock();
+                        if self.half_txs.contains_key(&offset) {
+                            if let Ok(raw) = serde_json::to_vec(&snapshot) {
+                                let _ = self.meta_kv.put(
+                                    KvNamespace::RocketMqMeta,
+                                    kv_key.as_bytes(),
+                                    &raw,
+                                );
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if !still_pending {
+                        continue;
                     }
                     if let Ok(mut msg) = self.read_message_at(
                         snapshot.commit_log_offset,

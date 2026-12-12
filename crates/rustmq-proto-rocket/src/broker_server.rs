@@ -465,10 +465,21 @@ fn authorize_broker_command(broker: &RocketMqBroker, cmd: &RemotingCommand) -> B
         | request_code::GET_MIN_OFFSET
         | request_code::GET_EARLIEST_MSG_STORETIME
         | request_code::GET_TOPIC_STATS_INFO
-        | request_code::QUERY_TOPIC_CONSUME_BY_WHO
-        | request_code::QUERY_CONSUME_TIME_SPAN => {
+        | request_code::QUERY_TOPIC_CONSUME_BY_WHO => {
             let topic = cmd.ext_fields.get("topic").map(String::as_str).unwrap_or("");
             broker.authorize_acl(&cmd.ext_fields, &cmd.body, Some(topic), None, false, true)
+        }
+        request_code::QUERY_CONSUME_TIME_SPAN => {
+            let topic = cmd.ext_fields.get("topic").map(String::as_str).unwrap_or("");
+            let group = cmd.ext_fields.get("group").map(String::as_str).unwrap_or("");
+            broker.authorize_acl(
+                &cmd.ext_fields,
+                &cmd.body,
+                Some(topic),
+                Some(group),
+                false,
+                true,
+            )
         }
         request_code::GET_CONSUME_STATS
         | request_code::GET_CONSUMER_LIST_BY_GROUP
