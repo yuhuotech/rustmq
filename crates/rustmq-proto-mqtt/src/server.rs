@@ -92,15 +92,20 @@ struct ActiveClientEntry {
     kick_tx: watch::Sender<bool>,
 }
 
+#[derive(Default)]
+struct ClientSlot {
+    active: Option<ActiveClientEntry>,
+    persistent: Option<PersistentSession>,
+}
+
 /// Shared broker-scoped MQTT runtime state (retained messages, persistent sessions, active clients).
 #[derive(Default)]
 pub struct MqttServerState {
     /// Keyed by `(vhost, mqtt_topic)`.
     retained: DashMap<(String, String), RetainedMessage>,
-    /// Keyed by `(vhost, client_id)` for persistent (`clean_session = false`) sessions.
-    sessions: DashMap<(String, String), PersistentSession>,
-    /// Keyed by `(vhost, client_id)` for duplicate-client takeover coordination.
-    active_clients: DashMap<(String, String), ActiveClientEntry>,
+    /// Keyed by `(vhost, client_id)` — single-shard atomic coordination for active connection
+    /// ownership and persistent session state (prevents cross-map races and reconnect delete races).
+    clients: DashMap<(String, String), ClientSlot>,
     next_session_token: AtomicU64,
 }
 
@@ -152,44 +157,114 @@ impl MqttServerState {
         username: &str,
     ) -> std::result::Result<(u64, watch::Receiver<bool>), ()> {
         let key = (vhost.to_owned(), client_id.to_owned());
-        if let Some(saved) = self.sessions.get(&key)
+        let token = self.next_session_token.fetch_add(1, Ordering::Relaxed) + 1;
+        let (kick_tx, kick_rx) = watch::channel(false);
+        let mut slot = self.clients.entry(key).or_default();
+        if let Some(ref saved) = slot.persistent
             && !saved.owner_user.is_empty()
             && saved.owner_user != username
         {
             return Err(());
         }
-        let token = self.next_session_token.fetch_add(1, Ordering::Relaxed) + 1;
-        let (kick_tx, kick_rx) = watch::channel(false);
-        match self.active_clients.entry(key) {
-            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
-                if occ.get().owner_user != username {
-                    return Err(());
-                }
-                let prev = occ.insert(ActiveClientEntry {
-                    token,
-                    owner_user: username.to_owned(),
-                    kick_tx,
-                });
-                let _ = prev.kick_tx.send(true);
-            }
-            dashmap::mapref::entry::Entry::Vacant(vac) => {
-                vac.insert(ActiveClientEntry {
-                    token,
-                    owner_user: username.to_owned(),
-                    kick_tx,
-                });
-            }
+        if let Some(ref active) = slot.active
+            && active.owner_user != username
+        {
+            return Err(());
+        }
+        if let Some(prev) = slot.active.replace(ActiveClientEntry {
+            token,
+            owner_user: username.to_owned(),
+            kick_tx,
+        }) {
+            let _ = prev.kick_tx.send(true);
         }
         Ok((token, kick_rx))
     }
 
+    fn load_persistent_session(&self, vhost: &str, client_id: &str) -> Option<PersistentSession> {
+        let key = (vhost.to_owned(), client_id.to_owned());
+        self.clients
+            .get(&key)
+            .and_then(|slot| slot.persistent.clone())
+    }
+
+    fn clear_persistent_session(&self, vhost: &str, client_id: &str, token: u64) {
+        let key = (vhost.to_owned(), client_id.to_owned());
+        if let dashmap::mapref::entry::Entry::Occupied(mut occ) = self.clients.entry(key) {
+            let slot = occ.get_mut();
+            if slot.active.as_ref().is_some_and(|a| a.token == token) {
+                slot.persistent = None;
+            }
+        }
+    }
+
+    fn update_persistent_session(
+        &self,
+        vhost: &str,
+        client_id: &str,
+        token: u64,
+        saved: PersistentSession,
+    ) {
+        let key = (vhost.to_owned(), client_id.to_owned());
+        if let dashmap::mapref::entry::Entry::Occupied(mut occ) = self.clients.entry(key) {
+            let slot = occ.get_mut();
+            if slot.active.as_ref().is_some_and(|a| a.token == token) {
+                slot.persistent = Some(saved);
+            }
+        }
+    }
+
     /// Remove our active entry only if no newer connection replaced it.
-    /// Returns `true` if this connection was still the active owner of `(vhost, client_id)`.
     fn unregister_active_client(&self, vhost: &str, client_id: &str, token: u64) -> bool {
         let key = (vhost.to_owned(), client_id.to_owned());
-        self.active_clients
-            .remove_if(&key, |_, entry| entry.token == token)
-            .is_some()
+        if let dashmap::mapref::entry::Entry::Occupied(mut occ) = self.clients.entry(key) {
+            let slot = occ.get_mut();
+            if slot.active.as_ref().is_some_and(|a| a.token == token) {
+                slot.active = None;
+                if slot.persistent.is_none() {
+                    occ.remove();
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Atomically finalize a disconnecting session while holding the `(vhost, client_id)` shard lock:
+    /// if no newer connection took ownership, either save `persist` or clear persistent state and run
+    /// `on_non_persistent_cleanup` BEFORE releasing ownership to any fast-reconnecting client.
+    fn finish_client_session<F>(
+        &self,
+        vhost: &str,
+        client_id: &str,
+        token: u64,
+        persist: Option<PersistentSession>,
+        on_non_persistent_cleanup: F,
+    ) -> bool
+    where
+        F: FnOnce(),
+    {
+        let key = (vhost.to_owned(), client_id.to_owned());
+        if let dashmap::mapref::entry::Entry::Occupied(mut occ) = self.clients.entry(key) {
+            let slot = occ.get_mut();
+            if slot.active.as_ref().is_some_and(|a| a.token == token) {
+                slot.active = None;
+                match persist {
+                    Some(saved) => {
+                        slot.persistent = Some(saved);
+                    }
+                    None => {
+                        slot.persistent = None;
+                        on_non_persistent_cleanup();
+                    }
+                }
+                if slot.active.is_none() && slot.persistent.is_none() {
+                    occ.remove();
+                }
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -513,7 +588,7 @@ where
     let mut restore_qos1_queue = false;
 
     if connect.clean_session {
-        state.sessions.remove(&(vhost.clone(), client_id.clone()));
+        state.clear_persistent_session(&vhost, &client_id, session_token);
         let _ = broker.delete_queue(
             Some(conn_id),
             Some(&username),
@@ -533,10 +608,10 @@ where
             false,
         );
     } else {
-        if let Some(saved) = state.sessions.get(&(vhost.clone(), client_id.clone())) {
+        if let Some(saved) = state.load_persistent_session(&vhost, &client_id) {
             session_present = true;
-            subscriptions = saved.subscriptions.clone();
-            inbound_qos2 = saved.inbound_qos2.clone();
+            subscriptions = saved.subscriptions;
+            inbound_qos2 = saved.inbound_qos2;
         }
         if broker.get_queue_stats(&vhost, &qos1_queue).is_some() {
             session_present = true;
@@ -586,6 +661,7 @@ where
         vhost: vhost.clone(),
         username: username.clone(),
         client_id: client_id.clone(),
+        session_token,
         conn_id,
         persist_session,
         qos0_queue: qos0_queue.clone(),
@@ -807,36 +883,63 @@ where
         }
     }
 
-    // 9. Clean up broker connection, session state, and transient queues.
-    let still_owner = cleanup_guard.disarm_and_cleanup();
+    // 9. Atomically finalize session state and transient queues BEFORE releasing
+    //    `(vhost, client_id)` ownership or closing `conn_id` (so per-session JWT grants and
+    //    Configure ACL remain enforced and a fast reconnect cannot race with queue deletion).
+    cleanup_guard.active = false;
+    broker.close_channel(conn_id, CHANNEL_ID);
 
-    if still_owner {
-        if session.persist_session {
-            // Keep only QoS 1/2 subscriptions for durable reconnects (QoS 0 queue is transient).
-            let durable_subs: HashMap<String, SubscriptionEntry> = session
-                .subscriptions
-                .into_iter()
-                .filter(|(_, entry)| entry.qos >= QoS::AtLeastOnce)
-                .collect();
-            state.sessions.insert(
-                (vhost.clone(), client_id.clone()),
-                PersistentSession {
-                    owner_user: username.clone(),
-                    subscriptions: durable_subs,
-                    inbound_qos2: session.inbound_qos2,
-                },
-            );
-        } else {
-            state.sessions.remove(&(vhost.clone(), client_id.clone()));
-            // Internal session-owned queue cleanup after `still_owner` verification (passes
-            // `user = None` because `close_connection` already removed per-session JWT grants).
+    let persist_payload = if session.persist_session {
+        let durable_subs: HashMap<String, SubscriptionEntry> = session
+            .subscriptions
+            .into_iter()
+            .filter(|(_, entry)| entry.qos >= QoS::AtLeastOnce)
+            .collect();
+        Some(PersistentSession {
+            owner_user: username.clone(),
+            subscriptions: durable_subs,
+            inbound_qos2: session.inbound_qos2,
+        })
+    } else {
+        None
+    };
+
+    state.finish_client_session(
+        &vhost,
+        &client_id,
+        session_token,
+        persist_payload,
+        || {
+            // Connection `conn_id` is still open (channel already closed), so both local and
+            // per-session JWT Configure permissions are enforced and `if_unused=true` prevents
+            // removing queues actively consumed by another connection.
             if session.qos0_declared {
-                let _ = broker.delete_queue(None, None, &vhost, &qos0_queue, false, false, false);
+                let _ = broker.delete_queue(
+                    Some(conn_id),
+                    Some(&username),
+                    &vhost,
+                    &qos0_queue,
+                    true,
+                    false,
+                    false,
+                );
             }
             if session.qos1_declared {
-                let _ = broker.delete_queue(None, None, &vhost, &qos1_queue, false, false, false);
+                let _ = broker.delete_queue(
+                    Some(conn_id),
+                    Some(&username),
+                    &vhost,
+                    &qos1_queue,
+                    true,
+                    false,
+                    false,
+                );
             }
-        }
+        },
+    );
+
+    if let Some(cid) = cleanup_guard.conn_id.take() {
+        broker.close_connection(cid);
     }
 
     let _ = graceful_disconnect;
@@ -901,6 +1004,7 @@ struct MqttSession {
     vhost: String,
     username: String,
     client_id: String,
+    session_token: u64,
     conn_id: u64,
     persist_session: bool,
     qos0_queue: String,
@@ -1452,8 +1556,10 @@ impl MqttSession {
             .filter(|(_, entry)| entry.qos >= QoS::AtLeastOnce)
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        self.state.sessions.insert(
-            (self.vhost.clone(), self.client_id.clone()),
+        self.state.update_persistent_session(
+            &self.vhost,
+            &self.client_id,
+            self.session_token,
             PersistentSession {
                 owner_user: self.username.clone(),
                 subscriptions: durable_subs,

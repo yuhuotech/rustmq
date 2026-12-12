@@ -1431,8 +1431,9 @@ impl RabbitMqBroker {
         Ok(())
     }
 
-    /// Pre-validate `declare_queue` rules (vhost existence, exclusive lock, Configure permission,
-    /// and property equivalence) without mutating broker state.
+    /// Pre-validate `declare_queue` rules (NUL bytes, vhost existence, permissions,
+    /// queue arguments, exclusive lock, and full property/argument equivalence) without
+    /// mutating broker state.
     pub fn validate_queue_declare(
         &self,
         conn_id: Option<u64>,
@@ -1441,6 +1442,8 @@ impl RabbitMqBroker {
         name: &str,
         opts: &QueueDeclareOptions,
     ) -> RmqResult<()> {
+        validate_no_nul("vhost name", vhost, 50, 10)?;
+        validate_no_nul("queue name", name, 50, 10)?;
         let state = self.state.lock();
         if !state.vhosts.contains_key(vhost) {
             return Err(AmqpError::not_found(
@@ -1449,28 +1452,53 @@ impl RabbitMqBroker {
                 format!("NOT_FOUND - vhost '{vhost}' not found"),
             ));
         }
-        if let Some(existing) = state.queues.get(&(vhost.to_owned(), name.to_owned())) {
+        if opts.passive {
+            state.check_conn_any_permission(conn_id, user, vhost, name, (50, 10))?;
+            let Some(existing) = state.queues.get(&(vhost.to_owned(), name.to_owned())) else {
+                return Err(AmqpError::not_found(
+                    50,
+                    10,
+                    format!("NOT_FOUND - no queue '{name}' in vhost '{vhost}'"),
+                ));
+            };
             if existing.meta.exclusive && existing.meta.owner_connection_id != conn_id {
                 return Err(AmqpError::resource_locked(
                     50,
                     10,
-                    format!("RESOURCE_LOCKED - cannot obtain exclusive access to locked queue '{name}' in vhost '{vhost}'"),
+                    format!(
+                        "RESOURCE_LOCKED - cannot obtain exclusive access to locked queue '{name}'"
+                    ),
                 ));
             }
-            if opts.passive {
-                return Ok(());
+            return Ok(());
+        }
+        let check_name = if name.is_empty() { "amq.gen-" } else { name };
+        state.check_conn_permission(
+            conn_id,
+            user,
+            vhost,
+            check_name,
+            PermissionKind::Configure,
+            (50, 10),
+        )?;
+        validate_queue_arguments(opts)?;
+        if !name.is_empty()
+            && let Some(existing) = state.queues.get(&(vhost.to_owned(), name.to_owned()))
+        {
+            if existing.meta.exclusive && existing.meta.owner_connection_id != conn_id {
+                return Err(AmqpError::resource_locked(
+                    50,
+                    10,
+                    format!(
+                        "RESOURCE_LOCKED - cannot obtain exclusive access to locked queue '{name}'"
+                    ),
+                ));
             }
-            state.check_conn_permission(
-                conn_id,
-                user,
-                vhost,
-                name,
-                PermissionKind::Configure,
-                (50, 10),
-            )?;
-            if existing.meta.durable != opts.durable
-                || existing.meta.exclusive != opts.exclusive
-                || existing.meta.auto_delete != opts.auto_delete
+            let m = &existing.meta;
+            if m.durable != opts.durable
+                || m.exclusive != opts.exclusive
+                || m.auto_delete != opts.auto_delete
+                || m.arguments != opts.arguments
             {
                 return Err(AmqpError::precondition_failed(
                     50,
@@ -1480,23 +1508,7 @@ impl RabbitMqBroker {
                     ),
                 ));
             }
-            return Ok(());
         }
-        if opts.passive {
-            return Err(AmqpError::not_found(
-                50,
-                10,
-                format!("NOT_FOUND - no queue '{name}' in vhost '{vhost}'"),
-            ));
-        }
-        state.check_conn_permission(
-            conn_id,
-            user,
-            vhost,
-            name,
-            PermissionKind::Configure,
-            (50, 10),
-        )?;
         Ok(())
     }
 
@@ -2845,77 +2857,7 @@ impl RabbitMqBroker {
             )?;
 
             // Validate queue arguments.
-            let queue_type = match opts
-                .arguments
-                .get("x-queue-type")
-                .and_then(FieldValue::as_str)
-            {
-                Some(t) => QueueType::parse(t).ok_or_else(|| {
-                    AmqpError::precondition_failed(
-                        50,
-                        10,
-                        format!("PRECONDITION_FAILED - unsupported x-queue-type '{t}'"),
-                    )
-                })?,
-                None => QueueType::Classic,
-            };
-
-            if matches!(queue_type, QueueType::Quorum | QueueType::Stream) {
-                if !opts.durable {
-                    return Err(AmqpError::precondition_failed(
-                        50,
-                        10,
-                        format!(
-                            "PRECONDITION_FAILED - {} queue must be durable",
-                            queue_type.as_str()
-                        ),
-                    ));
-                }
-                if opts.exclusive {
-                    return Err(AmqpError::precondition_failed(
-                        50,
-                        10,
-                        format!(
-                            "PRECONDITION_FAILED - {} queue cannot be exclusive",
-                            queue_type.as_str()
-                        ),
-                    ));
-                }
-            }
-
-            if let Some(exp) = opts.arguments.get("x-expires").and_then(FieldValue::as_i64)
-                && exp <= 0
-            {
-                return Err(AmqpError::precondition_failed(
-                    50,
-                    10,
-                    "PRECONDITION_FAILED - x-expires must be a positive integer",
-                ));
-            }
-            if let Some(ov) = opts
-                .arguments
-                .get("x-overflow")
-                .and_then(FieldValue::as_str)
-                && OverflowBehavior::parse(ov).is_none()
-            {
-                return Err(AmqpError::precondition_failed(
-                    50,
-                    10,
-                    format!("PRECONDITION_FAILED - invalid x-overflow '{ov}'"),
-                ));
-            }
-            if let Some(mp) = opts
-                .arguments
-                .get("x-max-priority")
-                .and_then(FieldValue::as_i64)
-                && !(0..=255).contains(&mp)
-            {
-                return Err(AmqpError::precondition_failed(
-                    50,
-                    10,
-                    "PRECONDITION_FAILED - x-max-priority must be between 0 and 255",
-                ));
-            }
+            let queue_type = validate_queue_arguments(&opts)?;
 
             if let Some(existing) = state
                 .queues
@@ -7178,6 +7120,81 @@ fn validate_no_nul(field: &str, value: &str, class_id: u16, method_id: u16) -> R
         ));
     }
     Ok(())
+}
+
+fn validate_queue_arguments(opts: &QueueDeclareOptions) -> RmqResult<QueueType> {
+    let queue_type = match opts
+        .arguments
+        .get("x-queue-type")
+        .and_then(FieldValue::as_str)
+    {
+        Some(t) => QueueType::parse(t).ok_or_else(|| {
+            AmqpError::precondition_failed(
+                50,
+                10,
+                format!("PRECONDITION_FAILED - unsupported x-queue-type '{t}'"),
+            )
+        })?,
+        None => QueueType::Classic,
+    };
+
+    if matches!(queue_type, QueueType::Quorum | QueueType::Stream) {
+        if !opts.durable {
+            return Err(AmqpError::precondition_failed(
+                50,
+                10,
+                format!(
+                    "PRECONDITION_FAILED - {} queue must be durable",
+                    queue_type.as_str()
+                ),
+            ));
+        }
+        if opts.exclusive {
+            return Err(AmqpError::precondition_failed(
+                50,
+                10,
+                format!(
+                    "PRECONDITION_FAILED - {} queue cannot be exclusive",
+                    queue_type.as_str()
+                ),
+            ));
+        }
+    }
+
+    if let Some(exp) = opts.arguments.get("x-expires").and_then(FieldValue::as_i64)
+        && exp <= 0
+    {
+        return Err(AmqpError::precondition_failed(
+            50,
+            10,
+            "PRECONDITION_FAILED - x-expires must be a positive integer",
+        ));
+    }
+    if let Some(ov) = opts
+        .arguments
+        .get("x-overflow")
+        .and_then(FieldValue::as_str)
+        && OverflowBehavior::parse(ov).is_none()
+    {
+        return Err(AmqpError::precondition_failed(
+            50,
+            10,
+            format!("PRECONDITION_FAILED - invalid x-overflow '{ov}'"),
+        ));
+    }
+    if let Some(mp) = opts
+        .arguments
+        .get("x-max-priority")
+        .and_then(FieldValue::as_i64)
+        && !(0..=255).contains(&mp)
+    {
+        return Err(AmqpError::precondition_failed(
+            50,
+            10,
+            "PRECONDITION_FAILED - x-max-priority must be between 0 and 255",
+        ));
+    }
+    Ok(queue_type)
 }
 
 fn validate_published_user_id(

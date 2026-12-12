@@ -1480,7 +1480,187 @@ async fn mqtt_qos2_premature_pubcomp_v5_zero_expiry_resume_shared_sub_and_overla
         "session_expiry_interval=0 must delete durable qos1 queue on disconnect"
     );
 
+    // 5) Read-only user (configure = ^$) connecting with MQTT 5.0 clean_start=false and
+    //    session_expiry_interval=0 must NOT be able to delete a pre-existing durable queue on disconnect!
+    let victim_q = mqtt_queue_name("victim-ro", 1);
+    env.broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            &victim_q,
+            QueueDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    env.broker
+        .put_user("rouser", Some("ropw"), None, Vec::new())
+        .unwrap();
+    env.broker
+        .set_permission(PermissionMeta {
+            user: "rouser".into(),
+            vhost: "/".into(),
+            configure: "^$".into(),
+            write: "^$".into(),
+            read: ".*".into(),
+        })
+        .unwrap();
+    let mut ro_pkt = connect_pkt(v, "victim-ro", false);
+    ro_pkt.username = Some("rouser".into());
+    ro_pkt.password = Some(Bytes::from_static(b"ropw"));
+    ro_pkt.properties.session_expiry_interval = Some(0);
+    let (mut ro_c, ro_ack) = MqttTestClient::connect(env.addr, ro_pkt).await;
+    assert_eq!(ro_ack.code, reason_v5::SUCCESS);
+    ro_c.send(&MqttPacket::Disconnect(DisconnectPacket {
+        reason_code: reason_v5::SUCCESS,
+        properties: MqttProperties::default(),
+    }))
+    .await;
+    drop(ro_c);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        env.broker.get_queue_stats("/", &victim_q).is_some(),
+        "user without Configure permission must NOT delete pre-existing durable queue on MQTT 5.0 disconnect"
+    );
+
     drop(c);
     drop(pub_c);
     env.shutdown().await;
+}
+
+#[tokio::test]
+async fn mqtt_v5_jwt_session_cleans_up_own_queues_with_configure_scope_on_disconnect() {
+    fn b64url(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = chunk.get(1).copied().unwrap_or(0);
+            let b2 = chunk.get(2).copied().unwrap_or(0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3f) as usize] as char);
+            }
+        }
+        out
+    }
+
+    fn test_hs256_jwt(secret: &str, payload_json: &str) -> String {
+        let header_b64 = b64url(br#"{"alg":"HS256","typ":"JWT"}"#);
+        let payload_b64 = b64url(payload_json.as_bytes());
+        let input = format!("{header_b64}.{payload_b64}");
+        let mut key_block = [0u8; 64];
+        if secret.len() > 64 {
+            key_block[..32].copy_from_slice(&rustmq_core_rmq::auth::sha256(secret.as_bytes()));
+        } else {
+            key_block[..secret.len()].copy_from_slice(secret.as_bytes());
+        }
+        let mut inner = Vec::with_capacity(64 + input.len());
+        inner.extend(key_block.iter().map(|b| b ^ 0x36));
+        inner.extend_from_slice(input.as_bytes());
+        let inner_hash = rustmq_core_rmq::auth::sha256(&inner);
+        let mut outer = Vec::with_capacity(64 + 32);
+        outer.extend(key_block.iter().map(|b| b ^ 0x5c));
+        outer.extend_from_slice(&inner_hash);
+        let sig = rustmq_core_rmq::auth::sha256(&outer);
+        format!("{input}.{}", b64url(&sig))
+    }
+
+    let dir = tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.rabbitmq.jwt_auth.enabled = true;
+    cfg.rabbitmq.jwt_auth.hs256_secret = "mqtt-jwt-secret".into();
+    cfg.rabbitmq.jwt_auth.resource_server_id = "rustmq".into();
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let broker_ref = Arc::clone(&broker);
+    let server_task = tokio::spawn(async move {
+        let _ = start_mqtt_server(listener, broker_ref, shutdown_rx).await;
+    });
+
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let payload = format!(
+        r#"{{"sub":"jwt-mqtt-user","exp":{exp},"scope":"rustmq.configure:*/* rustmq.write:*/* rustmq.read:*/*"}}"#
+    );
+    let token = test_hs256_jwt("mqtt-jwt-secret", &payload);
+
+    let mut pkt = connect_pkt(ProtocolVersion::V5, "jwt-zero-exp", true);
+    pkt.username = Some("jwt-mqtt-user".into());
+    pkt.password = Some(Bytes::from(token.clone()));
+    pkt.properties.session_expiry_interval = Some(0);
+    let (mut client, ack) = MqttTestClient::connect(addr, pkt).await;
+    assert_eq!(ack.code, reason_v5::SUCCESS);
+
+    client
+        .send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple("jwt/test", QoS::AtLeastOnce)],
+        }))
+        .await;
+    assert!(matches!(client.recv().await, MqttPacket::SubAck(_)));
+    let q1 = mqtt_queue_name("jwt-zero-exp", 1);
+    assert!(broker.get_queue_stats("/", &q1).is_some());
+
+    client
+        .send(&MqttPacket::Disconnect(DisconnectPacket {
+            reason_code: reason_v5::SUCCESS,
+            properties: MqttProperties::default(),
+        }))
+        .await;
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        broker.get_queue_stats("/", &q1).is_none(),
+        "JWT user with Configure scope must still have session_expiry_interval=0 queue cleaned up on disconnect"
+    );
+
+    // Fast same-client_id reconnect race: old disconnecting non-persistent session must NOT
+    // delete the newly reconnected session's live queue.
+    let race_q = mqtt_queue_name("fast-race", 1);
+    let mut active_client = None;
+    for i in 0..8u16 {
+        let mut r_pkt = connect_pkt(ProtocolVersion::V5, "fast-race", true);
+        r_pkt.username = Some("jwt-mqtt-user".into());
+        r_pkt.password = Some(Bytes::from(token.clone()));
+        r_pkt.properties.session_expiry_interval = Some(0);
+        let (mut next_c, r_ack) = MqttTestClient::connect(addr, r_pkt).await;
+        assert_eq!(r_ack.code, reason_v5::SUCCESS);
+        drop(active_client.take());
+        next_c
+            .send(&MqttPacket::Subscribe(SubscribePacket {
+                packet_id: i + 1,
+                properties: MqttProperties::default(),
+                filters: vec![SubscribeFilter::simple("race/topic", QoS::AtLeastOnce)],
+            }))
+            .await;
+        assert!(matches!(next_c.recv().await, MqttPacket::SubAck(_)));
+        active_client = Some(next_c);
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        broker.get_queue_stats("/", &race_q).is_some(),
+        "fast reconnect must retain its live qos1 queue without being deleted by prior disconnecting session"
+    );
+    drop(active_client);
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
 }

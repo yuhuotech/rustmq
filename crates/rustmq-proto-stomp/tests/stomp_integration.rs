@@ -1499,5 +1499,54 @@ async fn stomp_temp_queue_sub_id_collision_unsubscribe_resubscribe_and_atomic_tx
         "COMMIT failure on queue property mismatch must not leave earlier TX SEND published"
     );
 
+    // 2d) Queue arguments mismatch (e.g. x-max-length on existing durable queue) in second SEND of TX
+    //     must ALSO fail pre-validation atomically without publishing SEND #1!
+    let mut args = rustmq_core_rmq::FieldTable::new();
+    args.insert("x-max-length".into(), rustmq_core_rmq::FieldValue::LongInt(100));
+    h.broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "tx.withargs.q",
+            QueueDeclareOptions {
+                durable: true,
+                arguments: args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (mut tx_args, _) = StompTestClient::connect_v12(h.addr).await;
+    tx_args
+        .send_frame(&StompFrame::new(StompCommand::Begin).with_header("transaction", "tx-args"))
+        .await;
+    tx_args
+        .send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/queue/tx.ok.q")
+                .with_header("transaction", "tx-args")
+                .with_body(Bytes::from_static(b"must-not-publish-4")),
+        )
+        .await;
+    tx_args
+        .send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/queue/tx.withargs.q")
+                .with_header("durable", "true")
+                .with_header("transaction", "tx-args")
+                .with_body(Bytes::from_static(b"mismatch-args")),
+        )
+        .await;
+    tx_args
+        .send_frame(&StompFrame::new(StompCommand::Commit).with_header("transaction", "tx-args"))
+        .await;
+    let err4 = tx_args.read_frame().await;
+    assert_eq!(err4.command, StompCommand::Error);
+    assert_eq!(
+        h.broker.get_queue_stats("/", "tx.ok.q").unwrap().messages_ready,
+        0,
+        "COMMIT failure on queue arguments mismatch must not leave earlier TX SEND published"
+    );
+
     h.shutdown().await;
 }
