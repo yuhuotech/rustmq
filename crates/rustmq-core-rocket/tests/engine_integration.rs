@@ -1824,6 +1824,62 @@ async fn delete_retry_topic_releases_fifo_locks_and_clears_retry_pop_offsets() {
     assert_eq!(popped_main.items.len(), 1);
     assert_eq!(popped_main.items[0].message.body.as_ref(), b"main-after-retry");
 
+    // Deleting normal topic "orders" must NOT wipe pop_offsets of unrelated topic "orders#v2"!
+    for t in ["orders", "orders#v2"] {
+        broker
+            .put_message(PutMessageRequest {
+                producer_group: "pg-hash".into(),
+                topic: t.into(),
+                default_topic: None,
+                default_topic_queue_nums: None,
+                queue_id: Some(0),
+                sys_flag: 0,
+                flag: 0,
+                born_timestamp: now_millis() as i64,
+                born_host: born_addr(),
+                reconsume_times: 0,
+                body: Bytes::from(format!("msg-{t}")),
+                properties: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+    }
+    let popped_v2 = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-hash".into(),
+            topic: "orders#v2".into(),
+            queue_id: 0,
+            max_msg_nums: 1,
+            invisible_time_ms: 5_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(popped_v2.items.len(), 1);
+    // Keep popped_v2 in-flight (invisible for 5s, not yet acked so offsets has not advanced).
+    // Deleting unrelated topic "orders" must NOT wipe pop_offsets of "orders#v2" and cause duplicate pop!
+    broker.delete_topic("orders").unwrap();
+    let re_pop_v2 = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-hash".into(),
+            topic: "orders#v2".into(),
+            queue_id: 0,
+            max_msg_nums: 1,
+            invisible_time_ms: 5_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        re_pop_v2.items.len(),
+        0,
+        "deleting topic 'orders' must NOT reset pop_offsets of unrelated topic 'orders#v2'"
+    );
+
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
