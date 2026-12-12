@@ -131,7 +131,7 @@ async fn start_broker_remoting_inner(
     }
 
     let drain = async { while conns.join_next().await.is_some() {} };
-    if tokio::time::timeout(std::time::Duration::from_millis(500), drain)
+    if tokio::time::timeout(std::time::Duration::from_millis(3_500), drain)
         .await
         .is_err()
     {
@@ -142,6 +142,10 @@ async fn start_broker_remoting_inner(
     info!(addr = %local_addr, "RocketMQ Broker Remoting server stopped");
     Ok(())
 }
+
+const MAX_TX_LISTENERS_PER_CONN: usize = 1024;
+const MAX_CLIENT_PUSH_PER_CONN: usize = 256;
+const MAX_INFLIGHT_REQUESTS_PER_CONN: usize = 256;
 
 struct ConnectionTxContext {
     outbound: mpsc::UnboundedSender<RemotingCommand>,
@@ -168,7 +172,7 @@ impl ConnectionTxContext {
             return;
         }
         let mut guard = self.registered_groups.lock();
-        if guard.contains_key(producer_group) {
+        if guard.contains_key(producer_group) || guard.len() >= MAX_TX_LISTENERS_PER_CONN {
             return;
         }
         let (listener_id, mut rx) = broker.register_tx_check_listener(producer_group);
@@ -209,7 +213,7 @@ impl ConnectionTxContext {
             return;
         }
         let mut guard = self.registered_clients.lock();
-        if guard.contains_key(client_id) {
+        if guard.contains_key(client_id) || guard.len() >= MAX_CLIENT_PUSH_PER_CONN {
             return;
         }
         let (tx, mut rx) = mpsc::unbounded_channel::<MessageExt>();
@@ -291,6 +295,7 @@ async fn handle_broker_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
     });
 
     let tx_ctx = Arc::new(ConnectionTxContext::new(outbound_tx.clone()));
+    let inflight_sem = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_REQUESTS_PER_CONN));
     let mut long_poll_tasks: Vec<JoinHandle<()>> = Vec::new();
     let mut work_tasks: Vec<JoinHandle<()>> = Vec::new();
 
@@ -329,6 +334,20 @@ async fn handle_broker_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
             continue;
         }
 
+        // Bound concurrent in-flight tasks per TCP connection to prevent OOM / task exhaustion.
+        let permit = tokio::select! {
+            res = Arc::clone(&inflight_sem).acquire_owned() => match res {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+        };
+
         // Reap finished task handles opportunistically.
         long_poll_tasks.retain(|h| !h.is_finished());
         work_tasks.retain(|h| !h.is_finished());
@@ -345,6 +364,7 @@ async fn handle_broker_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
         // Spawn request handling concurrently so long-polling PULL_MESSAGE / POP_MESSAGE
         // never blocks HEART_BEAT, UPDATE_CONSUMER_OFFSET, or END_TRANSACTION on the same socket.
         let handle = tokio::spawn(async move {
+            let _permit = permit;
             let resp = dispatch_broker_command(&broker_ref, peer, &tx_ctx_ref, cmd).await;
             if !is_oneway {
                 let _ = outbound.send(resp);

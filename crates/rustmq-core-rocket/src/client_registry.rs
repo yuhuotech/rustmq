@@ -28,6 +28,9 @@ struct LockEntry {
 /// Manages active producer/consumer heartbeats and `LOCK_BATCH_MQ` leases.
 pub struct ClientRegistry {
     consumers: DashMap<String, ConsumerGroupState>,
+    /// Per `(consumer_group, client_id)` subscription list so group subscriptions stay accurate
+    /// when a client drops a topic, unregisters, or expires.
+    client_subs: DashMap<(String, String), Vec<SubscriptionData>>,
     producers: DashMap<String, HashMap<String, ClientConnectionInfo>>,
     /// Keyed by `(consumer_group, MessageQueue)` -> lease holder.
     mq_locks: DashMap<(String, MessageQueue), LockEntry>,
@@ -45,11 +48,27 @@ impl ClientRegistry {
     pub fn new(client_expire_ms: u64, lock_ttl_ms: u64) -> Self {
         Self {
             consumers: DashMap::new(),
+            client_subs: DashMap::new(),
             producers: DashMap::new(),
             mq_locks: DashMap::new(),
             client_expire_ms,
             lock_ttl_ms,
         }
+    }
+
+    fn rebuild_group_subscriptions(&self, group: &str, state: &mut ConsumerGroupState, now: u64) {
+        let mut merged = HashMap::new();
+        for (cid, info) in &state.clients {
+            if now.saturating_sub(info.last_heartbeat_ms) > self.client_expire_ms {
+                continue;
+            }
+            if let Some(subs) = self.client_subs.get(&(group.to_string(), cid.clone())) {
+                for sub in subs.value() {
+                    merged.insert(sub.topic.clone(), sub.clone());
+                }
+            }
+        }
+        state.subscriptions = merged;
     }
 
     /// Processes a client heartbeat, updating producer and consumer group memberships.
@@ -95,9 +114,11 @@ impl ClientRegistry {
                 entry.consume_from_where = cg.consume_from_where.clone();
             }
             entry.clients.insert(hb.client_id.clone(), conn.clone());
-            for sub in &cg.subscriptions {
-                entry.subscriptions.insert(sub.topic.clone(), sub.clone());
-            }
+            self.client_subs.insert(
+                (cg.group_name.clone(), hb.client_id.clone()),
+                cg.subscriptions.clone(),
+            );
+            self.rebuild_group_subscriptions(&cg.group_name, &mut entry, now);
         }
     }
 
@@ -108,29 +129,48 @@ impl ClientRegistry {
         producer_group: Option<&str>,
         consumer_group: Option<&str>,
     ) {
+        let now = now_millis();
         let unregister_all = producer_group.is_none() && consumer_group.is_none();
 
         if let Some(pg) = producer_group {
+            let mut empty = false;
             if let Some(mut map) = self.producers.get_mut(pg) {
                 map.remove(client_id);
+                empty = map.is_empty();
+            }
+            if empty {
+                self.producers.remove_if(pg, |_, map| map.is_empty());
             }
         } else if unregister_all {
             for mut map in self.producers.iter_mut() {
                 map.remove(client_id);
             }
+            self.producers.retain(|_, map| !map.is_empty());
         }
 
         if let Some(cg) = consumer_group {
+            self.client_subs
+                .remove(&(cg.to_string(), client_id.to_string()));
+            let mut empty = false;
             if let Some(mut state) = self.consumers.get_mut(cg) {
                 state.clients.remove(client_id);
+                self.rebuild_group_subscriptions(cg, &mut state, now);
+                empty = state.clients.is_empty();
+            }
+            if empty {
+                self.consumers.remove_if(cg, |_, s| s.clients.is_empty());
             }
             // Only release MQ locks belonging to the unregistered consumer group.
             self.mq_locks
                 .retain(|(g, _), lock| !(g == cg && lock.client_id == client_id));
         } else if unregister_all {
-            for mut state in self.consumers.iter_mut() {
-                state.clients.remove(client_id);
+            self.client_subs.retain(|(_, cid), _| cid != client_id);
+            for mut entry in self.consumers.iter_mut() {
+                let group = entry.key().clone();
+                entry.clients.remove(client_id);
+                self.rebuild_group_subscriptions(&group, &mut entry, now);
             }
+            self.consumers.retain(|_, state| !state.clients.is_empty());
             self.mq_locks
                 .retain(|_, lock| lock.client_id != client_id);
         }
@@ -152,9 +192,18 @@ impl ClientRegistry {
         ids
     }
 
-    /// Returns full consumer group connection snapshot for `GET_CONSUMER_CONNECTION_LIST`.
+    /// Returns full live consumer group connection snapshot for `GET_CONSUMER_CONNECTION_LIST`.
     pub fn consumer_connection(&self, group: &str) -> Option<ConsumerGroupState> {
-        self.consumers.get(group).map(|s| s.clone())
+        let now = now_millis();
+        let mut snapshot = self.consumers.get(group).map(|s| s.clone())?;
+        snapshot
+            .clients
+            .retain(|_, info| now.saturating_sub(info.last_heartbeat_ms) <= self.client_expire_ms);
+        if snapshot.clients.is_empty() {
+            return None;
+        }
+        self.rebuild_group_subscriptions(group, &mut snapshot, now);
+        Some(snapshot)
     }
 
     /// Returns all online consumer groups that currently subscribe to `topic`.
@@ -228,10 +277,23 @@ impl ClientRegistry {
         let now = now_millis();
         let expire_ms = self.client_expire_ms;
 
-        for mut state in self.consumers.iter_mut() {
-            state
-                .clients
-                .retain(|_, info| now.saturating_sub(info.last_heartbeat_ms) <= expire_ms);
+        let mut expired_subs = Vec::new();
+        for mut entry in self.consumers.iter_mut() {
+            let group = entry.key().clone();
+            entry.clients.retain(|cid, info| {
+                let alive = now.saturating_sub(info.last_heartbeat_ms) <= expire_ms;
+                if !alive {
+                    expired_subs.push((group.clone(), cid.clone()));
+                }
+                alive
+            });
+        }
+        for key in expired_subs {
+            self.client_subs.remove(&key);
+        }
+        for mut entry in self.consumers.iter_mut() {
+            let group = entry.key().clone();
+            self.rebuild_group_subscriptions(&group, &mut entry, now);
         }
         self.consumers.retain(|_, state| !state.clients.is_empty());
 

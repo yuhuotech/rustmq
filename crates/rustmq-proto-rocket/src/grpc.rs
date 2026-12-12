@@ -237,15 +237,8 @@ impl RocketMqGrpcService {
         resource: &Resource,
         topic_cfg: &TopicConfig,
     ) -> Vec<ProtoQueue> {
-        let perm = match (
-            (topic_cfg.perm & PERM_READ) != 0,
-            (topic_cfg.perm & PERM_WRITE) != 0,
-        ) {
-            (true, true) => Permission::ReadWrite,
-            (true, false) => Permission::Read,
-            (false, true) => Permission::Write,
-            (false, false) => Permission::None,
-        };
+        let topic_can_read = (topic_cfg.perm & PERM_READ) != 0;
+        let topic_can_write = (topic_cfg.perm & PERM_WRITE) != 0;
         let accept_types = vec![
             MessageType::Normal as i32,
             MessageType::Fifo as i32,
@@ -263,6 +256,14 @@ impl RocketMqGrpcService {
             };
             let q_count = topic_cfg.read_queue_nums.max(topic_cfg.write_queue_nums).max(1);
             for qid in 0..q_count as i32 {
+                let can_read = topic_can_read && (qid as u32) < topic_cfg.read_queue_nums;
+                let can_write = topic_can_write && (qid as u32) < topic_cfg.write_queue_nums;
+                let perm = match (can_read, can_write) {
+                    (true, true) => Permission::ReadWrite,
+                    (true, false) => Permission::Read,
+                    (false, true) => Permission::Write,
+                    (false, false) => Permission::None,
+                };
                 queues.push(ProtoQueue {
                     topic: Some(resource.clone()),
                     id: qid,
@@ -593,8 +594,13 @@ impl MessagingService for RocketMqGrpcService {
                 assignments: Vec::new(),
             }));
         }
-        if !qualified_group.is_empty() {
-            let _ = self.broker.ensure_subscription_group(&qualified_group);
+        if !qualified_group.is_empty()
+            && let Err(e) = self.broker.ensure_subscription_group(&qualified_group)
+        {
+            return Ok(Response::new(QueryAssignmentResponse {
+                status: Some(broker_err_to_status(e)),
+                assignments: Vec::new(),
+            }));
         }
 
         match self.broker.ensure_topic_for_route(&qualified_topic) {
@@ -992,6 +998,11 @@ impl MessagingService for RocketMqGrpcService {
         }
         self.broker
             .unregister_client(&client_id, group.as_deref(), group.as_deref());
+        if let Some(ref g) = group
+            && self.broker.consumer_ids_by_group(g).is_empty()
+        {
+            self.fifo_groups.remove(g);
+        }
         Ok(Response::new(NotifyClientTerminationResponse {
             status: Some(ok_status()),
         }))
@@ -1027,6 +1038,7 @@ impl MessagingService for RocketMqGrpcService {
         tokio::spawn(async move {
             let mut registered_tx_listeners: Vec<(String, u64, tokio::task::JoinHandle<()>)> =
                 Vec::new();
+            let mut registered_fifo_groups: Vec<String> = Vec::new();
 
             // Register listener scoped to (access_key, client_id) so one tenant cannot hijack
             // another tenant's producer tx checks via arbitrary x-mq-client-id headers.
@@ -1101,7 +1113,13 @@ impl MessagingService for RocketMqGrpcService {
                                     None => !broker.acl_enabled(),
                                 };
                                 if allowed {
-                                    fifo_groups.insert(q_group, fifo);
+                                    if fifo_groups.len() >= 4096 && !fifo_groups.contains_key(&q_group) {
+                                        fifo_groups.retain(|g, _| broker.get_subscription_group(g).is_some());
+                                    }
+                                    fifo_groups.insert(q_group.clone(), fifo);
+                                    if !registered_fifo_groups.contains(&q_group) {
+                                        registered_fifo_groups.push(q_group);
+                                    }
                                 }
                             }
                             if sub_cfg.receive_batch_size.is_none() {
@@ -1161,11 +1179,20 @@ impl MessagingService for RocketMqGrpcService {
                 broker.unregister_tx_check_listener(&key, id);
                 handle.abort();
             }
+            for q_group in registered_fifo_groups {
+                if broker.consumer_ids_by_group(&q_group).is_empty()
+                    && broker.get_subscription_group(&q_group).is_none()
+                {
+                    fifo_groups.remove(&q_group);
+                }
+            }
         });
 
         Ok(Response::new(ReceiverStream::new(outbound_rx)))
     }
 }
+
+const MAX_GRPC_TX_LISTENERS_PER_STREAM: usize = 1024;
 
 fn register_grpc_tx_forwarder(
     broker: &Arc<RocketMqBroker>,
@@ -1174,7 +1201,10 @@ fn register_grpc_tx_forwarder(
     outbound_tx: &mpsc::Sender<std::result::Result<TelemetryCommand, TonicStatus>>,
     registered: &mut Vec<(String, u64, tokio::task::JoinHandle<()>)>,
 ) {
-    if key.is_empty() || registered.iter().any(|(k, _, _)| k == key) {
+    if key.is_empty()
+        || registered.len() >= MAX_GRPC_TX_LISTENERS_PER_STREAM
+        || registered.iter().any(|(k, _, _)| k == key)
+    {
         return;
     }
     let (id, mut rx) = broker.register_tx_check_listener(key);

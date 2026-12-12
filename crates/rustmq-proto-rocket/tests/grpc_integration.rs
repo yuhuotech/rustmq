@@ -1992,3 +1992,87 @@ async fn grpc_fixes_cancelled_receive_delay_message_type_and_zlib_gzip_transcodi
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn grpc_query_assignment_enforces_auto_create_group_and_asymmetric_queue_perms() {
+    use rustmq_core_rocket::TopicConfig;
+    use rustmq_proto_rocket::proto::Permission;
+
+    let dir = tempdir().unwrap();
+    let mut cfg = make_cfg(dir.path());
+    cfg.rocketmq.auto_create_subscription_group = false;
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    // Create an asymmetric topic: 2 read queues, 4 write queues.
+    broker
+        .upsert_topic(TopicConfig::new("asym.topic", 2, 4))
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    broker.update_cluster_brokers(vec![ClusterBrokerEndpoint {
+        broker_name: broker.broker_name().to_string(),
+        broker_id: 0,
+        broker_addr: "127.0.0.1:10911".to_string(),
+        grpc_addr: addr.to_string(),
+    }]);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(start_grpc_proxy(listener, Arc::clone(&broker), shutdown_rx));
+
+    let mut client = MessagingServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    // 1) QueryAssignment with unknown group must fail when auto_create_subscription_group = false.
+    let qa = client
+        .query_assignment(with_client_id(
+            QueryAssignmentRequest {
+                topic: Some(Resource {
+                    resource_namespace: String::new(),
+                    name: "asym.topic".into(),
+                }),
+                group: Some(Resource {
+                    resource_namespace: String::new(),
+                    name: "cg-missing".into(),
+                }),
+                endpoints: None,
+            },
+            "qa-client",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(
+        qa.status.unwrap().code,
+        Code::Ok as i32,
+        "QueryAssignment must fail for non-existent group when auto_create_subscription_group=false"
+    );
+
+    // 2) QueryRoute for asymmetric topic must advertise q0..1 as ReadWrite and q2..3 as Write.
+    let route = client
+        .query_route(with_client_id(
+            QueryRouteRequest {
+                topic: Some(Resource {
+                    resource_namespace: String::new(),
+                    name: "asym.topic".into(),
+                }),
+                endpoints: None,
+            },
+            "route-client",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(route.status.unwrap().code, Code::Ok as i32);
+    assert_eq!(route.message_queues.len(), 4);
+    assert_eq!(route.message_queues[0].permission, Permission::ReadWrite as i32);
+    assert_eq!(route.message_queues[1].permission, Permission::ReadWrite as i32);
+    assert_eq!(route.message_queues[2].permission, Permission::Write as i32);
+    assert_eq!(route.message_queues[3].permission, Permission::Write as i32);
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

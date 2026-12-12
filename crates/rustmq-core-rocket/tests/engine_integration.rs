@@ -2190,3 +2190,562 @@ async fn rocket_core_fixes_staging_lmq_reply_uniq_pop_filter_stall_ack_watermark
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn rocket_core_recovery_2pc_batch_perms_config_cleanup_and_client_registry() {
+    use rustmq_core_rocket::constants::{
+        PERM_WRITE, PROPERTY_RETRY_TOPIC, PROPERTY_TRANSACTION_PREPARED,
+        PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX, RMQ_SYS_TRANS_HALF_TOPIC,
+    };
+    use rustmq_core_rocket::types::{
+        BatchMessageItem, ClientHeartbeat, ConsumerGroupHeartbeat, PutBatchRequest,
+        SubscriptionData,
+    };
+
+    let dir = tempdir().unwrap();
+    let cfg = make_test_config(dir.path());
+
+    // 1) Deleted topic must NOT resurrect on CommitLog replay, and clean restart must preserve last_update_ms > 0.
+    {
+        let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+        let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+        broker
+            .upsert_topic(TopicConfig::new("live.t", 1, 1))
+            .unwrap();
+        broker
+            .upsert_topic(TopicConfig::new("ephemeral.t", 1, 1))
+            .unwrap();
+        for t in ["live.t", "ephemeral.t"] {
+            broker
+                .put_message(PutMessageRequest {
+                    producer_group: "pg-r".into(),
+                    topic: t.into(),
+                    default_topic: None,
+                    default_topic_queue_nums: None,
+                    queue_id: Some(0),
+                    sys_flag: 0,
+                    flag: 0,
+                    born_timestamp: now_millis() as i64,
+                    born_host: born_addr(),
+                    reconsume_times: 0,
+                    body: Bytes::from_static(b"payload"),
+                    properties: BTreeMap::new(),
+                })
+                .await
+                .unwrap();
+        }
+        broker.delete_topic("ephemeral.t").unwrap();
+        broker.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
+    }
+
+    // Force CommitLog replay by removing consumequeue/ and reopening.
+    fs::remove_dir_all(cfg.rocketmq_data_dir().join("consumequeue")).unwrap();
+    {
+        let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+        let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+        assert!(
+            !cfg.rocketmq_data_dir()
+                .join("consumequeue")
+                .join("ephemeral.t")
+                .exists(),
+            "deleted topic CQ dir must NOT be resurrected during CommitLog recovery"
+        );
+        assert_eq!(broker.get_max_offset("live.t", 0), 1);
+
+        broker.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
+    }
+
+    // Clean restart must restore non-zero last_update_timestamp on existing queues.
+    {
+        let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+        let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+        let stats = broker.topic_stats("live.t").unwrap();
+        let ts = stats.values().next().unwrap().last_update_timestamp;
+        assert!(
+            ts > 0,
+            "clean restart must populate last_update_timestamp from existing ConsumeQueue tail, got {ts}"
+        );
+
+        // 2) find_half_tx_offset: strict AND matching + commit_log_offset disambiguation on duplicate UNIQ_KEY.
+        broker
+            .upsert_topic(TopicConfig::new("tx.dup.a", 1, 1))
+            .unwrap();
+        broker
+            .upsert_topic(TopicConfig::new("tx.dup.b", 1, 1))
+            .unwrap();
+        let mut dup_props = BTreeMap::new();
+        dup_props.insert(
+            PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX.into(),
+            "DUP-UNIQ-1".into(),
+        );
+        let half_a = broker
+            .put_message(PutMessageRequest {
+                producer_group: "pg-dup".into(),
+                topic: "tx.dup.a".into(),
+                default_topic: None,
+                default_topic_queue_nums: None,
+                queue_id: Some(0),
+                sys_flag: SYS_FLAG_TRANSACTION_PREPARED_TYPE,
+                flag: 0,
+                born_timestamp: now_millis() as i64,
+                born_host: born_addr(),
+                reconsume_times: 0,
+                body: Bytes::from_static(b"half-a"),
+                properties: dup_props.clone(),
+            })
+            .await
+            .unwrap();
+        let half_b = broker
+            .put_message(PutMessageRequest {
+                producer_group: "pg-dup".into(),
+                topic: "tx.dup.b".into(),
+                default_topic: None,
+                default_topic_queue_nums: None,
+                queue_id: Some(0),
+                sys_flag: SYS_FLAG_TRANSACTION_PREPARED_TYPE,
+                flag: 0,
+                born_timestamp: now_millis() as i64,
+                born_host: born_addr(),
+                reconsume_times: 0,
+                body: Bytes::from_static(b"half-b"),
+                properties: dup_props,
+            })
+            .await
+            .unwrap();
+
+        // Bogus transaction_id paired with valid msg_id MUST be rejected!
+        assert!(
+            broker
+                .end_transaction(EndTransactionRequest {
+                    producer_group: "pg-dup".into(),
+                    tran_state_table_offset: half_b.queue_offset,
+                    commit_log_offset: 0,
+                    commit_or_rollback: TransactionCommitState::Commit,
+                    from_transaction_check: false,
+                    msg_id: Some(half_b.msg_id.clone()),
+                    transaction_id: Some("BOGUS-TX-ID".into()),
+                    expected_topic: None,
+                    enforce_producer_group: true,
+                })
+                .await
+                .is_err(),
+            "end_transaction with mismatched transaction_id + valid msg_id must fail"
+        );
+        // Exact commit_log_offset for half_b must commit half_b (tx.dup.b), NOT half_a!
+        broker
+            .end_transaction(EndTransactionRequest {
+                producer_group: "pg-dup".into(),
+                tran_state_table_offset: half_b.queue_offset,
+                commit_log_offset: half_b.commit_log_offset,
+                commit_or_rollback: TransactionCommitState::Commit,
+                from_transaction_check: false,
+                msg_id: Some(half_b.msg_id.clone()),
+                transaction_id: half_b.transaction_id.clone(),
+                expected_topic: None,
+                enforce_producer_group: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(broker.get_max_offset("tx.dup.b", 0), 1);
+        assert_eq!(broker.get_max_offset("tx.dup.a", 0), 0);
+
+        // Deleting tx.dup.a before committing half_a must fail and NOT recreate consumequeue/tx.dup.a.
+        broker.delete_topic("tx.dup.a").unwrap();
+        assert!(
+            broker
+                .end_transaction(EndTransactionRequest {
+                    producer_group: "pg-dup".into(),
+                    tran_state_table_offset: half_a.queue_offset,
+                    commit_log_offset: half_a.commit_log_offset,
+                    commit_or_rollback: TransactionCommitState::Commit,
+                    from_transaction_check: false,
+                    msg_id: Some(half_a.msg_id.clone()),
+                    transaction_id: half_a.transaction_id.clone(),
+                    expected_topic: None,
+                    enforce_producer_group: true,
+                })
+                .await
+                .is_err(),
+            "committing half-tx to a deleted topic must fail"
+        );
+        assert!(
+            !cfg.rocketmq_data_dir()
+                .join("consumequeue")
+                .join("tx.dup.a")
+                .exists(),
+            "failed commit to deleted topic must not recreate CQ dir"
+        );
+
+        // 3) PERM_READ, consume_enable=false, autoCreateSubscriptionGroup=false, update_broker_config validation, put_kv_config '/' guard.
+        let mut wo_topic = TopicConfig::new("writeonly.t", 1, 1);
+        wo_topic.perm = PERM_WRITE;
+        broker.upsert_topic(wo_topic).unwrap();
+        assert!(matches!(
+            broker
+                .pull_message(PullMessageRequest {
+                    consumer_group: "cg-wo".into(),
+                    topic: "writeonly.t".into(),
+                    queue_id: 0,
+                    queue_offset: 0,
+                    max_msg_nums: 1,
+                    sys_flag: 0,
+                    commit_offset: -1,
+                    suspend_timeout_ms: 0,
+                    filter: SubscriptionFilter::Tag("*".into()),
+                })
+                .await,
+            Err(BrokerError::NoPermission(_))
+        ));
+        assert!(matches!(
+            broker
+                .pop_message(PopMessageRequest {
+                    consumer_group: "cg-wo".into(),
+                    topic: "writeonly.t".into(),
+                    queue_id: 0,
+                    max_msg_nums: 1,
+                    invisible_time_ms: 5_000,
+                    poll_time_ms: 0,
+                    filter: SubscriptionFilter::Tag("*".into()),
+                    order: false,
+                })
+                .await,
+            Err(BrokerError::NoPermission(_))
+        ));
+
+        let mut disabled_sg = SubscriptionGroupConfig::default_for_group("cg-disabled");
+        disabled_sg.consume_enable = false;
+        broker.upsert_subscription_group(disabled_sg).unwrap();
+        assert!(matches!(
+            broker
+                .pull_message(PullMessageRequest {
+                    consumer_group: "cg-disabled".into(),
+                    topic: "live.t".into(),
+                    queue_id: 0,
+                    queue_offset: 0,
+                    max_msg_nums: 1,
+                    sys_flag: 0,
+                    commit_offset: -1,
+                    suspend_timeout_ms: 0,
+                    filter: SubscriptionFilter::Tag("*".into()),
+                })
+                .await,
+            Err(BrokerError::NoPermission(_))
+        ));
+
+        broker.update_broker_config(BTreeMap::from([
+            ("autoCreateSubscriptionGroup".into(), "false".into()),
+            ("autoCreateTopicEnable".into(), "not-a-bool".into()),
+            ("fileReservedTime".into(), "0".into()),
+        ]));
+        let props = broker.get_broker_config_properties();
+        assert_eq!(props.get("autoCreateTopicEnable").map(String::as_str), Some("true"));
+        assert_ne!(props.get("fileReservedTime").map(String::as_str), Some("0"));
+        assert!(matches!(
+            broker
+                .pull_message(PullMessageRequest {
+                    consumer_group: "cg-never-created".into(),
+                    topic: "live.t".into(),
+                    queue_id: 0,
+                    queue_offset: 0,
+                    max_msg_nums: 1,
+                    sys_flag: 0,
+                    commit_offset: -1,
+                    suspend_timeout_ms: 0,
+                    filter: SubscriptionFilter::Tag("*".into()),
+                })
+                .await,
+            Err(BrokerError::QueryNotFound(_))
+        ));
+        assert!(matches!(
+            broker.update_consumer_offset("cg-never-created", "live.t", 0, 1),
+            Err(BrokerError::QueryNotFound(_))
+        ));
+        broker.update_broker_config(BTreeMap::from([(
+            "autoCreateSubscriptionGroup".into(),
+            "true".into(),
+        )]));
+
+        assert!(
+            broker.put_kv_config("bad/ns", "k", "v").is_err(),
+            "put_kv_config must reject '/' in namespace"
+        );
+
+        // 4) put_batch_messages rejects TX/Delay flags & writes contiguously; send_msg_back strips TRAN_MSG & ignores spoofed origin_topic.
+        broker
+            .upsert_topic(TopicConfig::new("batch.t", 1, 1))
+            .unwrap();
+        assert!(
+            broker
+                .put_batch_messages(PutBatchRequest {
+                    producer_group: "pg-b".into(),
+                    topic: "batch.t".into(),
+                    default_topic: None,
+                    default_topic_queue_nums: None,
+                    queue_id: Some(0),
+                    sys_flag: SYS_FLAG_TRANSACTION_PREPARED_TYPE,
+                    born_timestamp: now_millis() as i64,
+                    born_host: born_addr(),
+                    items: vec![BatchMessageItem {
+                        flag: 0,
+                        body: Bytes::from_static(b"bad-tx-batch"),
+                        properties: BTreeMap::new(),
+                    }],
+                })
+                .await
+                .is_err(),
+            "put_batch_messages must reject transaction flag"
+        );
+        let mut delay_item_props = BTreeMap::new();
+        delay_item_props.insert(PROPERTY_DELAY_TIME_LEVEL.into(), "1".into());
+        assert!(
+            broker
+                .put_batch_messages(PutBatchRequest {
+                    producer_group: "pg-b".into(),
+                    topic: "batch.t".into(),
+                    default_topic: None,
+                    default_topic_queue_nums: None,
+                    queue_id: Some(0),
+                    sys_flag: 0,
+                    born_timestamp: now_millis() as i64,
+                    born_host: born_addr(),
+                    items: vec![BatchMessageItem {
+                        flag: 0,
+                        body: Bytes::from_static(b"bad-delay-batch"),
+                        properties: delay_item_props,
+                    }],
+                })
+                .await
+                .is_err(),
+            "put_batch_messages must reject delay properties"
+        );
+        assert_eq!(broker.get_max_offset("batch.t", 0), 0);
+
+        let batch_res = broker
+            .put_batch_messages(PutBatchRequest {
+                producer_group: "pg-b".into(),
+                topic: "batch.t".into(),
+                default_topic: None,
+                default_topic_queue_nums: None,
+                queue_id: Some(0),
+                sys_flag: 0,
+                born_timestamp: now_millis() as i64,
+                born_host: born_addr(),
+                items: (0..4)
+                    .map(|i| BatchMessageItem {
+                        flag: 0,
+                        body: Bytes::from(format!("b-{i}")),
+                        properties: BTreeMap::new(),
+                    })
+                    .collect(),
+            })
+            .await
+            .unwrap();
+        let batch_offsets: Vec<i64> = batch_res.iter().map(|r| r.queue_offset).collect();
+        assert_eq!(batch_offsets, vec![0, 1, 2, 3]);
+
+        // send_msg_back must prefer orig.topic over spoofed origin_topic and strip TRAN_MSG.
+        let half_before = broker.get_max_offset(RMQ_SYS_TRANS_HALF_TOPIC, 0);
+        let mut spoof_source_props = BTreeMap::new();
+        spoof_source_props.insert(PROPERTY_TRANSACTION_PREPARED.into(), "false".into());
+        let sent = broker
+            .put_message(PutMessageRequest {
+                producer_group: "pg-sb".into(),
+                topic: "batch.t".into(),
+                default_topic: None,
+                default_topic_queue_nums: None,
+                queue_id: Some(0),
+                sys_flag: 0,
+                flag: 0,
+                born_timestamp: now_millis() as i64,
+                born_host: born_addr(),
+                reconsume_times: 0,
+                body: Bytes::from_static(b"for-send-back"),
+                properties: spoof_source_props,
+            })
+            .await
+            .unwrap();
+        broker
+            .send_msg_back(SendMsgBackRequest {
+                group: "cg-sb".into(),
+                commit_log_offset: sent.commit_log_offset,
+                delay_level: 1,
+                origin_msg_id: None,
+                origin_topic: Some("spoofed.topic".into()),
+                max_reconsume_times: Some(3),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let sb_pull = broker
+            .pull_message(PullMessageRequest {
+                consumer_group: "cg-sb".into(),
+                topic: retry_topic("cg-sb"),
+                queue_id: 0,
+                queue_offset: 0,
+                max_msg_nums: 4,
+                sys_flag: 0,
+                commit_offset: -1,
+                suspend_timeout_ms: 0,
+                filter: SubscriptionFilter::Tag("*".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(sb_pull.messages.len(), 1);
+        assert_eq!(
+            sb_pull.messages[0]
+                .properties
+                .get(PROPERTY_RETRY_TOPIC)
+                .map(String::as_str),
+            Some("batch.t"),
+            "send_msg_back must preserve real orig.topic instead of untrusted req.origin_topic"
+        );
+        assert_eq!(
+            broker.get_max_offset(RMQ_SYS_TRANS_HALF_TOPIC, 0),
+            half_before
+        );
+
+        // 5) delete_subscription_group cleans offsets, checkpoints, FIFO locks, and %RETRY% topic.
+        let mut fifo_props = BTreeMap::new();
+        fifo_props.insert(PROPERTY_SHARDING_KEY.into(), "mg-cleanup".into());
+        broker
+            .put_message(PutMessageRequest {
+                producer_group: "pg-del".into(),
+                topic: "live.t".into(),
+                default_topic: None,
+                default_topic_queue_nums: None,
+                queue_id: Some(0),
+                sys_flag: 0,
+                flag: 0,
+                born_timestamp: now_millis() as i64,
+                born_host: born_addr(),
+                reconsume_times: 0,
+                body: Bytes::from_static(b"fifo-msg"),
+                properties: fifo_props,
+            })
+            .await
+            .unwrap();
+        let popped = broker
+            .pop_message(PopMessageRequest {
+                consumer_group: "cg-del-clean".into(),
+                topic: "live.t".into(),
+                queue_id: 0,
+                max_msg_nums: 2,
+                invisible_time_ms: 30_000,
+                poll_time_ms: 0,
+                filter: SubscriptionFilter::Tag("*".into()),
+                order: true,
+            })
+            .await
+            .unwrap();
+        assert!(!popped.items.is_empty());
+        broker
+            .update_consumer_offset("cg-del-clean", "live.t", 0, 1)
+            .unwrap();
+        broker.delete_subscription_group("cg-del-clean").unwrap();
+        assert_eq!(
+            broker.query_consumer_offset("cg-del-clean", "live.t", 0),
+            None,
+            "delete_subscription_group must clear consumer offsets"
+        );
+        assert!(
+            broker.get_topic(&retry_topic("cg-del-clean")).is_none(),
+            "delete_subscription_group must delete %RETRY% topic"
+        );
+        // Recreating same group must pop cleanly from offset 0 without FIFO lock deadlock!
+        let repopped = broker
+            .pop_message(PopMessageRequest {
+                consumer_group: "cg-del-clean".into(),
+                topic: "live.t".into(),
+                queue_id: 0,
+                max_msg_nums: 2,
+                invisible_time_ms: 5_000,
+                poll_time_ms: 0,
+                filter: SubscriptionFilter::Tag("*".into()),
+                order: true,
+            })
+            .await
+            .unwrap();
+        assert!(
+            !repopped.items.is_empty(),
+            "recreated subscription group must not deadlock on leaked FIFO locks or stale pop_offsets"
+        );
+
+        // 6) ClientRegistry removes stale subscriptions on updated heartbeat and clears offline groups immediately.
+        broker.record_heartbeat(&ClientHeartbeat {
+            client_id: "c-sub-1".into(),
+            client_addr: "127.0.0.1:41001".into(),
+            language: "RUST".into(),
+            version: 1,
+            producer_groups: Vec::new(),
+            consumer_groups: vec![ConsumerGroupHeartbeat {
+                group_name: "cg-reg".into(),
+                consume_type: "CONSUME_PASSIVELY".into(),
+                message_model: "CLUSTERING".into(),
+                consume_from_where: "CONSUME_FROM_LAST_OFFSET".into(),
+                subscriptions: vec![
+                    SubscriptionData {
+                        topic: "sub.a".into(),
+                        sub_string: "*".into(),
+                        expression_type: "TAG".into(),
+                        tags_set: Default::default(),
+                        code_set: Default::default(),
+                        sub_version: 1,
+                    },
+                    SubscriptionData {
+                        topic: "sub.b".into(),
+                        sub_string: "*".into(),
+                        expression_type: "TAG".into(),
+                        tags_set: Default::default(),
+                        code_set: Default::default(),
+                        sub_version: 1,
+                    },
+                ],
+            }],
+        });
+        assert!(
+            broker
+                .query_topic_consume_by_who("sub.a")
+                .contains(&"cg-reg".to_string())
+        );
+        broker.record_heartbeat(&ClientHeartbeat {
+            client_id: "c-sub-1".into(),
+            client_addr: "127.0.0.1:41001".into(),
+            language: "RUST".into(),
+            version: 1,
+            producer_groups: Vec::new(),
+            consumer_groups: vec![ConsumerGroupHeartbeat {
+                group_name: "cg-reg".into(),
+                consume_type: "CONSUME_PASSIVELY".into(),
+                message_model: "CLUSTERING".into(),
+                consume_from_where: "CONSUME_FROM_LAST_OFFSET".into(),
+                subscriptions: vec![SubscriptionData {
+                    topic: "sub.b".into(),
+                    sub_string: "*".into(),
+                    expression_type: "TAG".into(),
+                    tags_set: Default::default(),
+                    code_set: Default::default(),
+                    sub_version: 2,
+                }],
+            }],
+        });
+        assert!(
+            !broker
+                .query_topic_consume_by_who("sub.a")
+                .contains(&"cg-reg".to_string()),
+            "ClientRegistry must drop unsubscribed topics on refreshed heartbeat"
+        );
+        broker.unregister_client("c-sub-1", None, Some("cg-reg"));
+        assert!(
+            broker.consumer_connection("cg-reg").is_none(),
+            "consumer_connection must not return offline/empty groups after unregister_client"
+        );
+
+        broker.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
+    }
+}

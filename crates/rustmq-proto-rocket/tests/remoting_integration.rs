@@ -1868,3 +1868,36 @@ async fn acl_blocks_non_admin_broker_and_namesrv_mutations_and_cross_topic_reads
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn namesrv_hides_tbw102_when_auto_create_topic_disabled() {
+    let dir = tempdir().unwrap();
+    let mut cfg = make_cfg(dir.path());
+    cfg.rocketmq.auto_create_topic = false;
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    let ns_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ns_addr = ns_listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let ns_task = tokio::spawn(start_namesrv(ns_listener, Arc::clone(&broker), shutdown_rx));
+
+    let mut ns = TcpStream::connect(ns_addr).await.unwrap();
+    let route_cmd = RemotingCommand::new_request(
+        request_code::GET_ROUTEINFO_BY_TOPIC,
+        1,
+        SerializeType::Json,
+    )
+    .with_ext("topic", AUTO_CREATE_TOPIC_KEY_TOPIC);
+    let resp = rpc(&mut ns, &route_cmd).await;
+    assert_eq!(
+        resp.code,
+        response_code::TOPIC_NOT_EXIST,
+        "NameServer must not expose TBW102 route when auto_create_topic=false"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = ns_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

@@ -346,6 +346,18 @@ fn handle_get_route_info(broker: &RocketMqBroker, cmd: &RemotingCommand) -> Remo
         );
     };
 
+    if topic == rustmq_core_rocket::constants::AUTO_CREATE_TOPIC_KEY_TOPIC
+        && !broker.auto_create_topic_enabled()
+    {
+        return RemotingCommand::create_response(
+            cmd,
+            response_code::TOPIC_NOT_EXIST,
+            Some(format!(
+                "No topic route info in name server for the topic: {topic}"
+            )),
+        );
+    }
+
     let topic_cfg = match broker.get_topic(topic) {
         Some(cfg) => cfg,
         None => {
