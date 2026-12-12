@@ -40,6 +40,7 @@ fn base_ephemeral_config(data_dir: &std::path::Path, node_id: u64) -> RustMqConf
     cfg.node.data_dir = data_dir.to_path_buf();
     cfg.storage.segment_size = ByteSize(1024 * 1024);
     cfg.storage.group_commit_max_batch_bytes = ByteSize(256 * 1024);
+    cfg.storage.disk_usage_watermark = 0.99;
     cfg.observability.admin_listen_addr = "127.0.0.1:0".parse().unwrap();
     cfg.observability.prometheus_enabled = false;
     cfg.rabbitmq.enabled = true;
