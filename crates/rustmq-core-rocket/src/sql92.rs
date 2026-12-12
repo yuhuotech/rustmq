@@ -7,18 +7,33 @@ use std::collections::BTreeMap;
 use rustmq_common::{Result, RustMqError};
 
 /// Evaluates a standard RocketMQ Tag expression (`*` or `TagA || TagB`) against a message tag.
+/// Matches `CompiledFilter` semantics: empty expressions, `"||"`, or any `"*"` branch match all.
 pub fn match_tag_expression(expr: &str, msg_tag: Option<&str>) -> bool {
     let trimmed = expr.trim();
     if trimmed.is_empty() || trimmed == "*" {
         return true;
     }
-    let Some(tag) = msg_tag else {
-        return false;
-    };
-    if tag.is_empty() {
-        return false;
+    let mut has_concrete_branch = false;
+    let mut matched = false;
+    for part in trimmed.split("||") {
+        let branch = part.trim();
+        if branch == "*" {
+            return true;
+        }
+        if !branch.is_empty() {
+            has_concrete_branch = true;
+            if let Some(tag) = msg_tag
+                && !tag.is_empty()
+                && branch == tag
+            {
+                matched = true;
+            }
+        }
     }
-    trimmed.split("||").any(|part| part.trim() == tag)
+    if !has_concrete_branch {
+        return true;
+    }
+    matched
 }
 
 const MAX_SQL92_INPUT_LEN: usize = 16 * 1024;
@@ -340,6 +355,11 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
                     let v: f64 = raw.parse().map_err(|e| {
                         RustMqError::Protocol(format!("invalid float '{raw}': {e}"))
                     })?;
+                    if !v.is_finite() {
+                        return Err(RustMqError::Protocol(format!(
+                            "non-finite float literal '{raw}' in SQL92 expression"
+                        )));
+                    }
                     tokens.push(Token::Float(v));
                 } else {
                     let v: i64 = raw.parse().map_err(|e| {
@@ -450,8 +470,56 @@ impl Parser {
         self.parse_primary()
     }
 
+    fn is_parenthesized_value_predicate(&self) -> bool {
+        let mut idx = self.pos;
+        let mut parens = 0usize;
+        while matches!(self.tokens.get(idx), Some(Token::LParen)) {
+            parens += 1;
+            idx += 1;
+        }
+        if parens == 0 {
+            return false;
+        }
+        if !matches!(
+            self.tokens.get(idx),
+            Some(
+                Token::Ident(_)
+                    | Token::Str(_)
+                    | Token::Int(_)
+                    | Token::Float(_)
+                    | Token::True
+                    | Token::False
+                    | Token::Null
+            )
+        ) {
+            return false;
+        }
+        idx += 1;
+        for _ in 0..parens {
+            if !matches!(self.tokens.get(idx), Some(Token::RParen)) {
+                return false;
+            }
+            idx += 1;
+        }
+        matches!(
+            self.tokens.get(idx),
+            Some(
+                Token::Eq
+                    | Token::Ne
+                    | Token::Lt
+                    | Token::Le
+                    | Token::Gt
+                    | Token::Ge
+                    | Token::Is
+                    | Token::Between
+                    | Token::In
+                    | Token::Not
+            )
+        )
+    }
+
     fn parse_primary(&mut self) -> Result<BoolExpr> {
-        if matches!(self.peek(), Some(Token::LParen)) {
+        if matches!(self.peek(), Some(Token::LParen)) && !self.is_parenthesized_value_predicate() {
             self.next();
             self.enter_depth()?;
             let inner = self.parse_or();
@@ -624,6 +692,19 @@ impl Parser {
     }
 
     fn parse_value(&mut self) -> Result<ValueExpr> {
+        if matches!(self.peek(), Some(Token::LParen)) {
+            self.next();
+            self.enter_depth()?;
+            let inner = self.parse_value();
+            self.exit_depth();
+            let inner = inner?;
+            if !matches!(self.next(), Some(Token::RParen)) {
+                return Err(RustMqError::Protocol(
+                    "missing closing ')' around SQL92 value expression".into(),
+                ));
+            }
+            return Ok(inner);
+        }
         match self.next() {
             Some(Token::Ident(s)) => Ok(ValueExpr::Ident(s)),
             Some(Token::Str(s)) => Ok(ValueExpr::Str(s)),
@@ -743,15 +824,14 @@ fn compare_values(left: &RuntimeVal<'_>, right: &RuntimeVal<'_>, op: CompOp) -> 
     }
 
     // Numeric comparison when either side is an Int/Float literal, OR when comparing two
-    // property values with an ordering operator and both parse cleanly as numbers.
-    let both_props_numeric_order = matches!(left, RuntimeVal::Prop(_))
+    // property values that both parse cleanly as finite numbers (consistent across =, <>, <, <=, >, >=).
+    let both_props_numeric = matches!(left, RuntimeVal::Prop(_))
         && matches!(right, RuntimeVal::Prop(_))
-        && matches!(op, CompOp::Lt | CompOp::Le | CompOp::Gt | CompOp::Ge)
         && to_f64(left).is_some()
         && to_f64(right).is_some();
     let numeric_targeted = matches!(left, RuntimeVal::Int(_) | RuntimeVal::Float(_))
         || matches!(right, RuntimeVal::Int(_) | RuntimeVal::Float(_))
-        || both_props_numeric_order;
+        || both_props_numeric;
     if numeric_targeted {
         let ord = match (to_int(left), to_int(right)) {
             (Some(li), Some(ri)) => Some(li.cmp(&ri)),
@@ -803,8 +883,8 @@ fn to_int(val: &RuntimeVal<'_>) -> Option<i64> {
 fn to_f64(val: &RuntimeVal<'_>) -> Option<f64> {
     match val {
         RuntimeVal::Int(i) => Some(*i as f64),
-        RuntimeVal::Float(f) => Some(*f),
-        RuntimeVal::Prop(s) => s.trim().parse::<f64>().ok(),
+        RuntimeVal::Float(f) if f.is_finite() => Some(*f),
+        RuntimeVal::Prop(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
         _ => None,
     }
 }
@@ -923,5 +1003,56 @@ mod tests {
         assert!(null_is_null.evaluate(&props));
         let eq_null = Sql92Expr::parse("a = NULL").unwrap();
         assert!(!eq_null.evaluate(&props));
+    }
+
+    #[test]
+    fn sql92_rejects_non_finite_unifies_numeric_eq_supports_paren_values_and_tag_wildcard() {
+        // 1) Non-finite float literals and "inf"/"NaN" property strings must not compare as numbers.
+        assert!(
+            Sql92Expr::parse("a > 1e999").is_err(),
+            "overflowing float literal 1e999 must fail parsing"
+        );
+        let mut props = BTreeMap::new();
+        props.insert("code".into(), "inf".into());
+        props.insert("nan_prop".into(), "NaN".into());
+        props.insert("a".into(), "10".into());
+        props.insert("b".into(), "10.0".into());
+        assert!(
+            !Sql92Expr::parse("code > 100").unwrap().evaluate(&props),
+            "string property 'inf' must not evaluate > 100 as true"
+        );
+        assert!(
+            !Sql92Expr::parse("nan_prop <> 1").unwrap().evaluate(&props),
+            "string property 'NaN' must not coerce to float"
+        );
+
+        // 2) Two numeric properties must compare consistently across =, <>, >=, <=, BETWEEN.
+        assert!(
+            Sql92Expr::parse("a = b").unwrap().evaluate(&props),
+            "a='10' and b='10.0' must satisfy a = b consistently with a >= b AND a <= b"
+        );
+        assert!(
+            !Sql92Expr::parse("a <> b").unwrap().evaluate(&props),
+            "a='10' and b='10.0' must not satisfy a <> b"
+        );
+
+        // 3) Parenthesized value expressions must parse and evaluate cleanly.
+        assert!(Sql92Expr::parse("(a) = (10)").unwrap().evaluate(&props));
+        assert!(
+            Sql92Expr::parse("((a)) BETWEEN (5) AND (20)")
+                .unwrap()
+                .evaluate(&props)
+        );
+        assert!(
+            Sql92Expr::parse("(a) IS NOT NULL AND (a) IN ((10), (20))")
+                .unwrap()
+                .evaluate(&props)
+        );
+
+        // 4) match_tag_expression must match CompiledFilter on wildcard/empty branches.
+        assert!(match_tag_expression("TagA || *", Some("Other")));
+        assert!(match_tag_expression("TagA || *", None));
+        assert!(match_tag_expression("||", Some("Any")));
+        assert!(match_tag_expression("||", None));
     }
 }
