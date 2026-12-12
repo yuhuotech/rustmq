@@ -2347,3 +2347,162 @@ async fn amqp10_state_machine_delivery_ids_interleaved_transfers_flow_dispositio
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn amqp10_rejects_unattached_transfer_and_streams_multiframe_across_small_window() {
+    let dir = tempdir().unwrap();
+    let (addr, broker, storage, shutdown_tx, server_task) = start_test_broker(dir.path()).await;
+
+    // 1) Transfer with more=true on an unattached handle must be rejected immediately (not buffered).
+    {
+        let mut c = TestAmqp10Client::connect_sasl_plain(addr, "guest", "guest", None, Some(512)).await;
+        c.send_perf(
+            0,
+            &Performative::Begin(Begin {
+                remote_channel: None,
+                next_outgoing_id: 0,
+                incoming_window: 10,
+                outgoing_window: 10,
+                handle_max: Some(64),
+            }),
+        )
+        .await;
+        assert!(matches!(c.recv_perf().await.1, Performative::Begin(_)));
+
+        // Send Transfer(more=true) on handle 999 which was NEVER attached.
+        c.send_transfer(
+            0,
+            &Transfer {
+                handle: 999,
+                delivery_id: Some(0),
+                delivery_tag: Some(Bytes::from_static(b"bad")),
+                more: true,
+                ..Default::default()
+            },
+            b"fake-payload-bytes",
+        )
+        .await;
+        // Connection must close (EOF or Close performative), NOT keep alive buffering unattached handles.
+        let mut buf = [0u8; 64];
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match c.stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => return true,
+                    Ok(_) => continue,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(closed, "Transfer on unattached handle must terminate connection instead of buffering");
+    }
+
+    // 2) Multi-frame message needing >= 5 frames at max_frame_size=512 delivered across tiny incoming_window=2!
+    broker
+        .declare_queue(None, Some("guest"), "/", "smallwin.q", QueueDeclareOptions::default())
+        .unwrap();
+    let big_payload = Bytes::from(vec![b'Z'; 2200]);
+    broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "smallwin.q".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: big_payload.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut c = TestAmqp10Client::connect_sasl_plain(addr, "guest", "guest", None, Some(512)).await;
+    c.send_perf(
+        0,
+        &Performative::Begin(Begin {
+            remote_channel: None,
+            next_outgoing_id: 0,
+            incoming_window: 2,
+            outgoing_window: 10,
+            handle_max: Some(64),
+        }),
+    )
+    .await;
+    assert!(matches!(c.recv_perf().await.1, Performative::Begin(_)));
+    c.send_perf(
+        0,
+        &Performative::Attach(Attach {
+            name: "smallwin-rcv".into(),
+            handle: 0,
+            role: true,
+            source: Some(Source {
+                address: Some("/queues/smallwin.q".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert!(matches!(c.recv_perf().await.1, Performative::Attach(_)));
+
+    // Grant credit=1 with incoming_window=2 -> server sends first 2 frames (more=true), pauses,
+    // and resumes remaining frames as client sends Flow replenishing incoming_window!
+    c.send_perf(
+        0,
+        &Performative::Flow(Flow {
+            next_incoming_id: Some(0),
+            incoming_window: 2,
+            next_outgoing_id: 0,
+            outgoing_window: 10,
+            handle: Some(0),
+            delivery_count: Some(0),
+            link_credit: Some(1),
+            ..Default::default()
+        }),
+    )
+    .await;
+
+    let mut reassembled = BytesMut::new();
+    let mut frames_received = 0u32;
+    loop {
+        let (_, perf, payload) = tokio::time::timeout(Duration::from_secs(2), c.recv_perf())
+            .await
+            .expect("multi-frame delivery must make progress across small incoming_window");
+        let Performative::Transfer(tr) = perf else {
+            panic!("expected Transfer frame, got {perf:?}");
+        };
+        reassembled.extend_from_slice(&payload);
+        frames_received += 1;
+        if !tr.more {
+            break;
+        }
+        // Replenish incoming_window by 2 after every 2 frames received.
+        if frames_received.is_multiple_of(2) {
+            c.send_perf(
+                0,
+                &Performative::Flow(Flow {
+                    next_incoming_id: Some(frames_received),
+                    incoming_window: 2,
+                    next_outgoing_id: 0,
+                    outgoing_window: 10,
+                    handle: None,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        }
+    }
+    assert!(
+        frames_received >= 5,
+        "expected >= 5 frames at max_frame_size=512, got {frames_received}"
+    );
+    let decoded = Amqp10Message::decode(&reassembled).unwrap();
+    assert_eq!(decoded.body_bytes().unwrap(), big_payload);
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

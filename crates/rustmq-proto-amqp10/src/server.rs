@@ -61,6 +61,14 @@ struct IncomingLink {
     credit: u32,
 }
 
+struct PendingOutgoingDelivery {
+    delivery_id: u32,
+    broker_ch_id: u16,
+    broker_delivery_tag: u64,
+    pre_settled: bool,
+    remaining_frames: VecDeque<Bytes>,
+}
+
 struct OutgoingLink {
     remote_handle: u32,
     broker_ch_id: u16,
@@ -69,6 +77,7 @@ struct OutgoingLink {
     credit: u32,
     pre_settled: bool,
     unacked_count: usize,
+    pending_delivery: Option<PendingOutgoingDelivery>,
     buffered: VecDeque<DeliveredMessage>,
 }
 
@@ -104,6 +113,7 @@ struct SessionState {
     links_by_remote_handle: HashMap<u32, u32>,
     links: HashMap<u32, LinkState>,
     in_progress_transfers: HashMap<u32, PendingTransfer>,
+    pending_transfer_bytes: usize,
     outgoing_deliveries: BTreeMap<u32, OutgoingDelivery>,
 }
 
@@ -127,6 +137,7 @@ impl SessionState {
             links_by_remote_handle: HashMap::new(),
             links: HashMap::new(),
             in_progress_transfers: HashMap::new(),
+            pending_transfer_bytes: 0,
             outgoing_deliveries: BTreeMap::new(),
         }
     }
@@ -1302,6 +1313,7 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
                         credit: 0,
                         pre_settled,
                         unacked_count: 0,
+                        pending_delivery: None,
                         buffered: VecDeque::new(),
                     }),
                 );
@@ -1339,12 +1351,110 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Flush any remaining frames of an in-progress multi-frame outgoing delivery up to
+/// `session.remote_incoming_window`. Returns `Ok(true)` when no pending frames remain,
+/// or `Ok(false)` when still paused waiting for peer window replenishment.
+async fn flush_pending_outgoing_frames<W: AsyncWrite + Unpin>(
+    conn: &mut ConnectionState,
+    remote_channel: u16,
+    local_handle: u32,
+    writer: &mut W,
+) -> Result<bool> {
+    let to_write = {
+        let Some(session) = conn.sessions.get_mut(&remote_channel) else {
+            return Ok(false);
+        };
+        let Some(LinkState::Outgoing(out_link)) = session.links.get_mut(&local_handle) else {
+            return Ok(false);
+        };
+        let Some(pending) = out_link.pending_delivery.as_mut() else {
+            return Ok(true);
+        };
+        if session.remote_incoming_window == 0 {
+            let bch = out_link.broker_ch_id;
+            let _ = conn.broker.set_channel_flow(conn.conn_id, bch, false);
+            return Ok(false);
+        }
+        let max_send = (session.remote_incoming_window as usize).min(pending.remaining_frames.len());
+        let mut chunk = Vec::with_capacity(max_send);
+        for _ in 0..max_send {
+            if let Some(f) = pending.remaining_frames.pop_front() {
+                chunk.push(f);
+            }
+        }
+        let finished = pending.remaining_frames.is_empty();
+        let completed = if finished {
+            out_link.pending_delivery.take()
+        } else {
+            None
+        };
+        let bch = out_link.broker_ch_id;
+        let pause_flow = !finished || out_link.credit == 0;
+        (chunk, completed, bch, pause_flow)
+    };
+
+    let (chunk, completed, broker_ch_id, pause_flow) = to_write;
+    let frames_sent = chunk.len() as u32;
+    for raw_frame in chunk {
+        writer.write_all(&raw_frame).await?;
+    }
+
+    if let Some(session) = conn.sessions.get_mut(&remote_channel) {
+        session.next_outgoing_id = session.next_outgoing_id.wrapping_add(frames_sent);
+        session.remote_incoming_window = session.remote_incoming_window.saturating_sub(frames_sent);
+        if let Some(ref done) = completed
+            && !done.pre_settled
+        {
+            session.outgoing_deliveries.insert(
+                done.delivery_id,
+                OutgoingDelivery {
+                    link_handle: local_handle,
+                    broker_ch_id: done.broker_ch_id,
+                    broker_delivery_tag: done.broker_delivery_tag,
+                },
+            );
+        }
+    }
+
+    if let Some(done) = completed {
+        if done.pre_settled {
+            if let Some(session) = conn.sessions.get(&remote_channel)
+                && let Some(LinkState::Outgoing(out_link)) = session.links.get(&local_handle)
+            {
+                if out_link.buffered.is_empty() && session.remote_incoming_window > 0 {
+                    conn.sync_outgoing_link_flow(out_link);
+                } else {
+                    let _ = conn
+                        .broker
+                        .set_channel_flow(conn.conn_id, out_link.broker_ch_id, false);
+                }
+            }
+            let _ = conn
+                .broker
+                .basic_ack(conn.conn_id, done.broker_ch_id, done.broker_delivery_tag, false);
+        } else if pause_flow {
+            let _ = conn
+                .broker
+                .set_channel_flow(conn.conn_id, broker_ch_id, false);
+        }
+        Ok(true)
+    } else {
+        let _ = conn
+            .broker
+            .set_channel_flow(conn.conn_id, broker_ch_id, false);
+        Ok(false)
+    }
+}
+
 async fn flush_outgoing_link_buffer<W: AsyncWrite + Unpin>(
     conn: &mut ConnectionState,
     remote_channel: u16,
     local_handle: u32,
     writer: &mut W,
 ) -> Result<()> {
+    if !flush_pending_outgoing_frames(conn, remote_channel, local_handle, writer).await? {
+        return Ok(());
+    }
     loop {
         let next_msg = {
             let Some(session) = conn.sessions.get_mut(&remote_channel) else {
@@ -1356,7 +1466,7 @@ async fn flush_outgoing_link_buffer<W: AsyncWrite + Unpin>(
             let Some(LinkState::Outgoing(out_link)) = session.links.get_mut(&local_handle) else {
                 return Ok(());
             };
-            if out_link.credit == 0 {
+            if out_link.pending_delivery.is_some() || out_link.credit == 0 {
                 return Ok(());
             }
             let Some(msg) = out_link.buffered.pop_front() else {
@@ -1429,7 +1539,8 @@ async fn handle_flow<W: AsyncWrite + Unpin>(
                     .iter()
                     .filter_map(|(&lh, link)| match link {
                         LinkState::Outgoing(o)
-                            if Some(lh) != local_handle_opt && o.credit > 0 =>
+                            if Some(lh) != local_handle_opt
+                                && (o.pending_delivery.is_some() || o.credit > 0) =>
                         {
                             Some(lh)
                         }
@@ -1445,25 +1556,33 @@ async fn handle_flow<W: AsyncWrite + Unpin>(
     }
 
     // Sync broker flow for woken outgoing links and the targeted outgoing link.
-    let mut sync_targets: Vec<(u16, u32, usize)> = Vec::new();
+    // Never pull more messages from the broker while session incoming window is 0 or a link has backlog.
+    let mut sync_targets: Vec<(u16, u32, usize, bool)> = Vec::new();
     if let Some(session) = conn.sessions.get(&remote_channel) {
         if is_target_outgoing
             && let Some(lh) = local_handle_opt
             && let Some(LinkState::Outgoing(o)) = session.links.get(&lh)
         {
-            sync_targets.push((o.broker_ch_id, o.credit, o.unacked_count));
+            let allow_flow = o.pending_delivery.is_none()
+                && o.buffered.is_empty()
+                && session.remote_incoming_window > 0;
+            sync_targets.push((o.broker_ch_id, o.credit, o.unacked_count, allow_flow));
         }
         for lh in &other_outgoing_handles {
-            if let Some(LinkState::Outgoing(o)) = session.links.get(lh)
-                && o.buffered.is_empty()
-                && session.remote_incoming_window > 0
-            {
-                sync_targets.push((o.broker_ch_id, o.credit, o.unacked_count));
+            if let Some(LinkState::Outgoing(o)) = session.links.get(lh) {
+                let allow_flow = o.pending_delivery.is_none()
+                    && o.buffered.is_empty()
+                    && session.remote_incoming_window > 0;
+                sync_targets.push((o.broker_ch_id, o.credit, o.unacked_count, allow_flow));
             }
         }
     }
-    for (broker_ch_id, credit, unacked_count) in sync_targets {
-        sync_broker_flow_params(&conn.broker, conn.conn_id, broker_ch_id, credit, unacked_count);
+    for (broker_ch_id, credit, unacked_count, allow_flow) in sync_targets {
+        if allow_flow {
+            sync_broker_flow_params(&conn.broker, conn.conn_id, broker_ch_id, credit, unacked_count);
+        } else {
+            let _ = conn.broker.set_channel_flow(conn.conn_id, broker_ch_id, false);
+        }
     }
 
     if is_target_outgoing || !other_outgoing_handles.is_empty() {
@@ -1499,7 +1618,10 @@ async fn handle_flow<W: AsyncWrite + Unpin>(
                     session.outgoing_window,
                 );
                 if let Some(LinkState::Outgoing(out_link)) = session.links.get_mut(&local_handle) {
-                    if flow.drain && out_link.credit > 0 {
+                    let available_count =
+                        (out_link.buffered.len() + usize::from(out_link.pending_delivery.is_some()))
+                            as u32;
+                    if flow.drain && out_link.credit > 0 && available_count == 0 {
                         out_link.delivery_count =
                             out_link.delivery_count.wrapping_add(out_link.credit);
                         out_link.credit = 0;
@@ -1526,7 +1648,7 @@ async fn handle_flow<W: AsyncWrite + Unpin>(
                             handle: Some(local_handle),
                             delivery_count: Some(out_link.delivery_count),
                             link_credit: Some(out_link.credit),
-                            available: Some(out_link.buffered.len() as u32),
+                            available: Some(available_count),
                             drain: flow.drain,
                             echo: false,
                         };
@@ -1604,14 +1726,34 @@ async fn handle_transfer<W: AsyncWrite + Unpin>(
                 "AMQP 1.0 Transfer on unknown session channel {remote_channel}"
             )));
         };
+        // Validate handle maps to an attached incoming link BEFORE buffering any payload bytes.
+        let Some(&local_handle) = session.links_by_remote_handle.get(&transfer.handle) else {
+            return Err(RustMqError::Protocol(format!(
+                "AMQP 1.0 Transfer on unknown link handle {}",
+                transfer.handle
+            )));
+        };
+        if !matches!(session.links.get(&local_handle), Some(LinkState::Incoming(_))) {
+            return Err(RustMqError::Protocol(format!(
+                "AMQP 1.0 Transfer on non-incoming link handle {}",
+                transfer.handle
+            )));
+        }
+
         session.next_incoming_id = session.next_incoming_id.wrapping_add(1);
 
         if transfer.aborted {
-            session.in_progress_transfers.remove(&transfer.handle);
+            if let Some(removed) = session.in_progress_transfers.remove(&transfer.handle) {
+                session.pending_transfer_bytes = session
+                    .pending_transfer_bytes
+                    .saturating_sub(removed.payload.len());
+            }
             return Ok(());
         }
 
         if let Some(mut pending) = session.in_progress_transfers.remove(&transfer.handle) {
+            let old_len = pending.payload.len();
+            session.pending_transfer_bytes = session.pending_transfer_bytes.saturating_sub(old_len);
             if let Some(id) = transfer.delivery_id
                 && id != pending.delivery_id
             {
@@ -1620,14 +1762,19 @@ async fn handle_transfer<W: AsyncWrite + Unpin>(
                     transfer.handle
                 )));
             }
-            if pending.payload.len().saturating_add(payload.len()) > MAX_PENDING_TRANSFER_BYTES {
+            let new_total = session
+                .pending_transfer_bytes
+                .saturating_add(old_len)
+                .saturating_add(payload.len());
+            if new_total > MAX_PENDING_TRANSFER_BYTES {
                 return Err(RustMqError::Protocol(
-                    "AMQP 1.0 multi-frame transfer exceeds maximum message size".into(),
+                    "AMQP 1.0 multi-frame transfer exceeds maximum session pending bytes".into(),
                 ));
             }
             pending.payload.extend_from_slice(&payload);
             pending.settled |= transfer.settled.unwrap_or(false);
             if transfer.more {
+                session.pending_transfer_bytes = new_total;
                 session.in_progress_transfers.insert(transfer.handle, pending);
                 return Ok(());
             }
@@ -1638,9 +1785,13 @@ async fn handle_transfer<W: AsyncWrite + Unpin>(
                 pending.payload.freeze(),
             )
         } else {
-            if payload.len() > MAX_PENDING_TRANSFER_BYTES {
+            if session
+                .pending_transfer_bytes
+                .saturating_add(payload.len())
+                > MAX_PENDING_TRANSFER_BYTES
+            {
                 return Err(RustMqError::Protocol(
-                    "AMQP 1.0 transfer exceeds maximum message size".into(),
+                    "AMQP 1.0 transfer exceeds maximum session pending bytes".into(),
                 ));
             }
             let delivery_id = transfer
@@ -1648,6 +1799,8 @@ async fn handle_transfer<W: AsyncWrite + Unpin>(
                 .unwrap_or_else(|| session.next_incoming_id.wrapping_sub(1));
             let settled = transfer.settled.unwrap_or(false);
             if transfer.more {
+                session.pending_transfer_bytes =
+                    session.pending_transfer_bytes.saturating_add(payload.len());
                 session.in_progress_transfers.insert(
                     transfer.handle,
                     PendingTransfer {
@@ -1860,8 +2013,8 @@ async fn handle_broker_event<W: AsyncWrite + Unpin>(
 }
 
 /// Deliver a broker message onto an AMQP 1.0 outgoing link.
-/// Returns `Ok(true)` if the message was transmitted on the wire, or `Ok(false)` if buffered
-/// due to exhausted link credit or insufficient session incoming window.
+/// Returns `Ok(true)` if all frames of the message were transmitted, or `Ok(false)` if paused
+/// waiting on link credit or session incoming window replenishment.
 async fn deliver_to_outgoing_link<W: AsyncWrite + Unpin>(
     conn: &mut ConnectionState,
     remote_channel: u16,
@@ -1882,37 +2035,42 @@ async fn deliver_to_outgoing_link<W: AsyncWrite + Unpin>(
             session.next_delivery_id,
             out_link.pre_settled,
             out_link.credit,
+            out_link.pending_delivery.is_some(),
             !out_link.buffered.is_empty(),
             session.remote_incoming_window,
         )
     };
-    let (local_channel, delivery_id, pre_settled, credit, has_buffered, remote_in_window) = preview;
+    let (
+        local_channel,
+        delivery_id,
+        pre_settled,
+        credit,
+        has_pending_frames,
+        has_buffered,
+        remote_in_window,
+    ) = preview;
 
-    let frames_to_send = if credit > 0 && remote_in_window > 0 && (from_buffer || !has_buffered) {
-        let amqp_msg = Amqp10Message::from_delivered(&msg);
-        let encoded_msg = amqp_msg.encode()?;
-        let delivery_tag = Bytes::copy_from_slice(&msg.delivery_tag.to_be_bytes());
-        let max_frame = conn.peer_max_frame_size as usize;
-        let frames = build_transfer_frames(
-            local_channel,
-            local_handle,
-            delivery_id,
-            delivery_tag,
-            pre_settled,
-            &encoded_msg,
-            max_frame,
-        )?;
-        let needed_frames = u32::try_from(frames.len()).unwrap_or(u32::MAX);
-        if needed_frames <= remote_in_window {
-            Some(frames)
+    let frames_opt =
+        if !has_pending_frames && credit > 0 && remote_in_window > 0 && (from_buffer || !has_buffered)
+        {
+            let amqp_msg = Amqp10Message::from_delivered(&msg);
+            let encoded_msg = amqp_msg.encode()?;
+            let delivery_tag = Bytes::copy_from_slice(&msg.delivery_tag.to_be_bytes());
+            let max_frame = conn.peer_max_frame_size as usize;
+            Some(build_transfer_frames(
+                local_channel,
+                local_handle,
+                delivery_id,
+                delivery_tag,
+                pre_settled,
+                &encoded_msg,
+                max_frame,
+            )?)
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
 
-    let (broker_ch_id, pause_flow, frames) = {
+    {
         let Some(session) = conn.sessions.get_mut(&remote_channel) else {
             return Ok(false);
         };
@@ -1920,7 +2078,7 @@ async fn deliver_to_outgoing_link<W: AsyncWrite + Unpin>(
             return Ok(false);
         };
 
-        let Some(frames) = frames_to_send else {
+        let Some(frames) = frames_opt else {
             out_link.unacked_count += 1;
             if from_buffer {
                 out_link.buffered.push_front(msg);
@@ -1935,53 +2093,19 @@ async fn deliver_to_outgoing_link<W: AsyncWrite + Unpin>(
         out_link.credit -= 1;
         out_link.delivery_count = out_link.delivery_count.wrapping_add(1);
         session.next_delivery_id = session.next_delivery_id.wrapping_add(1);
-        let broker_ch_id = out_link.broker_ch_id;
-        let pause_flow = out_link.credit == 0;
         if !pre_settled {
             out_link.unacked_count += 1;
         }
-        (broker_ch_id, pause_flow, frames)
-    };
-
-    let frames_sent = frames.len() as u32;
-    for raw_frame in frames {
-        writer.write_all(&raw_frame).await?;
+        out_link.pending_delivery = Some(PendingOutgoingDelivery {
+            delivery_id,
+            broker_ch_id: out_link.broker_ch_id,
+            broker_delivery_tag: msg.delivery_tag,
+            pre_settled,
+            remaining_frames: VecDeque::from(frames),
+        });
     }
 
-    if let Some(session) = conn.sessions.get_mut(&remote_channel) {
-        session.next_outgoing_id = session.next_outgoing_id.wrapping_add(frames_sent);
-        session.remote_incoming_window = session.remote_incoming_window.saturating_sub(frames_sent);
-        if !pre_settled {
-            session.outgoing_deliveries.insert(
-                delivery_id,
-                OutgoingDelivery {
-                    link_handle: local_handle,
-                    broker_ch_id,
-                    broker_delivery_tag: msg.delivery_tag,
-                },
-            );
-        }
-    }
-
-    if pre_settled {
-        // Sync flow BEFORE acking so broker never pops past remaining link credit.
-        if let Some(LinkState::Outgoing(out_link)) = conn
-            .sessions
-            .get(&remote_channel)
-            .and_then(|s| s.links.get(&local_handle))
-        {
-            conn.sync_outgoing_link_flow(out_link);
-        }
-        let _ = conn
-            .broker
-            .basic_ack(conn.conn_id, broker_ch_id, msg.delivery_tag, false);
-    } else if pause_flow {
-        let _ = conn
-            .broker
-            .set_channel_flow(conn.conn_id, broker_ch_id, false);
-    }
-
-    Ok(true)
+    flush_pending_outgoing_frames(conn, remote_channel, local_handle, writer).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2248,7 +2372,11 @@ async fn handle_detach<W: AsyncWrite + Unpin>(
             return Ok(());
         };
         let link = session.links.remove(&local_handle);
-        session.in_progress_transfers.remove(&detach.handle);
+        if let Some(removed) = session.in_progress_transfers.remove(&detach.handle) {
+            session.pending_transfer_bytes = session
+                .pending_transfer_bytes
+                .saturating_sub(removed.payload.len());
+        }
         session
             .outgoing_deliveries
             .retain(|_, d| d.link_handle != local_handle);

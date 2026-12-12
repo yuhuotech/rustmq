@@ -77,7 +77,11 @@ pub fn parse_amqp_uri(raw: &str) -> Result<AmqpEndpoint> {
     }
 
     let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    if without_query.len() < 7 || !without_query[..7].eq_ignore_ascii_case("amqp://") {
+    if without_query
+        .as_bytes()
+        .get(..7)
+        .is_none_or(|p| !p.eq_ignore_ascii_case(b"amqp://"))
+    {
         return Err(RustMqError::Config(format!(
             "unsupported AMQP URI '{safe_uri}' (expected 'local' or 'amqp://...')"
         )));
@@ -1952,4 +1956,15 @@ fn json_uri(obj: &serde_json::Map<String, JsonValue>, keys: &[&str]) -> Option<S
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_amqp_uri;
+
+    #[test]
+    fn parse_amqp_uri_rejects_non_ascii_without_utf8_boundary_panic() {
+        assert!(parse_amqp_uri("中文://127.0.0.1:5672").is_err());
+        assert!(parse_amqp_uri("éééé").is_err());
+    }
 }

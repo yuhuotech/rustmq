@@ -622,3 +622,138 @@ async fn management_https_slow_handshake_does_not_block_concurrent_clients() {
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn monitoring_plus_policymaker_cannot_access_other_vhost_policies_or_parameters() {
+    use rustmq_core_rmq::{PermissionMeta, VHostMeta};
+
+    let dir = tempdir().unwrap();
+    let mut cfg = RustMqConfig::default();
+    cfg.node.data_dir = dir.path().join("data");
+    cfg.storage.segment_size = ByteSize(1024 * 1024);
+    cfg.storage.group_commit_max_batch_bytes = ByteSize(256 * 1024);
+    cfg.rocketmq.enabled = false;
+    cfg.validate().unwrap();
+
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    for vh in ["team-a", "team-b"] {
+        broker
+            .put_vhost(VHostMeta {
+                name: vh.into(),
+                description: String::new(),
+                tags: Vec::new(),
+                default_queue_type: "classic".into(),
+                tracing: false,
+            })
+            .unwrap();
+    }
+    broker
+        .put_user(
+            "mp_user",
+            Some("mp_pw"),
+            None,
+            vec!["monitoring".into(), "policymaker".into()],
+        )
+        .unwrap();
+    broker
+        .set_permission(PermissionMeta {
+            user: "mp_user".into(),
+            vhost: "team-a".into(),
+            configure: ".*".into(),
+            write: ".*".into(),
+            read: ".*".into(),
+        })
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let b_ref = Arc::clone(&broker);
+    let srv_handle = tokio::spawn(async move {
+        start_management_server(listener, b_ref, shutdown_rx)
+            .await
+            .unwrap();
+    });
+
+    // Admin seeds a secret shovel parameter in team-b.
+    let shovel_body = json!({
+        "value": {
+            "src-uri": "amqp://secret:pass@127.0.0.1:5672/team-b",
+            "src-queue": "q1",
+            "dest-uri": "amqp://local/team-b",
+            "dest-queue": "q2"
+        }
+    })
+    .to_string();
+    let (st, _) = http_request(
+        addr,
+        "PUT",
+        "/api/parameters/shovel/team-b/secret-shovel",
+        Some(("guest", "guest")),
+        Some(&shovel_body),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let mp = Some(("mp_user", "mp_pw"));
+
+    // monitoring+policymaker MUST NOT read team-b parameters via list or get.
+    let (st, all_params) = http_request(addr, "GET", "/api/parameters", mp, None).await;
+    assert_eq!(st, 200);
+    let all_json: serde_json::Value = serde_json::from_str(&all_params).unwrap();
+    assert_eq!(all_json.as_array().unwrap().len(), 0);
+
+    let (st, comp_params) = http_request(addr, "GET", "/api/parameters/shovel", mp, None).await;
+    assert_eq!(st, 200);
+    let comp_json: serde_json::Value = serde_json::from_str(&comp_params).unwrap();
+    assert_eq!(comp_json.as_array().unwrap().len(), 0);
+
+    let (st, _) = http_request(
+        addr,
+        "GET",
+        "/api/parameters/shovel/team-b/secret-shovel",
+        mp,
+        None,
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // monitoring+policymaker MUST NOT write or delete policies or parameters in team-b.
+    let (st, _) = http_request(
+        addr,
+        "PUT",
+        "/api/policies/team-b/evil-pol",
+        mp,
+        Some(r#"{"pattern":".*","definition":{"max-length":1}}"#),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    let (st, _) = http_request(
+        addr,
+        "PUT",
+        "/api/parameters/shovel/team-b/steal",
+        mp,
+        Some(r#"{"value":{"src-uri":"local","dest-uri":"local"}}"#),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // Legitimate policy mutation in authorized vhost team-a still succeeds.
+    let (st, _) = http_request(
+        addr,
+        "PUT",
+        "/api/policies/team-a/ok-pol",
+        mp,
+        Some(r#"{"pattern":".*","definition":{"max-length":10}}"#),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_handle.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

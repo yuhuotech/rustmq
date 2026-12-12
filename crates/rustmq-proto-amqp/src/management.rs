@@ -335,6 +335,12 @@ impl AuthUser {
     fn can_access_vhost(&self, broker: &RabbitMqBroker, vhost: &str) -> bool {
         self.is_monitoring() || broker.user_meta_has_vhost_access(&self.0, vhost).is_ok()
     }
+
+    /// Strict vhost authorization without the `monitoring` read-all bypass, required for
+    /// policy mutations and runtime parameter (shovel/federation secret) access.
+    fn can_manage_vhost(&self, broker: &RabbitMqBroker, vhost: &str) -> bool {
+        self.is_admin() || broker.user_meta_has_vhost_access(&self.0, vhost).is_ok()
+    }
 }
 
 fn forbidden_response(reason: &str) -> Response {
@@ -393,6 +399,21 @@ fn require_vhost_access(
     } else {
         Err(forbidden_response(&format!(
             "User '{}' does not have access to vhost '{vhost}'",
+            auth.0.name
+        )))
+    }
+}
+
+fn require_strict_vhost_access(
+    broker: &RabbitMqBroker,
+    auth: &AuthUser,
+    vhost: &str,
+) -> std::result::Result<(), Response> {
+    if auth.can_manage_vhost(broker, vhost) {
+        Ok(())
+    } else {
+        Err(forbidden_response(&format!(
+            "User '{}' does not have management access to vhost '{vhost}'",
             auth.0.name
         )))
     }
@@ -1717,9 +1738,7 @@ async fn put_policy(
     if let Err(resp) = require_policymaker(&auth) {
         return resp;
     }
-    if !auth.is_admin()
-        && let Err(resp) = require_vhost_access(&broker, &auth, &vhost)
-    {
+    if let Err(resp) = require_strict_vhost_access(&broker, &auth, &vhost) {
         return resp;
     }
     let policy = PolicyMeta {
@@ -1744,9 +1763,7 @@ async fn delete_policy(
     if let Err(resp) = require_policymaker(&auth) {
         return resp;
     }
-    if !auth.is_admin()
-        && let Err(resp) = require_vhost_access(&broker, &auth, &vhost)
-    {
+    if let Err(resp) = require_strict_vhost_access(&broker, &auth, &vhost) {
         return resp;
     }
     match broker.delete_policy(&vhost, &name) {
@@ -1778,7 +1795,7 @@ async fn list_all_parameters(auth: AuthUser, State(broker): State<AppState>) -> 
     let list: Vec<JsonValue> = broker
         .list_parameters(None, None)
         .into_iter()
-        .filter(|p| auth.can_access_vhost(&broker, &p.vhost))
+        .filter(|p| auth.can_manage_vhost(&broker, &p.vhost))
         .map(param_to_json)
         .collect();
     (StatusCode::OK, Json(JsonValue::Array(list))).into_response()
@@ -1795,7 +1812,7 @@ async fn list_component_parameters(
     let list: Vec<JsonValue> = broker
         .list_parameters(Some(&component), None)
         .into_iter()
-        .filter(|p| auth.can_access_vhost(&broker, &p.vhost))
+        .filter(|p| auth.can_manage_vhost(&broker, &p.vhost))
         .map(param_to_json)
         .collect();
     (StatusCode::OK, Json(JsonValue::Array(list))).into_response()
@@ -1809,9 +1826,7 @@ async fn list_component_vhost_parameters(
     if let Err(resp) = require_policymaker(&auth) {
         return resp;
     }
-    if !auth.is_admin()
-        && let Err(resp) = require_vhost_access(&broker, &auth, &vhost)
-    {
+    if let Err(resp) = require_strict_vhost_access(&broker, &auth, &vhost) {
         return resp;
     }
     if broker.get_vhost(&vhost).is_none() {
@@ -1833,9 +1848,7 @@ async fn get_parameter(
     if let Err(resp) = require_policymaker(&auth) {
         return resp;
     }
-    if !auth.is_admin()
-        && let Err(resp) = require_vhost_access(&broker, &auth, &vhost)
-    {
+    if let Err(resp) = require_strict_vhost_access(&broker, &auth, &vhost) {
         return resp;
     }
     match broker.get_parameter(&component, &vhost, &name) {
@@ -1858,9 +1871,7 @@ async fn put_parameter(
     if let Err(resp) = require_policymaker(&auth) {
         return resp;
     }
-    if !auth.is_admin()
-        && let Err(resp) = require_vhost_access(&broker, &auth, &vhost)
-    {
+    if let Err(resp) = require_strict_vhost_access(&broker, &auth, &vhost) {
         return resp;
     }
     let param = RuntimeParameter {
@@ -1883,9 +1894,7 @@ async fn delete_parameter(
     if let Err(resp) = require_policymaker(&auth) {
         return resp;
     }
-    if !auth.is_admin()
-        && let Err(resp) = require_vhost_access(&broker, &auth, &vhost)
-    {
+    if let Err(resp) = require_strict_vhost_access(&broker, &auth, &vhost) {
         return resp;
     }
     match broker.delete_parameter(&component, &vhost, &name) {

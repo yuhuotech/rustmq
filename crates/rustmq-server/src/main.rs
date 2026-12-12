@@ -225,16 +225,25 @@ async fn cmd_admin_http(
     body: Option<&str>,
 ) -> Result<()> {
     let trimmed = endpoint.trim();
-    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    if trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
         return Err(RustMqError::Config(
             "admin CLI does not support https:// endpoints directly; use http:// or a local TLS tunnel".into(),
         ));
     }
-    let host_port = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("HTTP://"))
-        .unwrap_or(trimmed)
-        .trim_end_matches('/');
+    let host_port = if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
+        &trimmed[7..]
+    } else {
+        trimmed
+    }
+    .trim_end_matches('/');
     let mut stream = TcpStream::connect(host_port).await?;
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
     if let Some(b) = body {
@@ -345,6 +354,12 @@ mod tests {
         assert!(
             err.to_string().contains("https"),
             "https endpoint must be explicitly rejected, got: {err}"
+        );
+        // Non-ASCII endpoint spanning byte index 8 must return Err instead of panicking on UTF-8 boundary.
+        assert!(
+            cmd_admin_http("中文测试:9090", "GET", "/healthz", None)
+                .await
+                .is_err()
         );
     }
 }

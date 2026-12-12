@@ -691,6 +691,54 @@ fn encode_array_element(ctor: u8, val: &Value, out: &mut BytesMut) -> Result<()>
 }
 
 const MAX_DECODE_NODES: usize = 65_536;
+const MAX_DECODE_CLONE_BYTES: usize = 4 * 1024 * 1024;
+
+fn consume_nodes(budget: &mut usize, count: usize) -> Result<()> {
+    if *budget < count {
+        return Err(RustMqError::Protocol(
+            "AMQP 1.0 value exceeds maximum decoded element budget".into(),
+        ));
+    }
+    *budget -= count;
+    Ok(())
+}
+
+fn value_clone_cost(val: &Value) -> (usize, usize) {
+    match val {
+        Value::String(s) | Value::Symbol(s) => (1, s.len()),
+        Value::Binary(b) => (1, b.len()),
+        Value::List(items) | Value::Array(items) => {
+            let mut nodes = 1usize;
+            let mut bytes = 0usize;
+            for item in items {
+                let (n, b) = value_clone_cost(item);
+                nodes = nodes.saturating_add(n);
+                bytes = bytes.saturating_add(b);
+            }
+            (nodes, bytes)
+        }
+        Value::Map(entries) => {
+            let mut nodes = 1usize;
+            let mut bytes = 0usize;
+            for (k, v) in entries {
+                let (kn, kb) = value_clone_cost(k);
+                let (vn, vb) = value_clone_cost(v);
+                nodes = nodes.saturating_add(kn).saturating_add(vn);
+                bytes = bytes.saturating_add(kb).saturating_add(vb);
+            }
+            (nodes, bytes)
+        }
+        Value::Described(d, inner) => {
+            let (dn, db) = value_clone_cost(d);
+            let (in_, ib) = value_clone_cost(inner);
+            (
+                1usize.saturating_add(dn).saturating_add(in_),
+                db.saturating_add(ib),
+            )
+        }
+        _ => (1, 0),
+    }
+}
 
 /// Decode a single AMQP 1.0 `Value` from `input`, advancing `input` past the consumed bytes.
 pub fn decode_value(input: &mut &[u8]) -> Result<Value> {
@@ -770,14 +818,37 @@ fn decode_value_depth(input: &mut &[u8], depth: usize, budget: &mut usize) -> Re
 #[derive(Debug, Clone)]
 enum ArrayCtor {
     Primitive(u8),
-    Described(Value, Box<ArrayCtor>),
+    Described {
+        desc: Value,
+        desc_nodes: usize,
+        desc_bytes: usize,
+        inner: Box<ArrayCtor>,
+    },
 }
 
 impl ArrayCtor {
     fn is_zero_width(&self) -> bool {
         match self {
             Self::Primitive(code) => matches!(code, 0x40..=0x45),
-            Self::Described(_, inner) => inner.is_zero_width(),
+            Self::Described { inner, .. } => inner.is_zero_width(),
+        }
+    }
+
+    fn per_element_cost(&self) -> (usize, usize) {
+        match self {
+            Self::Primitive(_) => (1, 0),
+            Self::Described {
+                desc_nodes,
+                desc_bytes,
+                inner,
+                ..
+            } => {
+                let (in_, ib) = inner.per_element_cost();
+                (
+                    1usize.saturating_add(*desc_nodes).saturating_add(in_),
+                    desc_bytes.saturating_add(ib),
+                )
+            }
         }
     }
 }
@@ -792,8 +863,14 @@ fn decode_array_ctor(input: &mut &[u8], depth: usize, budget: &mut usize) -> Res
     let code = take_u8(input)?;
     if code == 0x00 {
         let desc = decode_value_depth(input, depth + 1, budget)?;
+        let (desc_nodes, desc_bytes) = value_clone_cost(&desc);
         let inner = decode_array_ctor(input, depth + 1, budget)?;
-        Ok(ArrayCtor::Described(desc, Box::new(inner)))
+        Ok(ArrayCtor::Described {
+            desc,
+            desc_nodes,
+            desc_bytes,
+            inner: Box::new(inner),
+        })
     } else {
         Ok(ArrayCtor::Primitive(code))
     }
@@ -808,7 +885,13 @@ fn decode_array_element(
     consume_node(budget)?;
     match ctor {
         ArrayCtor::Primitive(code) => decode_body_for_code(*code, input, depth, budget),
-        ArrayCtor::Described(desc, inner) => {
+        ArrayCtor::Described {
+            desc,
+            desc_nodes,
+            inner,
+            ..
+        } => {
+            consume_nodes(budget, *desc_nodes)?;
             let val = decode_array_element(inner, input, depth + 1, budget)?;
             Ok(Value::Described(Box::new(desc.clone()), Box::new(val)))
         }
@@ -1046,10 +1129,16 @@ fn decode_array_items(
 ) -> Result<Value> {
     let ctor = decode_array_ctor(sub, depth, budget)?;
     let is_zero_width = ctor.is_zero_width();
-    if count > *budget {
+    let (nodes_per_elem, bytes_per_elem) = ctor.per_element_cost();
+    if count.saturating_mul(nodes_per_elem) > *budget {
         return Err(RustMqError::Protocol(format!(
-            "AMQP 1.0 array count {count} exceeds remaining decode budget ({})",
+            "AMQP 1.0 array count {count} (cost {nodes_per_elem}/elem) exceeds remaining decode budget ({})",
             *budget
+        )));
+    }
+    if count.saturating_mul(bytes_per_elem) > MAX_DECODE_CLONE_BYTES {
+        return Err(RustMqError::Protocol(format!(
+            "AMQP 1.0 described array count {count} exceeds maximum descriptor clone memory budget"
         )));
     }
     if !is_zero_width && count > sub.len() {
@@ -1093,6 +1182,43 @@ mod tests {
         assert!(
             decode_value(&mut bomb_cur).is_err(),
             "AMQP 1.0 zero-width array amplification bomb must be rejected by node budget"
+        );
+
+        // Deep-clone amplification bomb: 29-byte outer array32(count=24_000) whose descriptor is
+        // an inner array32(count=16_000, Null) -> 384M nodes if cloned without charging desc cost!
+        let mut inner = vec![0xf0];
+        inner.extend_from_slice(&5u32.to_be_bytes());
+        inner.extend_from_slice(&16_000u32.to_be_bytes());
+        inner.push(0x40);
+        let mut outer = vec![0xf0];
+        let outer_size = (4 + 1 + inner.len() + 1) as u32;
+        outer.extend_from_slice(&outer_size.to_be_bytes());
+        outer.extend_from_slice(&24_000u32.to_be_bytes());
+        outer.push(0x00); // described ctor
+        outer.extend_from_slice(&inner);
+        outer.push(0x40); // zero-width Null element
+        let mut outer_cur = outer.as_slice();
+        assert!(
+            decode_value(&mut outer_cur).is_err(),
+            "described array deep-clone OOM bomb must be rejected before allocation"
+        );
+
+        // Large string descriptor clone bomb: 30_000 * 60 KiB string descriptor (~1.8 GiB)
+        let mut str_desc = vec![0xb1]; // str32
+        let big_str = vec![b'A'; 60_000];
+        str_desc.extend_from_slice(&(big_str.len() as u32).to_be_bytes());
+        str_desc.extend_from_slice(&big_str);
+        let mut str_outer = vec![0xf0];
+        let str_outer_size = (4 + 1 + str_desc.len() + 1) as u32;
+        str_outer.extend_from_slice(&str_outer_size.to_be_bytes());
+        str_outer.extend_from_slice(&30_000u32.to_be_bytes());
+        str_outer.push(0x00);
+        str_outer.extend_from_slice(&str_desc);
+        str_outer.push(0x40);
+        let mut str_cur = str_outer.as_slice();
+        assert!(
+            decode_value(&mut str_cur).is_err(),
+            "described array large-string clone bomb must be rejected before allocation"
         );
     }
 }
