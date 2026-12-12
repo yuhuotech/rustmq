@@ -27,6 +27,7 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(80);
 const ELECTION_TIMEOUT_MIN_MS: u64 = 250;
 const ELECTION_TIMEOUT_MAX_MS: u64 = 500;
 const RAFT_RPC_TIMEOUT: Duration = Duration::from_millis(250);
+const INSTALL_SNAPSHOT_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const PROPOSE_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ENTRIES_PER_APPEND: usize = 256;
 const GROUP_CMD_CHANNEL_CAP: usize = 2048;
@@ -163,11 +164,13 @@ enum RpcReplyEvent {
     },
     Append {
         from_peer: u64,
+        rpc_id: u64,
         req_term: u64,
         resp: Result<AppendEntriesResp>,
     },
     Snapshot {
         from_peer: u64,
+        rpc_id: u64,
         req_term: u64,
         last_included_index: u64,
         resp: Result<InstallSnapshotResp>,
@@ -273,6 +276,7 @@ impl RaftGroupHandle {
             next_index: HashMap::new(),
             match_index: HashMap::new(),
             in_flight: HashMap::new(),
+            next_rpc_id: 1,
             needs_replicate: HashSet::new(),
             pending_proposals: BTreeMap::new(),
             transfer_waiters: Vec::new(),
@@ -622,7 +626,8 @@ struct GroupDriver {
     votes_received: HashSet<u64>,
     next_index: HashMap<u64, u64>,
     match_index: HashMap<u64, u64>,
-    in_flight: HashMap<u64, Instant>,
+    in_flight: HashMap<u64, (u64, Instant)>,
+    next_rpc_id: u64,
     needs_replicate: HashSet<u64>,
     pending_proposals: BTreeMap<u64, PendingProposal>,
     transfer_waiters: Vec<oneshot::Sender<Result<()>>>,
@@ -769,10 +774,17 @@ impl GroupDriver {
             },
             RpcReplyEvent::Append {
                 from_peer,
+                rpc_id,
                 req_term,
                 resp,
             } => {
-                self.in_flight.remove(&from_peer);
+                if self
+                    .in_flight
+                    .get(&from_peer)
+                    .is_some_and(|(id, _)| *id == rpc_id)
+                {
+                    self.in_flight.remove(&from_peer);
+                }
                 match resp {
                     Ok(r) => self.on_append_reply(from_peer, req_term, r).await,
                     Err(e) => {
@@ -788,11 +800,18 @@ impl GroupDriver {
             }
             RpcReplyEvent::Snapshot {
                 from_peer,
+                rpc_id,
                 req_term,
                 last_included_index,
                 resp,
             } => {
-                self.in_flight.remove(&from_peer);
+                if self
+                    .in_flight
+                    .get(&from_peer)
+                    .is_some_and(|(id, _)| *id == rpc_id)
+                {
+                    self.in_flight.remove(&from_peer);
+                }
                 match resp {
                     Ok(r) => {
                         self.on_snapshot_reply(from_peer, req_term, last_included_index, r)
@@ -1352,6 +1371,9 @@ impl GroupDriver {
         let term = self.storage.current_term();
         let snapshot_index = self.storage.snapshot_index();
 
+        let rpc_id = self.next_rpc_id;
+        self.next_rpc_id = self.next_rpc_id.wrapping_add(1);
+
         // Lagging follower needs InstallSnapshot because its next_index was compacted away.
         if next_idx <= snapshot_index {
             let snap_term = self.storage.snapshot_term();
@@ -1361,7 +1383,8 @@ impl GroupDriver {
             let event_tx = self.event_tx.clone();
             let load_fut = self.storage.load_snapshot_data_owned();
 
-            self.in_flight.insert(peer_id, Instant::now());
+            let deadline = Instant::now() + INSTALL_SNAPSHOT_RPC_TIMEOUT + RAFT_RPC_TIMEOUT;
+            self.in_flight.insert(peer_id, (rpc_id, deadline));
             tokio::spawn(async move {
                 let res = match load_fut.await {
                     Ok(data) => {
@@ -1377,7 +1400,7 @@ impl GroupDriver {
                             .send_rpc(
                                 peer_id,
                                 WireRequest::InstallSnapshot(req),
-                                Duration::from_secs(2),
+                                INSTALL_SNAPSHOT_RPC_TIMEOUT,
                             )
                             .await
                             .and_then(|resp| match resp {
@@ -1392,6 +1415,7 @@ impl GroupDriver {
                 };
                 let _ = event_tx.send(RpcReplyEvent::Snapshot {
                     from_peer: peer_id,
+                    rpc_id,
                     req_term: term,
                     last_included_index: snapshot_index,
                     resp: res,
@@ -1414,7 +1438,8 @@ impl GroupDriver {
             leader_commit: self.commit_index,
         };
 
-        self.in_flight.insert(peer_id, Instant::now());
+        self.in_flight
+            .insert(peer_id, (rpc_id, Instant::now() + RAFT_RPC_TIMEOUT * 2));
         let transport = Arc::clone(&self.transport);
         let event_tx = self.event_tx.clone();
 
@@ -1431,6 +1456,7 @@ impl GroupDriver {
                 });
             let _ = event_tx.send(RpcReplyEvent::Append {
                 from_peer: peer_id,
+                rpc_id,
                 req_term: term,
                 resp: res,
             });
@@ -1698,43 +1724,52 @@ impl GroupDriver {
         any_advanced
     }
 
-    async fn on_applier_registered(&mut self) {
-        let Some(applier) = self.appliers.get(self.group_id) else {
-            return;
-        };
-
+    async fn deliver_pending_snapshot(&mut self, applier: &Arc<dyn StateMachineApplier>) -> bool {
         let snap_idx = self.storage.snapshot_index();
-        if snap_idx > self.delivered_snapshot_index && self.delivered_index < snap_idx {
-            match self.storage.load_snapshot_data().await {
-                Ok(data) => {
-                    if let Err(e) = applier.apply_snapshot(self.group_id, snap_idx, &data) {
-                        error!(
-                            group_id = self.group_id,
-                            node_id = self.node_id,
-                            index = snap_idx,
-                            error = %e,
-                            "state machine apply_snapshot failed during applier catch-up"
-                        );
-                    }
-                    self.delivered_snapshot_index = snap_idx;
-                    self.delivered_index = self.delivered_index.max(snap_idx);
-                }
-                Err(e) => {
+        if snap_idx <= self.delivered_snapshot_index || self.delivered_index >= snap_idx {
+            return true;
+        }
+        match self.storage.load_snapshot_data().await {
+            Ok(data) => {
+                if let Err(e) = applier.apply_snapshot(self.group_id, snap_idx, &data) {
                     error!(
                         group_id = self.group_id,
+                        node_id = self.node_id,
+                        index = snap_idx,
                         error = %e,
-                        "failed to load snapshot data during applier catch-up"
+                        "state machine apply_snapshot failed during applier catch-up"
                     );
                 }
+                self.delivered_snapshot_index = snap_idx;
+                self.delivered_index = self.delivered_index.max(snap_idx);
+                true
+            }
+            Err(e) => {
+                error!(
+                    group_id = self.group_id,
+                    error = %e,
+                    "failed to load snapshot data during applier catch-up"
+                );
+                false
             }
         }
+    }
 
+    async fn on_applier_registered(&mut self) {
+        if self.appliers.get(self.group_id).is_none() {
+            return;
+        }
         self.apply_committed_entries().await;
         self.publish_status();
     }
 
     async fn apply_committed_entries(&mut self) {
         let applier = self.appliers.get(self.group_id);
+        if let Some(ref sm) = applier
+            && !self.deliver_pending_snapshot(sm).await
+        {
+            return;
+        }
         let start_from = if applier.is_some() {
             self.delivered_index
         } else {
@@ -2155,9 +2190,7 @@ impl GroupDriver {
 
     fn expire_stale_in_flight(&mut self) {
         let now = Instant::now();
-        let max_age = RAFT_RPC_TIMEOUT * 2;
-        self.in_flight
-            .retain(|_, started| now.duration_since(*started) < max_age);
+        self.in_flight.retain(|_, (_, deadline)| now < *deadline);
     }
 
     fn resolve_transfer_waiters(&mut self) {
@@ -2185,5 +2218,117 @@ fn initial_election_delay(group_id: u32, node_id: u64, sorted_peers: &[u64]) -> 
     } else {
         let base = 310 + (slot as u64) * 85;
         Duration::from_millis(base + rng.random_range(0..=55))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use parking_lot::Mutex;
+    use rustmq_config::StorageConfig;
+    use rustmq_storage::RedbKvStore;
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::transport::{DispatchFuture, RpcDispatcher};
+
+    struct NoopDispatcher;
+    impl RpcDispatcher for NoopDispatcher {
+        fn dispatch(self: Arc<Self>, _req: WireRequest) -> DispatchFuture {
+            Box::pin(async { WireResponse::Error("noop".into()) })
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingApplier {
+        events: Mutex<Vec<String>>,
+    }
+
+    impl StateMachineApplier for RecordingApplier {
+        fn apply(&self, _group_id: u32, index: u64, payload: &[u8]) -> Result<()> {
+            self.events.lock().push(format!(
+                "apply:{index}:{}",
+                String::from_utf8_lossy(payload)
+            ));
+            Ok(())
+        }
+
+        fn apply_snapshot(&self, _group_id: u32, index: u64, data: &[u8]) -> Result<()> {
+            self.events.lock().push(format!(
+                "snap:{index}:{}",
+                String::from_utf8_lossy(data)
+            ));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn applier_receives_snapshot_when_append_entries_runs_before_registration_notice() {
+        let dir = tempdir().unwrap();
+        let meta_kv = Arc::new(RedbKvStore::open(dir.path().join("meta.redb")).unwrap());
+        let wal_dir = dir.path().join("group-1");
+        let storage_cfg = StorageConfig::default();
+
+        // Pre-populate storage with a snapshot at index 5 (term 1) and no entries.
+        {
+            let mut st =
+                RaftGroupStorage::open(1, &wal_dir, &storage_cfg, Arc::clone(&meta_kv)).unwrap();
+            st.install_snapshot(5, 1, b"snap-5".to_vec()).await.unwrap();
+            st.close().await.unwrap();
+        }
+
+        let st = RaftGroupStorage::open(1, &wal_dir, &storage_cfg, Arc::clone(&meta_kv)).unwrap();
+        let (transport, listener) =
+            RaftTransport::bind(2, "127.0.0.1:0".parse().unwrap(), &[])
+                .await
+                .unwrap();
+        transport.start_server(listener, Arc::new(NoopDispatcher));
+        let appliers = Arc::new(ApplierRegistry::new());
+        let handle = RaftGroupHandle::spawn(
+            1,
+            2,
+            vec![1, 2, 3],
+            st,
+            Arc::clone(&transport),
+            Arc::clone(&appliers),
+        );
+
+        // Register the applier in the shared registry WITHOUT calling notify_applier_registered()
+        // yet — simulating the race where an AppendEntries RPC beats GroupCommand::ApplierRegistered.
+        let rec = Arc::new(RecordingApplier::default());
+        appliers.register_group(1, Arc::clone(&rec) as Arc<dyn StateMachineApplier>);
+
+        let resp = handle
+            .handle_append_entries(AppendEntriesReq {
+                group_id: 1,
+                term: 2,
+                leader_id: 1,
+                prev_log_index: 5,
+                prev_log_term: 1,
+                entries: vec![LogEntry {
+                    index: 6,
+                    term: 2,
+                    kind: LogEntryKind::Normal,
+                    payload: b"entry-6".to_vec(),
+                }],
+                leader_commit: 6,
+            })
+            .await;
+        assert!(resp.success);
+        handle
+            .wait_for_applied(6, Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        let events = rec.events.lock().clone();
+        assert_eq!(
+            events,
+            vec!["snap:5:snap-5".to_string(), "apply:6:entry-6".to_string()]
+        );
+
+        handle.shutdown().await.unwrap();
+        transport.shutdown().await;
     }
 }

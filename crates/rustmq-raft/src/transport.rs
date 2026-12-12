@@ -333,14 +333,30 @@ impl PeerClient {
         match conn.call(encoded.clone(), timeout).await {
             Ok(resp_bytes) => WireResponse::decode(resp_bytes),
             Err(first_err) => {
-                if !reused {
-                    if conn.is_closed() {
-                        self.invalidate(&conn).await;
-                    }
+                let is_timeout = matches!(
+                    &first_err,
+                    RustMqError::Io(io_err) if io_err.kind() == io::ErrorKind::TimedOut
+                );
+                let is_transport_broken = conn.is_closed()
+                    || matches!(
+                        &first_err,
+                        RustMqError::Io(io_err)
+                            if matches!(
+                                io_err.kind(),
+                                io::ErrorKind::BrokenPipe
+                                    | io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::UnexpectedEof
+                            )
+                    );
+                if is_timeout || !is_transport_broken {
                     return Err(first_err);
                 }
-                // Stale pooled connection: invalidate and reconnect once.
+                // Connection is actually closed/broken: invalidate pooled slot.
                 self.invalidate(&conn).await;
+                if !reused {
+                    return Err(first_err);
+                }
+                // Stale pooled connection broke: reconnect once.
                 let (fresh_conn, _) = self.get_or_connect(connect_timeout).await?;
                 let resp_bytes = fresh_conn.call(encoded, timeout).await?;
                 WireResponse::decode(resp_bytes)
@@ -696,9 +712,16 @@ async fn read_frame<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Result<(
     let req_id = u64::from_be_bytes(id_buf);
 
     let payload_len = body_len - REQ_ID_LEN;
-    let mut payload = vec![0u8; payload_len];
+    let mut payload = Vec::with_capacity(payload_len.min(64 * 1024));
     if payload_len > 0 {
-        reader.read_exact(&mut payload).await?;
+        let mut limited = reader.take(payload_len as u64);
+        let n = limited.read_to_end(&mut payload).await?;
+        if n < payload_len {
+            return Err(RustMqError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("truncated TCP wire frame payload: expected {payload_len}, got {n}"),
+            )));
+        }
     }
     Ok((req_id, Bytes::from(payload)))
 }
@@ -715,5 +738,130 @@ fn fail_all_pending(
                 reason.to_string(),
             ))));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+    use crate::types::{TimeoutNowReq, TimeoutNowResp};
+
+    struct DelayDispatcher {
+        slow_calls: AtomicUsize,
+        ok_calls: AtomicUsize,
+    }
+
+    impl RpcDispatcher for DelayDispatcher {
+        fn dispatch(self: Arc<Self>, req: WireRequest) -> DispatchFuture {
+            Box::pin(async move {
+                match req {
+                    WireRequest::TimeoutNow(t) => {
+                        match t.group_id {
+                            1 => {
+                                self.slow_calls.fetch_add(1, Ordering::Relaxed);
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            }
+                            2 => {
+                                self.ok_calls.fetch_add(1, Ordering::Relaxed);
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                            }
+                            _ => {}
+                        }
+                        WireResponse::TimeoutNow(TimeoutNowResp {
+                            term: t.term,
+                            accepted: true,
+                        })
+                    }
+                    _ => WireResponse::Error("unexpected".into()),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_timeout_preserves_multiplexed_connection_and_concurrent_rpcs() {
+        let disp = Arc::new(DelayDispatcher {
+            slow_calls: AtomicUsize::new(0),
+            ok_calls: AtomicUsize::new(0),
+        });
+        let (server, server_listener) =
+            RaftTransport::bind(2, "127.0.0.1:0".parse().unwrap(), &[])
+                .await
+                .unwrap();
+        server.start_server(server_listener, Arc::clone(&disp) as Arc<dyn RpcDispatcher>);
+        let server_addr = server.local_addr();
+
+        let (client, client_listener) = RaftTransport::bind(
+            1,
+            "127.0.0.1:0".parse().unwrap(),
+            &[PeerConfig {
+                id: 2,
+                addr: server_addr,
+            }],
+        )
+        .await
+        .unwrap();
+        client.start_server(client_listener, Arc::clone(&disp) as Arc<dyn RpcDispatcher>);
+
+        // Warm up the pooled connection so subsequent calls have `reused == true`.
+        let warmup = client
+            .send_rpc(
+                2,
+                WireRequest::TimeoutNow(TimeoutNowReq {
+                    group_id: 3,
+                    term: 1,
+                    leader_id: 1,
+                }),
+                Duration::from_secs(1),
+            )
+            .await;
+        assert!(warmup.is_ok());
+
+        let slow_fut = client.send_rpc(
+            2,
+            WireRequest::TimeoutNow(TimeoutNowReq {
+                group_id: 1,
+                term: 1,
+                leader_id: 1,
+            }),
+            Duration::from_millis(50),
+        );
+        let concurrent_ok_fut = client.send_rpc(
+            2,
+            WireRequest::TimeoutNow(TimeoutNowReq {
+                group_id: 2,
+                term: 1,
+                leader_id: 1,
+            }),
+            Duration::from_secs(1),
+        );
+
+        let (slow_res, ok_res) = tokio::join!(slow_fut, concurrent_ok_fut);
+        assert!(
+            matches!(
+                slow_res,
+                Err(RustMqError::Io(ref e)) if e.kind() == io::ErrorKind::TimedOut
+            ),
+            "slow RPC should time out: {slow_res:?}"
+        );
+        assert!(
+            ok_res.is_ok(),
+            "concurrent RPC on same multiplexed connection must survive timeout of sibling RPC: {ok_res:?}"
+        );
+        assert_eq!(
+            disp.slow_calls.load(Ordering::Relaxed),
+            1,
+            "timed-out RPC must not be silently re-sent"
+        );
+        assert_eq!(
+            disp.ok_calls.load(Ordering::Relaxed),
+            1,
+            "sibling concurrent RPC must complete on the original connection without retry"
+        );
+
+        client.shutdown().await;
+        server.shutdown().await;
     }
 }

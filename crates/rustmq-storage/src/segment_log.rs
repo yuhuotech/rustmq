@@ -309,7 +309,7 @@ impl SegmentLog {
             return Err(RustMqError::Shutdown("segment log is closed".into()));
         }
 
-        let max_payload = (self.config.segment_size as usize).saturating_sub(RECORD_HEADER_SIZE);
+        let max_payload = max_payload_bytes(self.config.segment_size);
         for (_, payload) in &payloads {
             if payload.len() > max_payload {
                 return Err(RustMqError::RecordTooLarge {
@@ -676,23 +676,71 @@ impl WriterWorker {
 
     fn process_append_batch(&mut self, batch: &mut Vec<PendingAppend>) {
         let mut results: Vec<Vec<LogLocation>> = Vec::with_capacity(batch.len());
+        let mut committed_reqs: usize = 0;
+        let mut req_rolled_paths: Vec<PathBuf> = Vec::new();
+        let mut pre_req_base = self.active_base_offset;
+        let mut pre_req_local = self.active_local_pos;
         let mut err: Option<io::Error> = None;
 
         self.write_buf.clear();
 
-        for req in batch.iter() {
+        for (req_idx, req) in batch.iter().enumerate() {
+            let req_total_bytes: u64 = req
+                .payloads
+                .iter()
+                .map(|(_, p)| (RECORD_HEADER_SIZE + p.len()) as u64)
+                .sum();
+            let projected_local = self.active_local_pos + (self.write_buf.len() as u64);
+
+            // If this request will trigger a segment roll, first durably commit all previously
+            // accumulated requests in the group-commit batch so they cannot be rolled back or
+            // receive false errors if this request fails mid-roll.
+            if projected_local > 0 && projected_local + req_total_bytes > self.config.segment_size {
+                if req_total_bytes <= self.config.segment_size {
+                    match self.flush_buffer_and_roll() {
+                        Ok(_rolled_path) => {
+                            self.committed_offset
+                                .store(self.active_base_offset, Ordering::Release);
+                            committed_reqs = req_idx;
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                } else {
+                    if let Err(e) = self.commit_buffered_in_active() {
+                        err = Some(e);
+                        break;
+                    }
+                    committed_reqs = req_idx;
+                }
+            }
+
+            if req_total_bytes > self.config.segment_size {
+                // Track starting boundary so a multi-segment single append_batch can roll back
+                // cleanly if a subsequent segment roll or sync fails.
+                pre_req_base = self.active_base_offset;
+                pre_req_local = self.active_local_pos;
+                req_rolled_paths.clear();
+            }
+
             let mut req_locs = Vec::with_capacity(req.payloads.len());
             for (flags, payload) in &req.payloads {
                 let total_len = RECORD_HEADER_SIZE + payload.len();
-                let projected_local = self.active_local_pos + (self.write_buf.len() as u64);
+                let cur_local = self.active_local_pos + (self.write_buf.len() as u64);
 
                 // Roll to a new segment if adding this record would overflow segment_size.
-                if projected_local > 0
-                    && projected_local + (total_len as u64) > self.config.segment_size
-                    && let Err(e) = self.flush_buffer_and_roll()
-                {
-                    err = Some(e);
-                    break;
+                if cur_local > 0 && cur_local + (total_len as u64) > self.config.segment_size {
+                    match self.flush_buffer_and_roll() {
+                        Ok(rolled_path) => {
+                            req_rolled_paths.push(rolled_path);
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
                 }
 
                 let offset = self.active_base_offset
@@ -708,50 +756,120 @@ impl WriterWorker {
                 break;
             }
             results.push(req_locs);
+
+            // If this request spanned multiple segments, commit it immediately before the next
+            // request so rollback state stays scoped to a single request.
+            if !req_rolled_paths.is_empty() {
+                if let Err(e) = self.commit_buffered_in_active() {
+                    err = Some(e);
+                    break;
+                }
+                committed_reqs = req_idx + 1;
+                req_rolled_paths.clear();
+            }
         }
 
         if err.is_none()
-            && !self.write_buf.is_empty()
-            && let Err(e) = self.flush_write_buf()
-        {
-            err = Some(e);
-        }
-
-        if err.is_none()
-            && matches!(
-                self.config.flush_policy,
-                FlushPolicy::Sync | FlushPolicy::GroupCommit
-            )
-            && let Err(e) = self.sync_active_data()
+            && committed_reqs < batch.len()
+            && let Err(e) = self.commit_buffered_in_active()
         {
             err = Some(e);
         }
 
         match err {
             None => {
-                let new_committed = self.active_base_offset + self.active_local_pos;
-                self.committed_offset
-                    .store(new_committed, Ordering::Release);
                 for (req, locs) in batch.drain(..).zip(results) {
                     let _ = req.reply.send(Ok(locs));
                 }
             }
             Some(io_err) => {
-                // Restore active segment to safe committed boundary to avoid leaking partial writes.
-                let committed = self.committed_offset.load(Ordering::Acquire);
-                let safe_local = committed.saturating_sub(self.active_base_offset);
-                let _ = self.active_file.set_len(safe_local);
-                let _ = self.active_file.seek(SeekFrom::Start(safe_local));
-                self.active_local_pos = safe_local;
+                if !req_rolled_paths.is_empty() {
+                    self.rollback_rolled_segments(pre_req_base, pre_req_local, &req_rolled_paths);
+                } else {
+                    // Restore active segment to safe committed boundary to avoid leaking partial writes.
+                    let committed = self.committed_offset.load(Ordering::Acquire);
+                    let safe_local = committed.saturating_sub(self.active_base_offset);
+                    let _ = self.active_file.set_len(safe_local);
+                    let _ = self.active_file.seek(SeekFrom::Start(safe_local));
+                    self.active_local_pos = safe_local;
+                }
                 self.write_buf.clear();
+
                 let msg = io_err.to_string();
-                for req in batch.drain(..) {
-                    let _ = req
-                        .reply
-                        .send(Err(RustMqError::Io(io::Error::other(msg.clone()))));
+                let mut res_iter = results.into_iter();
+                for (idx, req) in batch.drain(..).enumerate() {
+                    if idx < committed_reqs
+                        && let Some(locs) = res_iter.next()
+                    {
+                        let _ = req.reply.send(Ok(locs));
+                    } else {
+                        let _ = req
+                            .reply
+                            .send(Err(RustMqError::Io(io::Error::other(msg.clone()))));
+                    }
                 }
             }
         }
+    }
+
+    fn commit_buffered_in_active(&mut self) -> io::Result<()> {
+        if !self.write_buf.is_empty() {
+            self.flush_write_buf()?;
+        }
+        if matches!(
+            self.config.flush_policy,
+            FlushPolicy::Sync | FlushPolicy::GroupCommit
+        ) {
+            self.sync_active_data()?;
+        }
+        let new_committed = self.active_base_offset + self.active_local_pos;
+        self.committed_offset
+            .store(new_committed, Ordering::Release);
+        Ok(())
+    }
+
+    fn rollback_rolled_segments(
+        &mut self,
+        pre_req_base: u64,
+        pre_req_local: u64,
+        rolled_paths: &[PathBuf],
+    ) {
+        let old = self.catalog.load();
+        let drop_count = rolled_paths.len();
+        let keep_len = old.segments.len().saturating_sub(drop_count);
+        if keep_len == 0 {
+            return;
+        }
+        let mut restored = Vec::with_capacity(keep_len);
+        for (i, seg) in old.segments.iter().take(keep_len).enumerate() {
+            restored.push(SegmentEntry {
+                base_offset: seg.base_offset,
+                sealed_end_offset: if i + 1 == keep_len {
+                    None
+                } else {
+                    seg.sealed_end_offset
+                },
+                reader: Arc::clone(&seg.reader),
+                path: seg.path.clone(),
+            });
+        }
+        let restore_path = restored[keep_len - 1].path.clone();
+        self.catalog
+            .store(Arc::new(SegmentCatalog { segments: restored }));
+
+        if let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&restore_path) {
+            let _ = file.set_len(pre_req_local);
+            let _ = file.seek(SeekFrom::Start(pre_req_local));
+            let _ = file.sync_data();
+            self.active_file = file;
+        }
+        self.active_base_offset = pre_req_base;
+        self.active_local_pos = pre_req_local;
+
+        for path in rolled_paths {
+            let _ = fs::remove_file(path);
+        }
+        let _ = sync_dir(&self.dir);
     }
 
     fn flush_write_buf(&mut self) -> io::Result<()> {
@@ -776,7 +894,7 @@ impl WriterWorker {
         Ok(())
     }
 
-    fn flush_buffer_and_roll(&mut self) -> io::Result<()> {
+    fn flush_buffer_and_roll(&mut self) -> io::Result<PathBuf> {
         self.flush_write_buf()?;
         if matches!(
             self.config.flush_policy,
@@ -834,7 +952,7 @@ impl WriterWorker {
             path = %next_path.display(),
             "rolled to new log segment"
         );
-        Ok(())
+        Ok(next_path)
     }
 
     fn handle_truncate_before(&mut self, min_keep_offset: u64) -> Result<usize> {
@@ -918,6 +1036,10 @@ impl WriterWorker {
         sync_dir(&self.dir)?;
         Ok(deleted_count)
     }
+}
+
+fn max_payload_bytes(segment_size: u64) -> usize {
+    (segment_size.min(u32::MAX as u64) as usize).saturating_sub(RECORD_HEADER_SIZE)
 }
 
 fn encode_record(buf: &mut Vec<u8>, flags: u16, payload: &[u8]) {
@@ -1325,6 +1447,52 @@ mod tests {
         assert_eq!(
             reopened.read_at(locs[last_idx].offset).unwrap().payload,
             Bytes::from(format!("retention-msg-{last_idx:04}-0123456789abcdef"))
+        );
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mid_batch_rollover_failure_rolls_back_atomically_without_resurrecting_writes() {
+        // Also verify max_payload_bytes caps above 4 GiB so record lengths never truncate u32.
+        assert_eq!(
+            super::max_payload_bytes(u64::from(u32::MAX) + 4096),
+            (u32::MAX as usize) - super::RECORD_HEADER_SIZE
+        );
+
+        let dir = tempdir().unwrap();
+        // Segment size = 100 bytes; each record = 12-byte header + 60-byte payload = 72 bytes.
+        // Record 0 fits in seg 0 (0..72); Record 1 rolls to seg 72 (72..144); Record 2 tries to roll to seg 144.
+        let log = SegmentLog::open(dir.path(), test_config(100)).unwrap();
+
+        // Pre-create a directory at segment 144's path so opening it with create_new(true) fails cleanly,
+        // while discover_segments ignores directories.
+        let blocker = super::segment_path(dir.path(), 144);
+        std::fs::create_dir(&blocker).unwrap();
+
+        let batch = vec![
+            Bytes::from(vec![b'a'; 60]),
+            Bytes::from(vec![b'b'; 60]),
+            Bytes::from(vec![b'c'; 60]),
+        ];
+        let err = log.append_batch(batch).await;
+        assert!(err.is_err(), "third record rollover must fail due to blocker dir");
+        assert_eq!(log.committed_offset(), 0);
+
+        // Remove blocker and verify a subsequent append works and does NOT resurrect failed records.
+        std::fs::remove_dir(&blocker).unwrap();
+        let loc = log.append(Bytes::from_static(b"after-fail")).await.unwrap();
+        assert_eq!(loc.offset, 0, "failed batch must have rolled back segment 0 completely");
+        assert_eq!(
+            log.read_at(0).unwrap().payload,
+            Bytes::from_static(b"after-fail")
+        );
+        log.close().await.unwrap();
+
+        let reopened = SegmentLog::open(dir.path(), test_config(100)).unwrap();
+        assert_eq!(reopened.committed_offset(), u64::from(loc.total_bytes));
+        assert_eq!(
+            reopened.read_at(0).unwrap().payload,
+            Bytes::from_static(b"after-fail")
         );
         reopened.close().await.unwrap();
     }

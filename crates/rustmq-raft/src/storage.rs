@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -174,10 +175,12 @@ impl RaftGroupStorage {
         };
         let wal = SegmentLog::open(wal_dir, wal_cfg)?;
 
-        let mut entries: Vec<LogEntry> = Vec::new();
-        let mut entry_wal_offsets: Vec<u64> = Vec::new();
-
         // Replay WAL records from min_offset to committed_offset.
+        // Because segment reclamation operates at segment granularity, the earliest surviving
+        // segment may begin with historical Append records that were later superseded by a
+        // TruncateFrom or CompactTo record in the same segment. Collect into a BTreeMap during
+        // replay and validate strict contiguity once all WAL records have been applied.
+        let mut replayed: BTreeMap<u64, (LogEntry, u64)> = BTreeMap::new();
         let mut cursor = wal.min_offset();
         let end = wal.committed_offset();
         while cursor < end {
@@ -193,31 +196,14 @@ impl RaftGroupStorage {
                         if entry.index <= meta.snapshot_index {
                             continue;
                         }
-                        let base = meta.snapshot_index + 1;
-                        let pos = (entry.index - base) as usize;
-                        if pos < entries.len() {
-                            entries.truncate(pos);
-                            entry_wal_offsets.truncate(pos);
-                        } else if pos > entries.len() {
-                            return Err(RustMqError::StorageCorrupt(format!(
-                                "non-contiguous Raft WAL entry in group {group_id}: expected index {}, got {}",
-                                base + entries.len() as u64,
-                                entry.index
-                            )));
-                        }
-                        entries.push(entry);
-                        entry_wal_offsets.push(rec.offset);
+                        let _ = replayed.split_off(&entry.index);
+                        replayed.insert(entry.index, (entry, rec.offset));
                     }
                     WalRecord::TruncateFrom { from_index } => {
                         if from_index <= meta.snapshot_index {
-                            entries.clear();
-                            entry_wal_offsets.clear();
+                            replayed.clear();
                         } else {
-                            let keep = (from_index - meta.snapshot_index - 1) as usize;
-                            if keep < entries.len() {
-                                entries.truncate(keep);
-                                entry_wal_offsets.truncate(keep);
-                            }
+                            let _ = replayed.split_off(&from_index);
                         }
                     }
                     WalRecord::CompactTo {
@@ -225,20 +211,25 @@ impl RaftGroupStorage {
                         snapshot_term,
                     } => {
                         if snapshot_index > meta.snapshot_index {
-                            let drop_count = (snapshot_index - meta.snapshot_index) as usize;
-                            if drop_count >= entries.len() {
-                                entries.clear();
-                                entry_wal_offsets.clear();
-                            } else {
-                                entries.drain(..drop_count);
-                                entry_wal_offsets.drain(..drop_count);
-                            }
+                            replayed = replayed.split_off(&(snapshot_index + 1));
                             meta.snapshot_index = snapshot_index;
                             meta.snapshot_term = snapshot_term;
                         }
                     }
                 }
             }
+        }
+
+        let mut entries: Vec<LogEntry> = Vec::with_capacity(replayed.len());
+        let mut entry_wal_offsets: Vec<u64> = Vec::with_capacity(replayed.len());
+        for (expected_index, (idx, (entry, offset))) in (meta.snapshot_index + 1..).zip(replayed) {
+            if idx != expected_index {
+                return Err(RustMqError::StorageCorrupt(format!(
+                    "non-contiguous Raft WAL entry in group {group_id}: expected index {expected_index}, got {idx}"
+                )));
+            }
+            entries.push(entry);
+            entry_wal_offsets.push(offset);
         }
 
         debug!(
@@ -816,5 +807,54 @@ mod tests {
         assert_eq!(loaded[1].id, 2);
         assert_eq!(loaded[2].id, 3);
         assert_eq!(load_persisted_membership_index(&meta_kv).unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn reopen_succeeds_after_segment_deletion_leaves_stale_pre_compaction_entries() {
+        let dir = tempdir().unwrap();
+        let meta_kv = Arc::new(RedbKvStore::open(dir.path().join("meta.redb")).unwrap());
+        let wal_dir = dir.path().join("group-9");
+        let storage_cfg = StorageConfig {
+            segment_size: rustmq_common::ByteSize(64 * 1024),
+            ..Default::default()
+        };
+
+        {
+            let mut st =
+                RaftGroupStorage::open(9, &wal_dir, &storage_cfg, Arc::clone(&meta_kv)).unwrap();
+            // Fill > 1 full 64KiB WAL segment so segment 0 holds entries 1..~30 and segment 1 holds ~31..=45.
+            for idx in 1..=45u64 {
+                st.append_entry(LogEntry {
+                    index: idx,
+                    term: 1,
+                    kind: LogEntryKind::Normal,
+                    payload: vec![b'x'; 2048],
+                })
+                .await
+                .unwrap();
+            }
+            // Divergent snapshot at index 25 appends CompactTo(25) + TruncateFrom(26) into segment 1
+            // and deletes segment 0, leaving stale Append(31..=45) at the head of segment 1.
+            st.install_snapshot(25, 5, b"snap-25".to_vec())
+                .await
+                .unwrap();
+            st.append_entry(LogEntry {
+                index: 26,
+                term: 5,
+                kind: LogEntryKind::Normal,
+                payload: b"fresh-26".to_vec(),
+            })
+            .await
+            .unwrap();
+            st.close().await.unwrap();
+        }
+
+        // Reopening must ignore stale pre-truncation entries at the head of segment 1 and recover entry 26.
+        let st = RaftGroupStorage::open(9, &wal_dir, &storage_cfg, Arc::clone(&meta_kv)).unwrap();
+        assert_eq!(st.snapshot_index(), 25);
+        assert_eq!(st.snapshot_term(), 5);
+        assert_eq!(st.last_log_index(), 26);
+        assert_eq!(st.entry_at(26).unwrap().payload, b"fresh-26");
+        st.close().await.unwrap();
     }
 }
