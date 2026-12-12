@@ -1,5 +1,11 @@
 <p align="center">
-  <img src="assets/rustmq-banner.png" alt="RustMQ — RabbitMQ + RocketMQ · One Safe Rust Binary" width="840" />
+  <br/>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/rustmq-wordmark-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/rustmq-wordmark-light.svg" />
+    <img src="assets/rustmq-wordmark-light.svg" alt="RustMQ — RabbitMQ + RocketMQ · One Safe Rust Binary" width="460" />
+  </picture>
+  <br/>
 </p>
 
 <p align="center">
