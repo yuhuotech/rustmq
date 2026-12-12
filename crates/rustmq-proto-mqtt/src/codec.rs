@@ -61,7 +61,9 @@ pub mod reason_v5 {
     pub const TOPIC_NAME_INVALID: u8 = 0x90;
     pub const PACKET_IDENTIFIER_IN_USE: u8 = 0x91;
     pub const PACKET_IDENTIFIER_NOT_FOUND: u8 = 0x92;
+    pub const TOPIC_ALIAS_INVALID: u8 = 0x94;
     pub const PACKET_TOO_LARGE: u8 = 0x95;
+    pub const ADMINISTRATIVE_ACTION: u8 = 0x98;
     pub const SHARED_SUBSCRIPTIONS_NOT_SUPPORTED: u8 = 0x9E;
 }
 
@@ -367,24 +369,49 @@ impl MqttProperties {
         let mut slice = &cur[..prop_len];
         *cur = &cur[prop_len..];
 
+        fn set_once<T>(slot: &mut Option<T>, val: T, name: &str) -> Result<()> {
+            if slot.is_some() {
+                return Err(RustMqError::Protocol(format!(
+                    "duplicate MQTT 5.0 property '{name}'"
+                )));
+            }
+            *slot = Some(val);
+            Ok(())
+        }
+
+        fn read_bool_flag(slice: &mut &[u8], name: &str) -> Result<u8> {
+            let v = read_u8(slice)?;
+            if v > 1 {
+                return Err(RustMqError::Protocol(format!(
+                    "MQTT 5.0 property '{name}' must be 0 or 1, got {v}"
+                )));
+            }
+            Ok(v)
+        }
+
         let mut props = Self::default();
         while !slice.is_empty() {
             let id = decode_varint(&mut slice)?;
             match id {
                 prop_id::PAYLOAD_FORMAT_INDICATOR => {
-                    props.payload_format_indicator = Some(read_u8(&mut slice)?);
+                    let v = read_bool_flag(&mut slice, "Payload Format Indicator")?;
+                    set_once(&mut props.payload_format_indicator, v, "Payload Format Indicator")?;
                 }
                 prop_id::MESSAGE_EXPIRY_INTERVAL => {
-                    props.message_expiry_interval = Some(read_u32(&mut slice)?);
+                    let v = read_u32(&mut slice)?;
+                    set_once(&mut props.message_expiry_interval, v, "Message Expiry Interval")?;
                 }
                 prop_id::CONTENT_TYPE => {
-                    props.content_type = Some(decode_utf8_string(&mut slice)?);
+                    let v = decode_utf8_string(&mut slice)?;
+                    set_once(&mut props.content_type, v, "Content Type")?;
                 }
                 prop_id::RESPONSE_TOPIC => {
-                    props.response_topic = Some(decode_utf8_string(&mut slice)?);
+                    let v = decode_utf8_string(&mut slice)?;
+                    set_once(&mut props.response_topic, v, "Response Topic")?;
                 }
                 prop_id::CORRELATION_DATA => {
-                    props.correlation_data = Some(decode_binary_data(&mut slice)?);
+                    let v = decode_binary_data(&mut slice)?;
+                    set_once(&mut props.correlation_data, v, "Correlation Data")?;
                 }
                 prop_id::SUBSCRIPTION_IDENTIFIER => {
                     let sub_id = decode_varint(&mut slice)?;
@@ -396,37 +423,56 @@ impl MqttProperties {
                     props.subscription_identifiers.push(sub_id);
                 }
                 prop_id::SESSION_EXPIRY_INTERVAL => {
-                    props.session_expiry_interval = Some(read_u32(&mut slice)?);
+                    let v = read_u32(&mut slice)?;
+                    set_once(&mut props.session_expiry_interval, v, "Session Expiry Interval")?;
                 }
                 prop_id::ASSIGNED_CLIENT_IDENTIFIER => {
-                    props.assigned_client_identifier = Some(decode_utf8_string(&mut slice)?);
+                    let v = decode_utf8_string(&mut slice)?;
+                    set_once(&mut props.assigned_client_identifier, v, "Assigned Client Identifier")?;
                 }
                 prop_id::SERVER_KEEP_ALIVE => {
-                    props.server_keep_alive = Some(read_u16(&mut slice)?);
+                    let v = read_u16(&mut slice)?;
+                    set_once(&mut props.server_keep_alive, v, "Server Keep Alive")?;
                 }
                 prop_id::AUTHENTICATION_METHOD => {
-                    props.authentication_method = Some(decode_utf8_string(&mut slice)?);
+                    let v = decode_utf8_string(&mut slice)?;
+                    set_once(&mut props.authentication_method, v, "Authentication Method")?;
                 }
                 prop_id::AUTHENTICATION_DATA => {
-                    props.authentication_data = Some(decode_binary_data(&mut slice)?);
+                    let v = decode_binary_data(&mut slice)?;
+                    set_once(&mut props.authentication_data, v, "Authentication Data")?;
                 }
                 prop_id::REQUEST_PROBLEM_INFORMATION => {
-                    props.request_problem_information = Some(read_u8(&mut slice)?);
+                    let v = read_bool_flag(&mut slice, "Request Problem Information")?;
+                    set_once(
+                        &mut props.request_problem_information,
+                        v,
+                        "Request Problem Information",
+                    )?;
                 }
                 prop_id::WILL_DELAY_INTERVAL => {
-                    props.will_delay_interval = Some(read_u32(&mut slice)?);
+                    let v = read_u32(&mut slice)?;
+                    set_once(&mut props.will_delay_interval, v, "Will Delay Interval")?;
                 }
                 prop_id::REQUEST_RESPONSE_INFORMATION => {
-                    props.request_response_information = Some(read_u8(&mut slice)?);
+                    let v = read_bool_flag(&mut slice, "Request Response Information")?;
+                    set_once(
+                        &mut props.request_response_information,
+                        v,
+                        "Request Response Information",
+                    )?;
                 }
                 prop_id::RESPONSE_INFORMATION => {
-                    props.response_information = Some(decode_utf8_string(&mut slice)?);
+                    let v = decode_utf8_string(&mut slice)?;
+                    set_once(&mut props.response_information, v, "Response Information")?;
                 }
                 prop_id::SERVER_REFERENCE => {
-                    props.server_reference = Some(decode_utf8_string(&mut slice)?);
+                    let v = decode_utf8_string(&mut slice)?;
+                    set_once(&mut props.server_reference, v, "Server Reference")?;
                 }
                 prop_id::REASON_STRING => {
-                    props.reason_string = Some(decode_utf8_string(&mut slice)?);
+                    let v = decode_utf8_string(&mut slice)?;
+                    set_once(&mut props.reason_string, v, "Reason String")?;
                 }
                 prop_id::RECEIVE_MAXIMUM => {
                     let val = read_u16(&mut slice)?;
@@ -435,10 +481,11 @@ impl MqttProperties {
                             "MQTT 5.0 Receive Maximum must not be 0".into(),
                         ));
                     }
-                    props.receive_maximum = Some(val);
+                    set_once(&mut props.receive_maximum, val, "Receive Maximum")?;
                 }
                 prop_id::TOPIC_ALIAS_MAXIMUM => {
-                    props.topic_alias_maximum = Some(read_u16(&mut slice)?);
+                    let v = read_u16(&mut slice)?;
+                    set_once(&mut props.topic_alias_maximum, v, "Topic Alias Maximum")?;
                 }
                 prop_id::TOPIC_ALIAS => {
                     let val = read_u16(&mut slice)?;
@@ -447,13 +494,15 @@ impl MqttProperties {
                             "MQTT 5.0 Topic Alias must not be 0".into(),
                         ));
                     }
-                    props.topic_alias = Some(val);
+                    set_once(&mut props.topic_alias, val, "Topic Alias")?;
                 }
                 prop_id::MAXIMUM_QOS => {
-                    props.maximum_qos = Some(read_u8(&mut slice)?);
+                    let v = read_bool_flag(&mut slice, "Maximum QoS")?;
+                    set_once(&mut props.maximum_qos, v, "Maximum QoS")?;
                 }
                 prop_id::RETAIN_AVAILABLE => {
-                    props.retain_available = Some(read_u8(&mut slice)?);
+                    let v = read_bool_flag(&mut slice, "Retain Available")?;
+                    set_once(&mut props.retain_available, v, "Retain Available")?;
                 }
                 prop_id::USER_PROPERTY => {
                     let key = decode_utf8_string(&mut slice)?;
@@ -467,16 +516,31 @@ impl MqttProperties {
                             "MQTT 5.0 Maximum Packet Size must not be 0".into(),
                         ));
                     }
-                    props.maximum_packet_size = Some(val);
+                    set_once(&mut props.maximum_packet_size, val, "Maximum Packet Size")?;
                 }
                 prop_id::WILDCARD_SUBSCRIPTION_AVAILABLE => {
-                    props.wildcard_subscription_available = Some(read_u8(&mut slice)?);
+                    let v = read_bool_flag(&mut slice, "Wildcard Subscription Available")?;
+                    set_once(
+                        &mut props.wildcard_subscription_available,
+                        v,
+                        "Wildcard Subscription Available",
+                    )?;
                 }
                 prop_id::SUBSCRIPTION_IDENTIFIER_AVAILABLE => {
-                    props.subscription_identifier_available = Some(read_u8(&mut slice)?);
+                    let v = read_bool_flag(&mut slice, "Subscription Identifier Available")?;
+                    set_once(
+                        &mut props.subscription_identifier_available,
+                        v,
+                        "Subscription Identifier Available",
+                    )?;
                 }
                 prop_id::SHARED_SUBSCRIPTION_AVAILABLE => {
-                    props.shared_subscription_available = Some(read_u8(&mut slice)?);
+                    let v = read_bool_flag(&mut slice, "Shared Subscription Available")?;
+                    set_once(
+                        &mut props.shared_subscription_available,
+                        v,
+                        "Shared Subscription Available",
+                    )?;
                 }
                 other => {
                     return Err(RustMqError::Protocol(format!(
@@ -1911,5 +1975,26 @@ mod tests {
         });
         let raw = encode_packet_to_bytes(&v5_disc, v5).unwrap();
         assert_eq!(decode_packet(&raw, v5).unwrap(), v5_disc);
+    }
+
+    #[test]
+    fn v5_properties_reject_duplicate_single_value_and_invalid_boolean_range() {
+        let dup_buf: &[u8] = &[
+            10,
+            0x11, 0, 0, 0, 10,
+            0x11, 0, 0, 0, 20,
+        ];
+        let mut cur = dup_buf;
+        assert!(
+            MqttProperties::decode(&mut cur).is_err(),
+            "duplicate single-value MQTT 5.0 property must fail decode"
+        );
+
+        let bad_bool: &[u8] = &[2, 0x01, 2];
+        let mut cur2 = bad_bool;
+        assert!(
+            MqttProperties::decode(&mut cur2).is_err(),
+            "Payload Format Indicator > 1 must fail decode"
+        );
     }
 }

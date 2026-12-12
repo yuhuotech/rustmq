@@ -1859,3 +1859,273 @@ async fn mqtt_restart_preserves_session_ownership_enforces_qos2_auth_caps_preaut
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn mqtt_fixes_dotted_topics_v5_expiry_topic_alias_max_packet_size_and_retained_expiry() {
+    let env = TestMqttEnv::start().await;
+
+    // 1) Dotted topic levels (sensors/room.1/temp) must match sensors/+/temp, while sensors/a/b/temp must not.
+    {
+        let (mut sub, _) =
+            MqttTestClient::connect(env.addr, connect_pkt(ProtocolVersion::V5, "dot-sub", true))
+                .await;
+        sub.send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![
+                SubscribeFilter::simple("sensors/+/temp", QoS::AtLeastOnce),
+                SubscribeFilter::simple("literal/*/x", QoS::AtMostOnce),
+            ],
+        }))
+        .await;
+        assert!(matches!(sub.recv().await, MqttPacket::SubAck(_)));
+
+        let (mut pub_c, _) =
+            MqttTestClient::connect(env.addr, connect_pkt(ProtocolVersion::V5, "dot-pub", true))
+                .await;
+        // Should NOT match sensors/+/temp (two levels between sensors and temp).
+        pub_c
+            .send(&MqttPacket::Publish(PublishPacket {
+                dup: false,
+                qos: QoS::AtMostOnce,
+                retain: false,
+                topic: "sensors/a/b/temp".into(),
+                packet_id: None,
+                properties: MqttProperties::default(),
+                payload: Bytes::from_static(b"wrong-depth"),
+            }))
+            .await;
+        // MUST match sensors/+/temp (single level "room.1" containing a literal dot).
+        pub_c
+            .send(&MqttPacket::Publish(PublishPacket {
+                dup: false,
+                qos: QoS::AtLeastOnce,
+                retain: false,
+                topic: "sensors/room.1/temp".into(),
+                packet_id: Some(1),
+                properties: MqttProperties::default(),
+                payload: Bytes::from_static(b"22.5C"),
+            }))
+            .await;
+        assert_eq!(
+            pub_c.recv().await,
+            MqttPacket::PubAck(PubAckLike::success(1))
+        );
+        let got = sub.recv().await;
+        match got {
+            MqttPacket::Publish(p) => {
+                assert_eq!(p.topic, "sensors/room.1/temp");
+                assert_eq!(p.payload, Bytes::from_static(b"22.5C"));
+            }
+            other => panic!("expected dotted topic Publish, got {other:?}"),
+        }
+
+        // Literal '*' topic must only match literal '*', not arbitrary word.
+        pub_c
+            .send(&MqttPacket::Publish(PublishPacket {
+                dup: false,
+                qos: QoS::AtMostOnce,
+                retain: false,
+                topic: "literal/foo/x".into(),
+                packet_id: None,
+                properties: MqttProperties::default(),
+                payload: Bytes::from_static(b"nope"),
+            }))
+            .await;
+        pub_c
+            .send(&MqttPacket::Publish(PublishPacket {
+                dup: false,
+                qos: QoS::AtMostOnce,
+                retain: false,
+                topic: "literal/*/x".into(),
+                packet_id: None,
+                properties: MqttProperties::default(),
+                payload: Bytes::from_static(b"star-ok"),
+            }))
+            .await;
+        match sub.recv().await {
+            MqttPacket::Publish(p) => {
+                assert_eq!(p.topic, "literal/*/x");
+                assert_eq!(p.payload, Bytes::from_static(b"star-ok"));
+            }
+            other => panic!("expected literal '*' Publish, got {other:?}"),
+        }
+    }
+
+    // 2) MQTT 5.0 clean_start=false with omitted session_expiry_interval defaults to 0 (non-persistent),
+    //    and DISCONNECT attempting to change 0 -> 60 must be rejected with PROTOCOL_ERROR (0x82).
+    {
+        let mut c1 = connect_pkt(ProtocolVersion::V5, "v5-zero-exp", false);
+        c1.properties.session_expiry_interval = None;
+        let (mut cli, ack) = MqttTestClient::connect(env.addr, c1).await;
+        assert!(!ack.session_present);
+        cli.send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple("v5exp/t", QoS::AtLeastOnce)],
+        }))
+        .await;
+        assert!(matches!(cli.recv().await, MqttPacket::SubAck(_)));
+
+        // Attempt illegal 0 -> 60 upgrade in DISCONNECT!
+        cli.send(&MqttPacket::Disconnect(DisconnectPacket {
+            reason_code: reason_v5::NORMAL_DISCONNECTION,
+            properties: MqttProperties {
+                session_expiry_interval: Some(60),
+                ..Default::default()
+            },
+        }))
+        .await;
+        let disc = cli.recv().await;
+        assert!(
+            matches!(
+                disc,
+                MqttPacket::Disconnect(DisconnectPacket {
+                    reason_code: reason_v5::PROTOCOL_ERROR,
+                    ..
+                })
+            ),
+            "DISCONNECT extending session_expiry 0->60 must elicit PROTOCOL_ERROR, got {disc:?}"
+        );
+        drop(cli);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Reconnect: session must NOT have persisted!
+        let mut c2 = connect_pkt(ProtocolVersion::V5, "v5-zero-exp", false);
+        c2.properties.session_expiry_interval = None;
+        let (_cli2, ack2) = MqttTestClient::connect(env.addr, c2).await;
+        assert!(
+            !ack2.session_present,
+            "MQTT 5.0 omitted session_expiry_interval must default to 0 and not persist"
+        );
+    }
+
+    // 3) Non-zero topic_alias when server advertises topic_alias_maximum=0 must disconnect with 0x94.
+    {
+        let (mut cli, _) =
+            MqttTestClient::connect(env.addr, connect_pkt(ProtocolVersion::V5, "alias-bad", true))
+                .await;
+        cli.send(&MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtMostOnce,
+            retain: false,
+            topic: "a/b".into(),
+            packet_id: None,
+            properties: MqttProperties {
+                topic_alias: Some(1),
+                ..Default::default()
+            },
+            payload: Bytes::from_static(b"hi"),
+        }))
+        .await;
+        let disc = cli.recv().await;
+        assert!(
+            matches!(
+                disc,
+                MqttPacket::Disconnect(DisconnectPacket {
+                    reason_code: 0x94,
+                    ..
+                })
+            ),
+            "non-zero topic_alias must trigger DISCONNECT(TOPIC_ALIAS_INVALID=0x94), got {disc:?}"
+        );
+    }
+
+    // 4) Client maximum_packet_size must prevent oversized outbound PUBLISH packets.
+    {
+        let mut c = connect_pkt(ProtocolVersion::V5, "max-pkt-sub", true);
+        c.properties.maximum_packet_size = Some(40);
+        let (mut sub, _) = MqttTestClient::connect(env.addr, c).await;
+        sub.send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple("sized/t", QoS::AtLeastOnce)],
+        }))
+        .await;
+        assert!(matches!(sub.recv().await, MqttPacket::SubAck(_)));
+
+        let (mut pub_c, _) =
+            MqttTestClient::connect(env.addr, connect_pkt(ProtocolVersion::V5, "max-pkt-pub", true))
+                .await;
+        // 100-byte payload exceeds client's 40-byte maximum_packet_size -> must be skipped.
+        pub_c
+            .send(&MqttPacket::Publish(PublishPacket {
+                dup: false,
+                qos: QoS::AtLeastOnce,
+                retain: false,
+                topic: "sized/t".into(),
+                packet_id: Some(1),
+                properties: MqttProperties::default(),
+                payload: Bytes::from(vec![b'X'; 100]),
+            }))
+            .await;
+        assert!(matches!(pub_c.recv().await, MqttPacket::PubAck(_)));
+        // Small 4-byte payload fits within 40 bytes -> must arrive first!
+        pub_c
+            .send(&MqttPacket::Publish(PublishPacket {
+                dup: false,
+                qos: QoS::AtLeastOnce,
+                retain: false,
+                topic: "sized/t".into(),
+                packet_id: Some(2),
+                properties: MqttProperties::default(),
+                payload: Bytes::from_static(b"tiny"),
+            }))
+            .await;
+        assert!(matches!(pub_c.recv().await, MqttPacket::PubAck(_)));
+
+        match sub.recv().await {
+            MqttPacket::Publish(p) => {
+                assert_eq!(
+                    p.payload,
+                    Bytes::from_static(b"tiny"),
+                    "oversized PUBLISH exceeding client maximum_packet_size must be dropped"
+                );
+            }
+            other => panic!("expected small Publish, got {other:?}"),
+        }
+    }
+
+    // 5) Retained message expiry: expired retained message must not be delivered to late subscriber.
+    {
+        let (mut pub_c, _) =
+            MqttTestClient::connect(env.addr, connect_pkt(ProtocolVersion::V5, "ret-exp-pub", true))
+                .await;
+        pub_c
+            .send(&MqttPacket::Publish(PublishPacket {
+                dup: false,
+                qos: QoS::AtLeastOnce,
+                retain: true,
+                topic: "ret/expiring".into(),
+                packet_id: Some(1),
+                properties: MqttProperties {
+                    message_expiry_interval: Some(1),
+                    ..Default::default()
+                },
+                payload: Bytes::from_static(b"ephemeral"),
+            }))
+            .await;
+        assert!(matches!(pub_c.recv().await, MqttPacket::PubAck(_)));
+        tokio::time::sleep(Duration::from_millis(1150)).await;
+
+        let (mut late, _) =
+            MqttTestClient::connect(env.addr, connect_pkt(ProtocolVersion::V5, "ret-exp-sub", true))
+                .await;
+        late.send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple("ret/expiring", QoS::AtLeastOnce)],
+        }))
+        .await;
+        assert!(matches!(late.recv().await, MqttPacket::SubAck(_)));
+        // Send a ping so if any retained packet were sent it would arrive before PINGRESP.
+        late.send(&MqttPacket::PingReq).await;
+        assert_eq!(
+            late.recv().await,
+            MqttPacket::PingResp,
+            "expired retained message must not be delivered"
+        );
+    }
+
+    env.shutdown().await;
+}

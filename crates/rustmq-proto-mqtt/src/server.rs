@@ -4,16 +4,16 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
-use rustmq_common::{Result, RustMqError};
+use rustmq_common::{Result, RustMqError, now_millis};
 use rustmq_core_rmq::{
     BasicProperties, ChannelEvent, ConnectionRegistration, ConsumeOptions, DeliveredMessage,
     FieldTable, FieldValue, PublishRequest, QueueDeclareOptions, RabbitMqBroker,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -37,6 +37,7 @@ const CHANNEL_ID: u16 = 1;
 const QOS0_CONSUMER_TAG: &str = "mqtt-qos0";
 const QOS1_CONSUMER_TAG: &str = "mqtt-qos1";
 const CONNECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITE_PACKET_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONNECT_PACKET_BYTES: usize = 64 * 1024;
 const MAX_INBOUND_QOS2_INFLIGHT: usize = 1024;
 const MAX_INBOUND_QOS2_BYTES: usize = 32 * 1024 * 1024;
@@ -51,6 +52,7 @@ const HDR_MQTT_RETAIN: &str = "x-mqtt-retain";
 const HDR_MQTT_PAYLOAD_FORMAT: &str = "x-mqtt-payload-format";
 const HDR_MQTT_CORRELATION_DATA: &str = "x-mqtt-correlation-data";
 const HDR_MQTT_USER_PROPS: &str = "x-mqtt-user-properties";
+const HDR_MQTT_EXPIRE_AT_MS: &str = "x-mqtt-expire-at-ms";
 
 /// A retained MQTT message stored per `(vhost, mqtt_topic)`.
 #[derive(Debug, Clone)]
@@ -59,6 +61,12 @@ pub struct RetainedMessage {
     pub payload: Bytes,
     pub qos: QoS,
     pub properties: MqttProperties,
+}
+
+#[derive(Debug, Clone)]
+struct StoredRetained {
+    msg: RetainedMessage,
+    expires_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -108,7 +116,7 @@ struct ClientSlot {
 #[derive(Default)]
 pub struct MqttServerState {
     /// Keyed by `(vhost, mqtt_topic)`.
-    retained: DashMap<(String, String), RetainedMessage>,
+    retained: DashMap<(String, String), StoredRetained>,
     /// Keyed by `(vhost, client_id)` — single-shard atomic coordination for active connection
     /// ownership and persistent session state (prevents cross-map races and reconnect delete races).
     clients: DashMap<(String, String), ClientSlot>,
@@ -191,35 +199,67 @@ impl MqttServerState {
         Self::default()
     }
 
-    /// Look up a retained message for `(vhost, topic)`.
+    /// Look up a retained message for `(vhost, topic)`, evicting if expired.
     pub fn get_retained(&self, vhost: &str, topic: &str) -> Option<RetainedMessage> {
-        self.retained
-            .get(&(vhost.to_owned(), topic.to_owned()))
-            .map(|entry| entry.value().clone())
+        let key = (vhost.to_owned(), topic.to_owned());
+        let now = Instant::now();
+        let stored = self.retained.get(&key)?.value().clone();
+        if let Some(exp) = stored.expires_at {
+            if exp <= now {
+                self.retained.remove(&key);
+                return None;
+            }
+            let mut msg = stored.msg;
+            let rem_secs = exp
+                .saturating_duration_since(now)
+                .as_millis()
+                .div_ceil(1000)
+                .max(1);
+            msg.properties.message_expiry_interval = Some(rem_secs.min(u32::MAX as u128) as u32);
+            return Some(msg);
+        }
+        Some(stored.msg)
     }
 
-    /// Count retained messages currently stored in `vhost`.
+    /// Count non-expired retained messages currently stored in `vhost`.
     pub fn retained_count(&self, vhost: &str) -> usize {
+        let now = Instant::now();
         self.retained
             .iter()
-            .filter(|entry| entry.key().0 == vhost)
+            .filter(|entry| {
+                entry.key().0 == vhost
+                    && entry.value().expires_at.is_none_or(|exp| exp > now)
+            })
             .count()
     }
 
     fn set_retained(&self, vhost: &str, msg: RetainedMessage) {
         let key = (vhost.to_owned(), msg.topic.clone());
-        if msg.payload.is_empty() {
+        if msg.payload.is_empty() || msg.properties.message_expiry_interval == Some(0) {
             self.retained.remove(&key);
             return;
         }
-        let existing_len = self.retained.get(&key).map(|e| e.payload.len());
+        let now = Instant::now();
+        let expires_at = msg
+            .properties
+            .message_expiry_interval
+            .map(|secs| now + Duration::from_secs(u64::from(secs)));
+        let existing_len = self.retained.get(&key).map(|e| e.msg.payload.len());
         let mut count = 0usize;
         let mut total_bytes = 0usize;
+        let mut expired_keys = Vec::new();
         for entry in self.retained.iter() {
+            if entry.value().expires_at.is_some_and(|exp| exp <= now) {
+                expired_keys.push(entry.key().clone());
+                continue;
+            }
             if entry.key().0 == vhost {
                 count += 1;
-                total_bytes = total_bytes.saturating_add(entry.payload.len());
+                total_bytes = total_bytes.saturating_add(entry.msg.payload.len());
             }
+        }
+        for ek in expired_keys {
+            self.retained.remove(&ek);
         }
         let new_count = if existing_len.is_some() { count } else { count + 1 };
         let new_bytes = total_bytes
@@ -235,16 +275,38 @@ impl MqttServerState {
             );
             return;
         }
-        self.retained.insert(key, msg);
+        self.retained.insert(key, StoredRetained { msg, expires_at });
     }
 
     fn matching_retained(&self, vhost: &str, filter: &str) -> Vec<RetainedMessage> {
+        let now = Instant::now();
         let mut out = Vec::new();
+        let mut expired_keys = Vec::new();
         for entry in self.retained.iter() {
             let (entry_vhost, entry_topic) = entry.key();
-            if entry_vhost == vhost && mqtt_topic_matches(filter, entry_topic) {
-                out.push(entry.value().clone());
+            if entry_vhost != vhost {
+                continue;
             }
+            if entry.value().expires_at.is_some_and(|exp| exp <= now) {
+                expired_keys.push(entry.key().clone());
+                continue;
+            }
+            if mqtt_topic_matches(filter, entry_topic) {
+                let mut msg = entry.value().msg.clone();
+                if let Some(exp) = entry.value().expires_at {
+                    let rem_secs = exp
+                        .saturating_duration_since(now)
+                        .as_millis()
+                        .div_ceil(1000)
+                        .max(1);
+                    msg.properties.message_expiry_interval =
+                        Some(rem_secs.min(u32::MAX as u128) as u32);
+                }
+                out.push(msg);
+            }
+        }
+        for ek in expired_keys {
+            self.retained.remove(&ek);
         }
         out.sort_by(|a, b| a.topic.cmp(&b.topic));
         out
@@ -716,12 +778,11 @@ where
     let qos0_queue = mqtt_queue_name(&client_id, 0);
     let qos1_queue = mqtt_queue_name(&client_id, 1);
 
+    // Per MQTT 5.0 §3.1.2.11.2, omitted Session Expiry Interval defaults to 0 (non-persistent).
+    let connect_session_expiry_zero = version.is_v5()
+        && connect.properties.session_expiry_interval.unwrap_or(0) == 0;
     let mut persist_session = if version.is_v5() {
-        match connect.properties.session_expiry_interval {
-            Some(0) => false,
-            Some(_) => true,
-            None => !connect.clean_session,
-        }
+        connect.properties.session_expiry_interval.unwrap_or(0) > 0
     } else {
         !connect.clean_session
     };
@@ -803,7 +864,9 @@ where
     } else {
         connack_v3::ACCEPTED
     };
-    send_connack(&mut stream, version, session_present, ok_code, connack_props).await?;
+    let (mut reader, raw_writer) = tokio::io::split(stream);
+    let mut writer = BufWriter::with_capacity(32 * 1024, raw_writer);
+    send_connack(&mut writer, version, session_present, ok_code, connack_props).await?;
 
     let mut session = MqttSession {
         version,
@@ -813,6 +876,7 @@ where
         session_token,
         conn_id,
         persist_session,
+        client_max_packet_size: connect.properties.maximum_packet_size,
         qos0_queue: qos0_queue.clone(),
         qos1_queue: qos1_queue.clone(),
         qos0_declared: false,
@@ -904,12 +968,27 @@ where
                             .as_mut()
                             .reset(tokio::time::Instant::now() + keep_alive_timeout);
                     }
-                    match session.handle_client_packet(packet, &mut stream).await {
+                    match session.handle_client_packet(packet, &mut writer).await {
                         Ok(ClientAction::Continue) => {}
                         Ok(ClientAction::Disconnect {
                             suppress_will,
                             session_expiry_override,
                         }) => {
+                            // MQTT 5.0 §3.14.2.2.2: cannot change CONNECT session_expiry=0 to non-zero on DISCONNECT.
+                            if connect_session_expiry_zero
+                                && session_expiry_override.is_some_and(|exp| exp > 0)
+                            {
+                                let _ = write_packet_out(
+                                    &mut writer,
+                                    &MqttPacket::Disconnect(DisconnectPacket {
+                                        reason_code: reason_v5::PROTOCOL_ERROR,
+                                        properties: MqttProperties::default(),
+                                    }),
+                                    version,
+                                )
+                                .await;
+                                break 'session_loop;
+                            }
                             graceful_disconnect = true;
                             publish_will_on_exit = !suppress_will;
                             if let Some(exp) = session_expiry_override {
@@ -937,7 +1016,7 @@ where
                     );
                     if version.is_v5() {
                         let _ = write_packet_out(
-                            &mut stream,
+                            &mut writer,
                             &MqttPacket::Disconnect(DisconnectPacket {
                                 reason_code: reason_v5::MALFORMED_PACKET,
                                 properties: MqttProperties::default(),
@@ -952,7 +1031,7 @@ where
         }
 
         tokio::select! {
-            read_res = stream.read_buf(&mut read_buf) => {
+            read_res = reader.read_buf(&mut read_buf) => {
                 match read_res {
                     Ok(0) => {
                         // Peer closed TCP stream without sending DISCONNECT -> abnormal!
@@ -968,7 +1047,7 @@ where
             ev = event_rx.recv() => {
                 match ev {
                     Some((_ch, _gen, ChannelEvent::Deliver(delivered))) => {
-                        if let Err(e) = session.handle_broker_delivery(delivered, &mut stream).await {
+                        if let Err(e) = session.handle_broker_delivery(delivered, &mut writer).await {
                             debug!(client_id = %client_id, error = %e, "MQTT delivery write failed");
                             break 'session_loop;
                         }
@@ -985,7 +1064,7 @@ where
                 );
                 if version.is_v5() {
                     let _ = write_packet_out(
-                        &mut stream,
+                        &mut writer,
                         &MqttPacket::Disconnect(DisconnectPacket {
                             reason_code: reason_v5::KEEP_ALIVE_TIMEOUT,
                             properties: MqttProperties::default(),
@@ -1000,7 +1079,7 @@ where
                     debug!(client_id = %client_id, "MQTT client taken over by newer connection");
                     if version.is_v5() {
                         let _ = write_packet_out(
-                            &mut stream,
+                            &mut writer,
                             &MqttPacket::Disconnect(DisconnectPacket {
                                 reason_code: reason_v5::SESSION_TAKEN_OVER,
                                 properties: MqttProperties::default(),
@@ -1019,6 +1098,16 @@ where
             } => {
                 if res.is_ok() && force_close_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
                     debug!(client_id = %client_id, "MQTT connection force-closed by broker");
+                    if version.is_v5() {
+                        let _ = write_packet_out(
+                            &mut writer,
+                            &MqttPacket::Disconnect(DisconnectPacket {
+                                reason_code: reason_v5::ADMINISTRATIVE_ACTION,
+                                properties: MqttProperties::default(),
+                            }),
+                            version,
+                        ).await;
+                    }
                     break 'session_loop;
                 }
             }
@@ -1026,7 +1115,7 @@ where
                 if res.is_err() || *shutdown.borrow() {
                     if version.is_v5() {
                         let _ = write_packet_out(
-                            &mut stream,
+                            &mut writer,
                             &MqttPacket::Disconnect(DisconnectPacket {
                                 reason_code: reason_v5::SERVER_SHUTTING_DOWN,
                                 properties: MqttProperties::default(),
@@ -1133,7 +1222,7 @@ where
     }
 
     let _ = graceful_disconnect;
-    let _ = stream.shutdown().await;
+    let _ = writer.shutdown().await;
     Ok(())
 }
 
@@ -1203,6 +1292,7 @@ struct MqttSession {
     session_token: u64,
     conn_id: u64,
     persist_session: bool,
+    client_max_packet_size: Option<u32>,
     qos0_queue: String,
     qos1_queue: String,
     qos0_declared: bool,
@@ -1423,6 +1513,22 @@ impl MqttSession {
         pub_pkt: PublishPacket,
         writer: &mut W,
     ) -> Result<()> {
+        // Server advertises topic_alias_maximum=0 (omitted); any Topic Alias is invalid per MQTT 5.0 §3.3.2.3.4.
+        if self.version.is_v5() && pub_pkt.properties.topic_alias.is_some() {
+            let _ = write_packet_out(
+                writer,
+                &MqttPacket::Disconnect(DisconnectPacket {
+                    reason_code: reason_v5::TOPIC_ALIAS_INVALID,
+                    properties: MqttProperties::default(),
+                }),
+                self.version,
+            )
+            .await;
+            return Err(RustMqError::Protocol(
+                "MQTT 5.0 Topic Alias received while topic_alias_maximum is 0".into(),
+            ));
+        }
+
         if !is_valid_topic_name(&pub_pkt.topic) {
             return Err(RustMqError::Protocol(format!(
                 "invalid MQTT publish topic name: {:?}",
@@ -1925,7 +2031,6 @@ impl MqttSession {
         let mut max_sub_qos: Option<QoS> = None;
         let mut qos0_matched = false;
         let mut qos1_matched = false;
-        let mut qos1_blocked_by_no_local = false;
         let mut retain_as_published = false;
         let mut sub_ids: Vec<u32> = Vec::new();
 
@@ -1934,9 +2039,6 @@ impl MqttSession {
                 continue;
             }
             if entry.no_local && is_self_origin {
-                if entry.qos >= QoS::AtLeastOnce {
-                    qos1_blocked_by_no_local = true;
-                }
                 continue;
             }
             if entry.qos == QoS::AtMostOnce {
@@ -1971,14 +2073,15 @@ impl MqttSession {
             return Ok(());
         };
 
-        // Prevent duplicate delivery when overlapping subscriptions exist on both qos0 and qos1 queues:
-        // - If any QoS >= 1 subscription matched, let the qos1 consumer deliver once and suppress qos0.
-        // - If only QoS 0 matched because the overlapping QoS >= 1 subscription had no_local=true on a
-        //   self-publish, let the qos0 consumer deliver once and ack/suppress the qos1 copy.
+        // Prevent duplicate delivery when overlapping subscriptions exist (or previously existed)
+        // across qos0 and qos1 queues:
+        // - If any QoS >= 1 subscription matches, deliver once via qos1 and suppress qos0.
+        // - If no QoS >= 1 subscription matches (e.g. blocked by no_local or already unsubscribed
+        //   while a stale copy remained in qos1_queue), ack/suppress the qos1 copy so qos0 delivers once.
         if !needs_broker_ack && (!qos0_matched || qos1_matched) {
             return Ok(());
         }
-        if needs_broker_ack && !qos1_matched && qos1_blocked_by_no_local {
+        if needs_broker_ack && !qos1_matched {
             let _ = self.broker.basic_ack(
                 self.conn_id,
                 CHANNEL_ID,
@@ -1986,6 +2089,28 @@ impl MqttSession {
                 false,
             );
             return Ok(());
+        }
+
+        // Enforce MQTT 5.0 Message Expiry Interval remaining time on queued delivery.
+        let mut remaining_expiry_override: Option<u32> = None;
+        if let Some(exp_ms) = headers
+            .and_then(|h| h.get(HDR_MQTT_EXPIRE_AT_MS))
+            .and_then(FieldValue::as_u64)
+        {
+            let now = now_millis();
+            if now >= exp_ms {
+                if needs_broker_ack {
+                    let _ = self.broker.basic_ack(
+                        self.conn_id,
+                        CHANNEL_ID,
+                        delivered.delivery_tag,
+                        false,
+                    );
+                }
+                return Ok(());
+            }
+            let rem_secs = (exp_ms - now).div_ceil(1000).max(1);
+            remaining_expiry_override = Some(rem_secs.min(u64::from(u32::MAX)) as u32);
         }
 
         let publish_qos = headers
@@ -2003,11 +2128,16 @@ impl MqttSession {
             .unwrap_or(false);
         let out_retain = self.version.is_v5() && retain_as_published && orig_retain;
 
-        let out_props = if self.version.is_v5() {
+        let mut out_props = if self.version.is_v5() {
             amqp_to_mqtt_properties(&delivered.properties, sub_ids)
         } else {
             MqttProperties::default()
         };
+        if self.version.is_v5()
+            && let Some(rem) = remaining_expiry_override
+        {
+            out_props.message_expiry_interval = Some(rem);
+        }
 
         let ack_tag = needs_broker_ack.then_some(delivered.delivery_tag);
         self.send_outbound_publish(
@@ -2035,18 +2165,36 @@ impl MqttSession {
         properties: MqttProperties,
         broker_delivery_tag: Option<u64>,
     ) -> Result<()> {
+        let packet_id = match qos {
+            QoS::AtMostOnce => None,
+            QoS::AtLeastOnce | QoS::ExactlyOnce => Some(self.alloc_packet_id()?),
+        };
+        let pkt = MqttPacket::Publish(PublishPacket {
+            dup: if qos == QoS::AtMostOnce { false } else { dup },
+            qos,
+            retain,
+            topic,
+            packet_id,
+            properties,
+            payload,
+        });
+        let encoded = encode_packet_to_bytes(&pkt, self.version)?;
+        // Per MQTT 5.0 §3.1.2.11.4: never send a packet exceeding client Maximum Packet Size.
+        if self.version.is_v5()
+            && let Some(max_sz) = self.client_max_packet_size
+            && encoded.len() > max_sz as usize
+        {
+            if let Some(tag) = broker_delivery_tag {
+                let _ = self
+                    .broker
+                    .basic_ack(self.conn_id, CHANNEL_ID, tag, false);
+            }
+            return Ok(());
+        }
+
         match qos {
             QoS::AtMostOnce => {
-                let pkt = MqttPacket::Publish(PublishPacket {
-                    dup: false,
-                    qos: QoS::AtMostOnce,
-                    retain,
-                    topic,
-                    packet_id: None,
-                    properties,
-                    payload,
-                });
-                write_packet_out(writer, &pkt, self.version).await?;
+                write_encoded_out(writer, &encoded).await?;
                 if let Some(tag) = broker_delivery_tag {
                     let _ = self
                         .broker
@@ -2054,37 +2202,19 @@ impl MqttSession {
                 }
             }
             QoS::AtLeastOnce => {
-                let packet_id = self.alloc_packet_id()?;
-                self.outbound_qos1.insert(packet_id, broker_delivery_tag);
-                let pkt = MqttPacket::Publish(PublishPacket {
-                    dup,
-                    qos: QoS::AtLeastOnce,
-                    retain,
-                    topic,
-                    packet_id: Some(packet_id),
-                    properties,
-                    payload,
-                });
-                write_packet_out(writer, &pkt, self.version).await?;
+                let pid = packet_id.expect("QoS 1 has packet_id");
+                self.outbound_qos1.insert(pid, broker_delivery_tag);
+                write_encoded_out(writer, &encoded).await?;
             }
             QoS::ExactlyOnce => {
-                let packet_id = self.alloc_packet_id()?;
+                let pid = packet_id.expect("QoS 2 has packet_id");
                 self.outbound_qos2.insert(
-                    packet_id,
+                    pid,
                     OutboundQos2State::AwaitPubRec {
                         delivery_tag: broker_delivery_tag,
                     },
                 );
-                let pkt = MqttPacket::Publish(PublishPacket {
-                    dup,
-                    qos: QoS::ExactlyOnce,
-                    retain,
-                    topic,
-                    packet_id: Some(packet_id),
-                    properties,
-                    payload,
-                });
-                write_packet_out(writer, &pkt, self.version).await?;
+                write_encoded_out(writer, &encoded).await?;
             }
         }
         Ok(())
@@ -2135,6 +2265,14 @@ fn mqtt_to_amqp_properties(
             })
             .collect();
         headers.insert(HDR_MQTT_USER_PROPS.into(), FieldValue::FieldArray(pairs));
+    }
+
+    if let Some(secs) = props.message_expiry_interval {
+        let exp_ms = now_millis().saturating_add(u64::from(secs).saturating_mul(1000));
+        headers.insert(
+            HDR_MQTT_EXPIRE_AT_MS.into(),
+            FieldValue::LongLongInt(exp_ms.min(i64::MAX as u64) as i64),
+        );
     }
 
     BasicProperties {
@@ -2212,15 +2350,23 @@ async fn send_connack<W: AsyncWrite + Unpin>(
     write_packet_out(writer, &pkt, version).await
 }
 
+async fn write_encoded_out<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) -> Result<()> {
+    tokio::time::timeout(WRITE_PACKET_TIMEOUT, async {
+        writer.write_all(bytes).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| RustMqError::Protocol("MQTT outbound write timed out".into()))??;
+    Ok(())
+}
+
 async fn write_packet_out<W: AsyncWrite + Unpin>(
     writer: &mut W,
     packet: &MqttPacket,
     version: ProtocolVersion,
 ) -> Result<()> {
     let bytes = encode_packet_to_bytes(packet, version)?;
-    writer.write_all(&bytes).await?;
-    writer.flush().await?;
-    Ok(())
+    write_encoded_out(writer, &bytes).await
 }
 
 #[cfg(test)]

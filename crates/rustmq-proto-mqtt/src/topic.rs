@@ -79,14 +79,18 @@ pub fn amqp_routing_key_to_mqtt_topic(routing_key: &str) -> String {
     routing_key.replace('.', "/")
 }
 
-/// Convert an MQTT subscription filter (`sensors/+/temp`, `alerts/#`) into an AMQP
-/// `amq.topic` binding key (`sensors.*.temp`, `alerts.#`).
+/// Convert an MQTT subscription filter (`sensors/+/temp`, `alerts/#`) into a superset AMQP
+/// `amq.topic` binding key (`sensors.#.temp`, `alerts.#`).
+///
+/// Mapping MQTT `+` to AMQP `#` guarantees that MQTT topic levels containing literal `.`
+/// (e.g. `sensors/room.1/temp`, which becomes `sensors.room.1.temp` in `amq.topic`) still
+/// reach the subscriber queue, where exact MQTT level semantics (`mqtt_topic_matches`) are
+/// enforced before delivery.
 pub fn mqtt_filter_to_amqp_binding_key(filter: &str) -> String {
     filter
         .split('/')
         .map(|level| match level {
-            "+" => "*",
-            "#" => "#",
+            "+" | "#" => "#",
             other => other,
         })
         .collect::<Vec<_>>()
@@ -175,10 +179,10 @@ mod tests {
         );
         assert_eq!(
             mqtt_filter_to_amqp_binding_key("sensors/+/temp"),
-            "sensors.*.temp"
+            "sensors.#.temp"
         );
         assert_eq!(mqtt_filter_to_amqp_binding_key("alerts/#"), "alerts.#");
         assert_eq!(mqtt_filter_to_amqp_binding_key("#"), "#");
-        assert_eq!(mqtt_filter_to_amqp_binding_key("+"), "*");
+        assert_eq!(mqtt_filter_to_amqp_binding_key("+"), "#");
     }
 }
