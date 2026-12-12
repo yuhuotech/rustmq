@@ -22,9 +22,9 @@ use crate::auth::{
 };
 use crate::error::{AmqpError, RmqResult, reply_code};
 use crate::persistence::{
-    PersistedDelayedEntry, PersistedQueueEntry, decode_log_payload, del_meta_op, del_qmsg_op,
-    encode_log_payload, key_binding, key_delayed, key_exchange, key_param, key_perm, key_policy,
-    key_qmsg_prefix, key_queue, key_stream_offset, key_stream_offset_prefix,
+    KEY_BOOTSTRAPPED, PersistedDelayedEntry, PersistedQueueEntry, decode_log_payload, del_meta_op,
+    del_qmsg_op, encode_log_payload, key_binding, key_delayed, key_exchange, key_param, key_perm,
+    key_policy, key_qmsg_prefix, key_queue, key_stream_offset, key_stream_offset_prefix,
     key_stream_pub_seq, key_stream_pub_seq_prefix, key_user, key_vhost, load_log_payload,
     put_meta_op, put_qmsg_op, recover_all,
 };
@@ -873,10 +873,15 @@ impl RabbitMqBroker {
             );
         }
 
-        // Bootstrap default vhost, default user, default permissions, and built-in exchanges.
+        // Bootstrap default vhost, default user, and default permissions ONLY on initial
+        // setup so operator hardening (deleting 'guest' or revoking '/' permissions) persists
+        // across restarts.
         let mut init_ops = stale_kv_ops;
+        let already_bootstrapped = kv
+            .get(KvNamespace::RabbitMqMeta, KEY_BOOTSTRAPPED)?
+            .is_some();
         let default_vhost = cfg.rabbitmq.default_vhost.clone();
-        if !state.vhosts.contains_key(&default_vhost) {
+        if !already_bootstrapped && !state.vhosts.contains_key(&default_vhost) {
             let vh = VHostMeta {
                 name: default_vhost.clone(),
                 description: "Default virtual host".into(),
@@ -889,7 +894,7 @@ impl RabbitMqBroker {
         }
 
         let default_user = cfg.rabbitmq.default_user.clone();
-        if !state.users.contains_key(&default_user) {
+        if !already_bootstrapped && state.users.is_empty() {
             let user = UserMeta {
                 name: default_user.clone(),
                 password_hash: hash_password(&cfg.rabbitmq.default_pass),
@@ -899,23 +904,32 @@ impl RabbitMqBroker {
             };
             init_ops.push(put_meta_op(key_user(&user.name), &user)?);
             state.users.insert(user.name.clone(), user);
+
+            if state.vhosts.contains_key(&default_vhost)
+                && !state
+                    .permissions
+                    .contains_key(&(default_vhost.clone(), default_user.clone()))
+            {
+                let perm = PermissionMeta {
+                    user: default_user.clone(),
+                    vhost: default_vhost.clone(),
+                    configure: ".*".into(),
+                    write: ".*".into(),
+                    read: ".*".into(),
+                };
+                init_ops.push(put_meta_op(key_perm(&perm.vhost, &perm.user), &perm)?);
+                state
+                    .permissions
+                    .insert((perm.vhost.clone(), perm.user.clone()), perm);
+            }
         }
 
-        if !state
-            .permissions
-            .contains_key(&(default_vhost.clone(), default_user.clone()))
-        {
-            let perm = PermissionMeta {
-                user: default_user.clone(),
-                vhost: default_vhost.clone(),
-                configure: ".*".into(),
-                write: ".*".into(),
-                read: ".*".into(),
-            };
-            init_ops.push(put_meta_op(key_perm(&perm.vhost, &perm.user), &perm)?);
-            state
-                .permissions
-                .insert((perm.vhost.clone(), perm.user.clone()), perm);
+        if !already_bootstrapped {
+            init_ops.push(KvBatchOp::Put {
+                namespace: KvNamespace::RabbitMqMeta,
+                key: KEY_BOOTSTRAPPED.to_vec(),
+                value: vec![1],
+            });
         }
 
         let vhost_names: Vec<String> = state.vhosts.keys().cloned().collect();
@@ -3485,6 +3499,18 @@ impl RabbitMqBroker {
             let mut state = self.state.lock();
             state.check_permission(user, vhost, destination, PermissionKind::Write, 50, 50)?;
             state.check_permission(user, vhost, source, PermissionKind::Read, 50, 50)?;
+
+            if dest_type == BindingDestinationType::Queue
+                && let Some(q) = state.queues.get(&(vhost.to_owned(), destination.to_owned()))
+                && q.meta.exclusive
+                && q.meta.owner_connection_id.is_some()
+            {
+                return Err(AmqpError::resource_locked(
+                    50,
+                    50,
+                    format!("RESOURCE_LOCKED - cannot unbind exclusive queue '{destination}'"),
+                ));
+            }
 
             let key = (
                 vhost.to_owned(),

@@ -10,6 +10,7 @@ use crate::types::{
 
 const PAYLOAD_FORMAT_VERSION: u8 = 1;
 
+pub const KEY_BOOTSTRAPPED: &[u8] = b"meta/bootstrapped";
 pub const PREFIX_VHOST: &[u8] = b"vhost/";
 pub const PREFIX_USER: &[u8] = b"user/";
 pub const PREFIX_PERM: &[u8] = b"perm/";

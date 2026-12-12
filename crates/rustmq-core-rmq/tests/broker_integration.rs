@@ -1120,3 +1120,113 @@ async fn passive_declare_internal_exchange_and_exclusive_queue_authorization() {
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn restart_does_not_resurrect_deleted_guest_or_revoked_perms_and_guards_exclusive_binding_delete() {
+    let dir = tempdir().unwrap();
+    let cfg = test_config(dir.path());
+
+    // First boot: create dedicated admin, delete guest, test exclusive queue binding deletion guard.
+    {
+        let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+        let broker = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+        let (owner_conn, _owner_ch, _owner_rx) = register_and_open_channel(&broker, "/", "guest");
+        broker
+            .declare_queue(
+                Some(owner_conn),
+                Some("guest"),
+                "/",
+                "excl.bind.q",
+                QueueDeclareOptions {
+                    exclusive: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        broker
+            .bind_queue(
+                Some(owner_conn),
+                Some("guest"),
+                "/",
+                "excl.bind.q",
+                "amq.direct",
+                "secret-rk",
+                FieldTable::new(),
+            )
+            .unwrap();
+
+        // Management delete_binding_by_props_key must reject unbinding another connection's exclusive queue.
+        let del_err = broker
+            .delete_binding_by_props_key(
+                None,
+                "/",
+                "amq.direct",
+                rustmq_core_rmq::BindingDestinationType::Queue,
+                "excl.bind.q",
+                "secret-rk",
+            )
+            .unwrap_err();
+        assert_eq!(del_err.code, reply_code::RESOURCE_LOCKED);
+
+        broker.close_connection(owner_conn);
+
+        broker
+            .put_user(
+                "ops_admin",
+                Some("strong-pass"),
+                None,
+                vec!["administrator".into()],
+            )
+            .unwrap();
+        broker
+            .set_permission(PermissionMeta {
+                user: "ops_admin".into(),
+                vhost: "/".into(),
+                configure: ".*".into(),
+                write: ".*".into(),
+                read: ".*".into(),
+            })
+            .unwrap();
+        assert!(broker.delete_user("guest").unwrap());
+        assert!(broker.authenticate("guest", "guest").is_none());
+
+        broker.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
+    }
+
+    // Second boot: deleted default user must NOT be resurrected!
+    {
+        let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+        let broker = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+        assert!(
+            broker.authenticate("guest", "guest").is_none(),
+            "restarting broker must not resurrect deleted default 'guest' admin"
+        );
+        assert!(
+            broker.get_user("guest").is_none(),
+            "deleted default 'guest' user must remain absent after restart"
+        );
+        assert!(broker.authenticate("ops_admin", "strong-pass").is_some());
+
+        // Also verify revoking a default user's permissions on '/' is not undone by restart.
+        broker
+            .put_user("guest", Some("newpass"), None, vec!["management".into()])
+            .unwrap();
+        broker.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
+    }
+
+    // Third boot: 'guest' exists with NO permissions on '/'; restart must NOT re-grant '.*'.
+    {
+        let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+        let broker = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+        assert!(
+            broker.get_permission("/", "guest").is_none(),
+            "restart must not re-grant wildcard '/' permissions to default user"
+        );
+        broker.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
+    }
+}
