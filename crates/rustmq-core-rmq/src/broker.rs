@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -105,6 +105,9 @@ struct ConnectionRuntime {
     force_close_tx: watch::Sender<bool>,
 }
 
+const MAX_TX_ACTIONS: usize = 10_000;
+const MAX_TX_BYTES: usize = 64 * 1024 * 1024;
+
 struct ChannelRuntime {
     conn_id: u64,
     channel_id: u16,
@@ -119,9 +122,11 @@ struct ChannelRuntime {
     next_publish_seq: u64,
     tx_mode: bool,
     tx_actions: Vec<TxAction>,
+    tx_bytes: usize,
     next_delivery_tag: u64,
     unacked: BTreeMap<u64, UnackedEntry>,
     consumers: HashMap<String, String>,
+    direct_reply_queue: Option<String>,
     event_tx: mpsc::UnboundedSender<(u16, ChannelEvent)>,
 }
 
@@ -772,6 +777,16 @@ impl RabbitMqBroker {
                     had_source_bindings: false,
                 },
             );
+        }
+        // Clean up any `.deleting-*` stream tombstones left over from a prior crash mid-delete.
+        if let Ok(entries) = fs::read_dir(&streams_dir) {
+            for entry in entries.flatten() {
+                if let Some(fname) = entry.file_name().to_str()
+                    && fname.starts_with(".deleting-")
+                {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
         }
         for q in recovered.queues {
             if q.queue_type == QueueType::Stream {
@@ -1678,12 +1693,33 @@ impl RabbitMqBroker {
 
     fn delete_vhost_inner(&self, name: &str, replicate: bool) -> RmqResult<bool> {
         let mut events = Vec::new();
-        let existed = {
+        let mut force_close_txs = Vec::new();
+        let mut retired_streams: Vec<(Arc<StreamQueueLog>, PathBuf)> = Vec::new();
+        let (existed, removed_params) = {
             let mut state = self.state.lock();
             if state.vhosts.remove(name).is_none() {
                 return Ok(false);
             }
             let mut kv_ops = vec![del_meta_op(key_vhost(name))];
+
+            // Force-close all live connections attached to this vhost and purge their channels/exclusive queues.
+            let vhost_conn_ids: Vec<u64> = state
+                .connections
+                .values()
+                .filter(|c| c.vhost == name)
+                .map(|c| c.id)
+                .collect();
+            for cid in vhost_conn_ids {
+                if let Some(conn) = state.connections.remove(&cid) {
+                    force_close_txs.push(conn.force_close_tx);
+                    for ch_id in conn.channels {
+                        self.close_channel_locked(&mut state, cid, ch_id, &mut events);
+                    }
+                }
+            }
+            for conn in state.connections.values_mut() {
+                conn.exclusive_queues.retain(|(v, _)| v != name);
+            }
 
             let perm_keys: Vec<_> = state
                 .permissions
@@ -1713,6 +1749,7 @@ impl RabbitMqBroker {
                 .filter(|(_, v, _)| v == name)
                 .cloned()
                 .collect();
+            let removed_params = !param_keys.is_empty();
             for (comp, v, pname) in param_keys {
                 state
                     .parameters
@@ -1727,6 +1764,21 @@ impl RabbitMqBroker {
             {
                 for (k, _) in entries {
                     kv_ops.push(del_meta_op(k));
+                }
+            }
+
+            // Purge any pending delayed messages belonging to the deleted vhost.
+            let delayed_keys: Vec<(u64, u64)> = state
+                .delayed
+                .iter()
+                .filter(|(_, d)| d.vhost == name)
+                .map(|(&k, _)| k)
+                .collect();
+            for dk in delayed_keys {
+                if let Some(d) = state.delayed.remove(&dk)
+                    && d.persisted_in_kv
+                {
+                    kv_ops.push(del_meta_op(key_delayed(d.deliver_at_ms, d.id)));
                 }
             }
 
@@ -1752,6 +1804,9 @@ impl RabbitMqBroker {
                     for c in &q.consumers {
                         if let Some(ch) = state.channels.get_mut(&(c.connection_id, c.channel_id)) {
                             ch.consumers.remove(&c.consumer_tag);
+                            if ch.direct_reply_queue.as_deref() == Some(qname.as_str()) {
+                                ch.direct_reply_queue = None;
+                            }
                             events.push((
                                 ch.event_tx.clone(),
                                 (
@@ -1790,11 +1845,9 @@ impl RabbitMqBroker {
                             }
                         }
                         if let Some(slog) = self.streams.write().remove(&(v.clone(), qname.clone()))
+                            && let Some(pair) = stage_stream_log_tombstone(&self.streams_dir, slog)
                         {
-                            slog.notify_handle().notify_waiters();
-                            let dir = slog.dir().to_path_buf();
-                            drop(slog);
-                            let _ = fs::remove_dir_all(dir);
+                            retired_streams.push(pair);
                         }
                     }
                 }
@@ -1819,8 +1872,15 @@ impl RabbitMqBroker {
             }
 
             self.kv.write_batch(&kv_ops)?;
-            true
+            (true, removed_params)
         };
+        for tx in force_close_txs {
+            let _ = tx.send_replace(true);
+        }
+        if removed_params {
+            self.params_changed_tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
+        spawn_stream_tombstone_cleanup(retired_streams);
         flush_events(events);
         if replicate && existed {
             self.emit_replication(RmqCommand::DeleteVHost {
@@ -2299,9 +2359,11 @@ impl RabbitMqBroker {
                 next_publish_seq: 1,
                 tx_mode: false,
                 tx_actions: Vec::new(),
+                tx_bytes: 0,
                 next_delivery_tag: 1,
                 unacked: BTreeMap::new(),
                 consumers: HashMap::new(),
+                direct_reply_queue: None,
                 event_tx,
             },
         );
@@ -2793,6 +2855,21 @@ impl RabbitMqBroker {
                 kv_ops.push(del_meta_op(key_exchange(vhost, name)));
             }
 
+            // Purge any delayed messages targeting the deleted exchange.
+            let delayed_keys: Vec<(u64, u64)> = state
+                .delayed
+                .iter()
+                .filter(|(_, d)| d.vhost == vhost && d.exchange == name)
+                .map(|(&k, _)| k)
+                .collect();
+            for dk in delayed_keys {
+                if let Some(d) = state.delayed.remove(&dk)
+                    && d.persisted_in_kv
+                {
+                    kv_ops.push(del_meta_op(key_delayed(d.deliver_at_ms, d.id)));
+                }
+            }
+
             let to_remove: Vec<_> = state
                 .bindings
                 .iter()
@@ -2804,8 +2881,15 @@ impl RabbitMqBroker {
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
+            let mut upstream_sources = HashSet::new();
             for bk in to_remove {
                 if let Some(b) = state.bindings.remove(&bk) {
+                    if b.destination_type == BindingDestinationType::Exchange
+                        && b.destination == name
+                        && b.source != name
+                    {
+                        upstream_sources.insert(b.source.clone());
+                    }
                     kv_ops.push(del_meta_op(key_binding(
                         &b.vhost,
                         &b.source,
@@ -2814,6 +2898,10 @@ impl RabbitMqBroker {
                         &b.properties_key,
                     )));
                 }
+            }
+
+            for src_ex in upstream_sources {
+                maybe_auto_delete_exchange(&mut state, vhost, &src_ex, &mut kv_ops);
             }
 
             if !kv_ops.is_empty() {
@@ -3215,6 +3303,9 @@ impl RabbitMqBroker {
         for c in &q.consumers {
             if let Some(ch) = state.channels.get_mut(&(c.connection_id, c.channel_id)) {
                 ch.consumers.remove(&c.consumer_tag);
+                if ch.direct_reply_queue.as_deref() == Some(name) {
+                    ch.direct_reply_queue = None;
+                }
                 events.push((
                     ch.event_tx.clone(),
                     (
@@ -3260,13 +3351,10 @@ impl RabbitMqBroker {
                 .streams
                 .write()
                 .remove(&(vhost.to_owned(), name.to_owned()))
+                && let Some(pair) = stage_stream_log_tombstone(&self.streams_dir, slog)
             {
-                let dir = slog.dir().to_path_buf();
-                // Wake any idle stream subscribers waiting on new data so they observe
-                // deletion promptly and emit MetadataUpdate instead of hanging.
-                slog.notify_handle().notify_waiters();
-                drop(slog);
-                let _ = fs::remove_dir_all(dir);
+                // Run StreamQueueLog drop + recursive directory deletion off the global broker mutex.
+                spawn_stream_tombstone_cleanup(vec![pair]);
             }
         }
 
@@ -3719,7 +3807,7 @@ impl RabbitMqBroker {
             let ex_durable = {
                 let Some(ex) = state
                     .exchanges
-                    .get_mut(&(vhost.to_owned(), exchange.to_owned()))
+                    .get(&(vhost.to_owned(), exchange.to_owned()))
                 else {
                     return Err(AmqpError::not_found(
                         50,
@@ -3727,7 +3815,6 @@ impl RabbitMqBroker {
                         format!("NOT_FOUND - no exchange '{exchange}' in vhost '{vhost}'"),
                     ));
                 };
-                ex.had_source_bindings = true;
                 ex.meta.durable
             };
 
@@ -3775,6 +3862,12 @@ impl RabbitMqBroker {
                 self.kv.write_batch(&[op])?;
             }
 
+            if let Some(ex) = state
+                .exchanges
+                .get_mut(&(vhost.to_owned(), exchange.to_owned()))
+            {
+                ex.had_source_bindings = true;
+            }
             state.bindings.insert(
                 (
                     vhost.to_owned(),
@@ -3983,7 +4076,7 @@ impl RabbitMqBroker {
             let src_durable = {
                 let Some(ex) = state
                     .exchanges
-                    .get_mut(&(vhost.to_owned(), source.to_owned()))
+                    .get(&(vhost.to_owned(), source.to_owned()))
                 else {
                     return Err(AmqpError::not_found(
                         40,
@@ -3991,7 +4084,6 @@ impl RabbitMqBroker {
                         format!("NOT_FOUND - no exchange '{source}' in vhost '{vhost}'"),
                     ));
                 };
-                ex.had_source_bindings = true;
                 ex.meta.durable
             };
 
@@ -4034,6 +4126,12 @@ impl RabbitMqBroker {
                 self.kv.write_batch(&[op])?;
             }
 
+            if let Some(ex) = state
+                .exchanges
+                .get_mut(&(vhost.to_owned(), source.to_owned()))
+            {
+                ex.had_source_bindings = true;
+            }
             state.bindings.insert(
                 (
                     vhost.to_owned(),
@@ -4255,6 +4353,41 @@ impl RabbitMqBroker {
                     "PRECONDITION_FAILED - channel is not transactional",
                 ));
             }
+            // Pre-validate every Ack/Nack/Reject delivery tag sequentially BEFORE executing any
+            // action so duplicate or invalid tags fail upfront without half-committing publishes.
+            let mut sim_unacked: BTreeSet<u64> = ch.unacked.keys().copied().collect();
+            for action in &ch.tx_actions {
+                let (tag, multiple, class_id, method_id) = match *action {
+                    TxAction::Publish(_) => continue,
+                    TxAction::Ack {
+                        delivery_tag,
+                        multiple,
+                    } => (delivery_tag, multiple, 60, 80),
+                    TxAction::Nack {
+                        delivery_tag,
+                        multiple,
+                        ..
+                    } => (delivery_tag, multiple, 60, 120),
+                    TxAction::Reject { delivery_tag, .. } => (delivery_tag, false, 60, 90),
+                };
+                if tag == 0 && multiple {
+                    sim_unacked.clear();
+                } else if !sim_unacked.contains(&tag) {
+                    return Err(AmqpError::precondition_failed(
+                        class_id,
+                        method_id,
+                        format!("PRECONDITION_FAILED - unknown or duplicate delivery tag {tag} in tx.commit"),
+                    ));
+                } else if multiple {
+                    let drop_keys: Vec<u64> = sim_unacked.range(..=tag).copied().collect();
+                    for k in drop_keys {
+                        sim_unacked.remove(&k);
+                    }
+                } else {
+                    sim_unacked.remove(&tag);
+                }
+            }
+            ch.tx_bytes = 0;
             (
                 ch.vhost.clone(),
                 ch.user.clone(),
@@ -4319,6 +4452,7 @@ impl RabbitMqBroker {
             ));
         }
         ch.tx_actions.clear();
+        ch.tx_bytes = 0;
         Ok(())
     }
 
@@ -4349,13 +4483,36 @@ impl RabbitMqBroker {
                 opts.consumer_tag.clone()
             };
 
+            // Validate duplicate consumer_tag BEFORE mutating state (prevents direct reply-to ghost queues).
+            if let Some(ch) = state.channels.get(&(conn_id, channel_id))
+                && ch.consumers.contains_key(&tag)
+            {
+                return Err(AmqpError::not_allowed(
+                    60,
+                    20,
+                    format!("NOT_ALLOWED - attempt to reuse consumer tag '{tag}'"),
+                ));
+            }
+
             // Direct reply-to pseudo-queue support.
-            let target_queue = if opts.queue == "amq.rabbitmq.reply-to" {
+            let is_direct_reply = opts.queue == "amq.rabbitmq.reply-to";
+            let target_queue = if is_direct_reply {
                 if !opts.no_ack {
                     return Err(AmqpError::precondition_failed(
                         60,
                         20,
                         "PRECONDITION_FAILED - reply consumer cannot acknowledge",
+                    ));
+                }
+                if state
+                    .channels
+                    .get(&(conn_id, channel_id))
+                    .is_some_and(|ch| ch.direct_reply_queue.is_some())
+                {
+                    return Err(AmqpError::precondition_failed(
+                        60,
+                        20,
+                        "PRECONDITION_FAILED - channel already has a direct reply-to consumer",
                     ));
                 }
                 let reply_q = format!("amq.rabbitmq.reply-to.{}", Uuid::new_v4().simple());
@@ -4387,16 +4544,6 @@ impl RabbitMqBroker {
                 )?;
                 opts.queue.clone()
             };
-
-            if let Some(ch) = state.channels.get(&(conn_id, channel_id))
-                && ch.consumers.contains_key(&tag)
-            {
-                return Err(AmqpError::not_allowed(
-                    60,
-                    20,
-                    format!("NOT_ALLOWED - attempt to reuse consumer tag '{tag}'"),
-                ));
-            }
 
             {
                 let is_sac = state
@@ -4482,6 +4629,9 @@ impl RabbitMqBroker {
 
             if let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) {
                 ch.consumers.insert(tag.clone(), target_queue.clone());
+                if is_direct_reply {
+                    ch.direct_reply_queue = Some(target_queue.clone());
+                }
             }
 
             self.dispatch_queue_locked(&mut state, &vhost, &target_queue, &mut events);
@@ -4508,6 +4658,9 @@ impl RabbitMqBroker {
                 let Some(qname) = ch.consumers.remove(consumer_tag) else {
                     return Ok(consumer_tag.to_owned());
                 };
+                if ch.direct_reply_queue.as_deref() == Some(qname.as_str()) {
+                    ch.direct_reply_queue = None;
+                }
                 (ch.vhost.clone(), qname)
             };
 
@@ -4570,16 +4723,33 @@ impl RabbitMqBroker {
         &self,
         conn_id: u64,
         channel_id: u16,
-        req: PublishRequest,
+        mut req: PublishRequest,
     ) -> RmqResult<PublishOutcome> {
         let (vhost, user, confirm_seq, tx_buffered, event_tx) = {
             let mut state = self.state.lock();
-            let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) else {
-                return Err(AmqpError::channel_error(60, 40, "channel not open"));
+            let (vhost, user, event_tx, direct_reply_queue) = {
+                let Some(ch) = state.channels.get(&(conn_id, channel_id)) else {
+                    return Err(AmqpError::channel_error(60, 40, "channel not open"));
+                };
+                (
+                    ch.vhost.clone(),
+                    ch.user.clone(),
+                    ch.event_tx.clone(),
+                    ch.direct_reply_queue.clone(),
+                )
             };
-            let vhost = ch.vhost.clone();
-            let user = ch.user.clone();
-            let event_tx = ch.event_tx.clone();
+
+            // Rewrite Direct Reply-To pseudo-queue address on publish (or fail if none registered).
+            if req.properties.reply_to.as_deref() == Some("amq.rabbitmq.reply-to") {
+                let Some(reply_q) = direct_reply_queue else {
+                    return Err(AmqpError::precondition_failed(
+                        60,
+                        40,
+                        "PRECONDITION_FAILED - fast reply consumer does not exist on channel",
+                    ));
+                };
+                req.properties.reply_to = Some(reply_q);
+            }
 
             // Validate exchange existence, non-internal, and write permission up front.
             let ex_key = (vhost.clone(), req.exchange.clone());
@@ -4613,14 +4783,20 @@ impl RabbitMqBroker {
                     (60, 40),
                 )?;
             } else {
-                state.check_conn_permission(
-                    Some(conn_id),
-                    Some(&user),
-                    &vhost,
-                    &req.routing_key,
-                    PermissionKind::Write,
-                    (60, 40),
-                )?;
+                let is_direct_reply_target = req.routing_key.starts_with("amq.rabbitmq.reply-to.")
+                    && state
+                        .queues
+                        .contains_key(&(vhost.clone(), req.routing_key.clone()));
+                if !is_direct_reply_target {
+                    state.check_conn_permission(
+                        Some(conn_id),
+                        Some(&user),
+                        &vhost,
+                        &req.routing_key,
+                        PermissionKind::Write,
+                        (60, 40),
+                    )?;
+                }
             }
             validate_published_user_id(&state, Some(conn_id), None, &user, &req.properties)?;
 
@@ -4630,6 +4806,17 @@ impl RabbitMqBroker {
                 .get_mut(&(conn_id, channel_id))
                 .expect("channel verified open");
             if ch.tx_mode {
+                let body_len = req.body.len();
+                if ch.tx_actions.len() >= MAX_TX_ACTIONS
+                    || ch.tx_bytes.saturating_add(body_len) > MAX_TX_BYTES
+                {
+                    return Err(AmqpError::resource_locked(
+                        60,
+                        40,
+                        "RESOURCE_LOCKED - transaction buffer limit exceeded",
+                    ));
+                }
+                ch.tx_bytes += body_len;
                 ch.tx_actions.push(TxAction::Publish(Box::new(req)));
                 return Ok(PublishOutcome {
                     routed: false,
@@ -5823,6 +6010,13 @@ impl RabbitMqBroker {
             };
             if ch.tx_mode {
                 validate_delivery_tag(ch, delivery_tag, multiple, 60, 80)?;
+                if ch.tx_actions.len() >= MAX_TX_ACTIONS {
+                    return Err(AmqpError::resource_locked(
+                        60,
+                        80,
+                        "RESOURCE_LOCKED - transaction buffer limit exceeded",
+                    ));
+                }
                 ch.tx_actions.push(TxAction::Ack {
                     delivery_tag,
                     multiple,
@@ -5897,6 +6091,13 @@ impl RabbitMqBroker {
             };
             if ch.tx_mode {
                 validate_delivery_tag(ch, delivery_tag, multiple, 60, 120)?;
+                if ch.tx_actions.len() >= MAX_TX_ACTIONS {
+                    return Err(AmqpError::resource_locked(
+                        60,
+                        120,
+                        "RESOURCE_LOCKED - transaction buffer limit exceeded",
+                    ));
+                }
                 ch.tx_actions.push(TxAction::Nack {
                     delivery_tag,
                     multiple,
@@ -5923,6 +6124,13 @@ impl RabbitMqBroker {
             };
             if ch.tx_mode {
                 validate_delivery_tag(ch, delivery_tag, false, 60, 90)?;
+                if ch.tx_actions.len() >= MAX_TX_ACTIONS {
+                    return Err(AmqpError::resource_locked(
+                        60,
+                        90,
+                        "RESOURCE_LOCKED - transaction buffer limit exceeded",
+                    ));
+                }
                 ch.tx_actions.push(TxAction::Reject {
                     delivery_tag,
                     requeue,
@@ -7076,29 +7284,111 @@ fn is_builtin_exchange(name: &str) -> bool {
     BUILTIN_EXCHANGES.iter().any(|(n, _)| *n == name)
 }
 
+/// Atomically renames a removed stream queue's directory to a unique tombstone path so
+/// immediate re-declare of the same stream queue name cannot collide while background cleanup runs.
+fn stage_stream_log_tombstone(
+    streams_dir: &Path,
+    slog: Arc<StreamQueueLog>,
+) -> Option<(Arc<StreamQueueLog>, PathBuf)> {
+    // Wake any idle stream subscribers waiting on new data so they observe deletion promptly.
+    slog.notify_handle().notify_waiters();
+    let dir = slog.dir().to_path_buf();
+    let tombstone = streams_dir.join(format!(".deleting-{}", Uuid::new_v4().simple()));
+    let target = if fs::rename(&dir, &tombstone).is_ok() {
+        tombstone
+    } else {
+        dir
+    };
+    Some((slog, target))
+}
+
+/// Drops `StreamQueueLog` handles and removes their tombstone directories off the global broker mutex.
+fn spawn_stream_tombstone_cleanup(retired: Vec<(Arc<StreamQueueLog>, PathBuf)>) {
+    if retired.is_empty() {
+        return;
+    }
+    let cleanup = move || {
+        for (slog, dir) in retired {
+            drop(slog);
+            let _ = fs::remove_dir_all(dir);
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(cleanup);
+    } else {
+        std::thread::spawn(cleanup);
+    }
+}
+
 fn maybe_auto_delete_exchange(
     state: &mut BrokerState,
     vhost: &str,
     exchange: &str,
     kv_ops: &mut Vec<KvBatchOp>,
 ) {
-    if is_builtin_exchange(exchange) {
-        return;
-    }
-    let should_delete = match state.exchanges.get(&(vhost.to_owned(), exchange.to_owned())) {
-        Some(ex) if ex.meta.auto_delete && ex.had_source_bindings => !state
+    let mut queue = VecDeque::new();
+    queue.push_back(exchange.to_owned());
+
+    while let Some(ex_name) = queue.pop_front() {
+        if is_builtin_exchange(&ex_name) {
+            continue;
+        }
+        let should_delete = match state.exchanges.get(&(vhost.to_owned(), ex_name.clone())) {
+            Some(ex) if ex.meta.auto_delete && ex.had_source_bindings => !state
+                .bindings
+                .values()
+                .any(|b| b.vhost == vhost && b.source == ex_name),
+            _ => false,
+        };
+        if !should_delete {
+            continue;
+        }
+        if let Some(ex) = state.exchanges.remove(&(vhost.to_owned(), ex_name.clone()))
+            && ex.meta.durable
+        {
+            kv_ops.push(del_meta_op(key_exchange(vhost, &ex_name)));
+        }
+
+        // Purge pending delayed messages targeting the auto-deleted exchange.
+        let delayed_keys: Vec<(u64, u64)> = state
+            .delayed
+            .iter()
+            .filter(|(_, d)| d.vhost == vhost && d.exchange == ex_name)
+            .map(|(&k, _)| k)
+            .collect();
+        for dk in delayed_keys {
+            if let Some(d) = state.delayed.remove(&dk)
+                && d.persisted_in_kv
+            {
+                kv_ops.push(del_meta_op(key_delayed(d.deliver_at_ms, d.id)));
+            }
+        }
+
+        // Remove inbound E2E bindings pointing to this deleted exchange and cascade upward.
+        let inbound_keys: Vec<_> = state
             .bindings
-            .values()
-            .any(|b| b.vhost == vhost && b.source == exchange),
-        _ => false,
-    };
-    if should_delete
-        && let Some(ex) = state
-            .exchanges
-            .remove(&(vhost.to_owned(), exchange.to_owned()))
-        && ex.meta.durable
-    {
-        kv_ops.push(del_meta_op(key_exchange(vhost, exchange)));
+            .iter()
+            .filter(|(_, b)| {
+                b.vhost == vhost
+                    && b.destination_type == BindingDestinationType::Exchange
+                    && b.destination == ex_name
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for bk in inbound_keys {
+            if let Some(b) = state.bindings.remove(&bk) {
+                kv_ops.push(del_meta_op(key_binding(
+                    &b.vhost,
+                    &b.source,
+                    b.destination_type,
+                    &b.destination,
+                    &b.properties_key,
+                )));
+                if b.source != ex_name {
+                    queue.push_back(b.source);
+                }
+            }
+        }
     }
 }
 

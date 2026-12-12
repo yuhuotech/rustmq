@@ -1230,3 +1230,291 @@ async fn restart_does_not_resurrect_deleted_guest_or_revoked_perms_and_guards_ex
         storage.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn direct_reply_to_vhost_cleanup_tx_atomicity_and_auto_delete_cascade() {
+    let dir = tempdir().unwrap();
+    let (storage, broker) = open_test_broker(dir.path());
+
+    // 1) Direct Reply-To: duplicate tag must not leak a ghost queue; publishing reply_to without consumer must fail;
+    // valid RPC round-trip must rewrite reply_to and deliver reply back to consumer.
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "rpc-req",
+            QueueDeclareOptions::default(),
+        )
+        .unwrap();
+    let (c_client, ch_client, mut rx_client) = register_and_open_channel(&broker, "/", "guest");
+    let (c_srv, ch_srv, mut rx_srv) = register_and_open_channel(&broker, "/", "guest");
+    broker
+        .basic_consume(
+            c_srv,
+            ch_srv,
+            ConsumeOptions {
+                queue: "rpc-req".into(),
+                consumer_tag: "srv".into(),
+                no_ack: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Publish with reply_to="amq.rabbitmq.reply-to" BEFORE consuming reply-to must fail PRECONDITION_FAILED.
+    let no_consumer_err = broker
+        .basic_publish(
+            c_client,
+            ch_client,
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "rpc-req".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties {
+                    reply_to: Some("amq.rabbitmq.reply-to".into()),
+                    ..Default::default()
+                },
+                body: Bytes::from_static(b"premature"),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(no_consumer_err.code, reply_code::PRECONDITION_FAILED);
+
+    // Register a consumer with tag "dup" on rpc-req, then attempt amq.rabbitmq.reply-to with same tag "dup":
+    // must fail NOT_ALLOWED without leaking a ghost amq.rabbitmq.reply-to.* queue.
+    broker
+        .basic_consume(
+            c_client,
+            ch_client,
+            ConsumeOptions {
+                queue: "rpc-req".into(),
+                consumer_tag: "dup".into(),
+                no_ack: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let dup_err = broker
+        .basic_consume(
+            c_client,
+            ch_client,
+            ConsumeOptions {
+                queue: "amq.rabbitmq.reply-to".into(),
+                consumer_tag: "dup".into(),
+                no_ack: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(dup_err.code, reply_code::NOT_ALLOWED);
+    assert!(
+        !broker
+            .list_queues(Some("/"))
+            .iter()
+            .any(|q| q.meta.name.starts_with("amq.rabbitmq.reply-to.")),
+        "failed duplicate-tag direct reply-to consume must not leak a ghost queue"
+    );
+    broker.basic_cancel(c_client, ch_client, "dup").unwrap();
+
+    // Now consume amq.rabbitmq.reply-to properly and perform full RPC round-trip!
+    broker
+        .basic_consume(
+            c_client,
+            ch_client,
+            ConsumeOptions {
+                queue: "amq.rabbitmq.reply-to".into(),
+                consumer_tag: "reply-ctag".into(),
+                no_ack: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker
+        .basic_publish(
+            c_client,
+            ch_client,
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "rpc-req".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties {
+                    reply_to: Some("amq.rabbitmq.reply-to".into()),
+                    ..Default::default()
+                },
+                body: Bytes::from_static(b"ping"),
+            },
+        )
+        .await
+        .unwrap();
+
+    let srv_msg = match rx_srv.recv().await.unwrap() {
+        (_, ChannelEvent::Deliver(d)) => d,
+        other => panic!("expected Deliver to RPC server, got {other:?}"),
+    };
+    let rewritten_reply = srv_msg
+        .properties
+        .reply_to
+        .clone()
+        .expect("reply_to must be rewritten");
+    assert!(
+        rewritten_reply.starts_with("amq.rabbitmq.reply-to."),
+        "reply_to must be rewritten to unique pseudo-queue name, got {rewritten_reply}"
+    );
+    broker
+        .basic_publish(
+            c_srv,
+            ch_srv,
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: rewritten_reply,
+                mandatory: true,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"pong"),
+            },
+        )
+        .await
+        .unwrap();
+    let reply_msg = match rx_client.recv().await.unwrap() {
+        (_, ChannelEvent::Deliver(d)) => d,
+        other => panic!("expected direct reply delivery, got {other:?}"),
+    };
+    assert_eq!(reply_msg.body, Bytes::from_static(b"pong"));
+
+    // 2) tx_commit atomicity: duplicate ack in same TX must fail upfront without committing preceding publish!
+    broker
+        .declare_queue(None, Some("guest"), "/", "tx-in", QueueDeclareOptions::default())
+        .unwrap();
+    broker
+        .declare_queue(None, Some("guest"), "/", "tx-out", QueueDeclareOptions::default())
+        .unwrap();
+    broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "tx-in".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"in-1"),
+            },
+        )
+        .await
+        .unwrap();
+    let (c_tx, ch_tx, _rx_tx) = register_and_open_channel(&broker, "/", "guest");
+    let got = broker.basic_get(c_tx, ch_tx, "tx-in", false).await.unwrap().unwrap();
+    broker.tx_select(c_tx, ch_tx).unwrap();
+    broker
+        .basic_publish(
+            c_tx,
+            ch_tx,
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "tx-out".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"should-not-commit"),
+            },
+        )
+        .await
+        .unwrap();
+    broker.basic_ack(c_tx, ch_tx, got.delivery_tag, false).unwrap();
+    broker.basic_ack(c_tx, ch_tx, got.delivery_tag, false).unwrap();
+    let tx_err = broker.tx_commit(c_tx, ch_tx).await.unwrap_err();
+    assert_eq!(tx_err.code, reply_code::PRECONDITION_FAILED);
+    assert_eq!(
+        broker.get_queue_stats("/", "tx-out").unwrap().messages_ready,
+        0,
+        "failed tx_commit must not have partially published earlier TX actions"
+    );
+
+    // 3) delete_vhost force-closes active connections on that vhost and bumps params_changed_tx.
+    broker
+        .put_vhost(VHostMeta {
+            name: "ephemeral-vh".into(),
+            description: String::new(),
+            tags: Vec::new(),
+            default_queue_type: String::new(),
+            tracing: false,
+        })
+        .unwrap();
+    broker
+        .set_permission(PermissionMeta {
+            user: "guest".into(),
+            vhost: "ephemeral-vh".into(),
+            configure: ".*".into(),
+            write: ".*".into(),
+            read: ".*".into(),
+        })
+        .unwrap();
+    broker
+        .put_parameter(rustmq_core_rmq::RuntimeParameter {
+            component: "shovel".into(),
+            vhost: "ephemeral-vh".into(),
+            name: "s1".into(),
+            value: serde_json::json!({}),
+        })
+        .unwrap();
+    let params_rx = broker.subscribe_parameters_changed();
+    let (vh_conn, _vh_ch, _vh_rx) = register_and_open_channel(&broker, "ephemeral-vh", "guest");
+    let force_rx = broker.subscribe_connection_close(vh_conn).unwrap();
+    assert!(broker.delete_vhost("ephemeral-vh").unwrap());
+    assert!(
+        *force_rx.borrow(),
+        "delete_vhost must signal force-close to active connections on deleted vhost"
+    );
+    assert!(
+        params_rx.has_changed().unwrap_or(false),
+        "delete_vhost must notify parameter watchers when vhost parameters are removed"
+    );
+
+    // 4) Failed bind_queue must not poison had_source_bindings; deleting downstream exchange cascades auto_delete.
+    broker
+        .declare_exchange(
+            Some("guest"),
+            "/",
+            "ad-upstream",
+            ExchangeDeclareOptions {
+                exchange_type: "direct".into(),
+                auto_delete: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        broker
+            .bind_queue(None, Some("guest"), "/", "nonexistent-q", "ad-upstream", "k", FieldTable::new())
+            .is_err()
+    );
+    broker
+        .declare_exchange(
+            Some("guest"),
+            "/",
+            "ad-downstream",
+            ExchangeDeclareOptions {
+                exchange_type: "direct".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker
+        .bind_exchange(Some("guest"), "/", "ad-downstream", "ad-upstream", "k", FieldTable::new())
+        .unwrap();
+    broker
+        .delete_exchange(Some("guest"), "/", "ad-downstream", false)
+        .unwrap();
+    assert!(
+        broker.get_exchange("/", "ad-upstream").is_none(),
+        "deleting downstream exchange must cascade auto-delete to upstream exchange"
+    );
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
