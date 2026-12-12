@@ -98,6 +98,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
 const MAX_REGEX_LEN: usize = 4096;
 const MAX_REGEX_DEPTH: usize = 64;
 const MAX_REGEX_CACHE_ENTRIES: usize = 1024;
+const MAX_NFA_STATES: usize = 16_384;
 
 #[derive(Debug, Clone)]
 enum NfaInst {
@@ -121,10 +122,10 @@ fn compile_cached_regex(pattern: &str) -> Option<Arc<CompiledRegex>> {
     if let Some(entry) = cache.read().get(pattern) {
         return entry.clone();
     }
-    let compiled = parse_regex(pattern).ok().map(|expr| {
+    let compiled = parse_regex(pattern).ok().and_then(|expr| {
         let mut states = vec![NfaInst::Match];
-        let start = compile_nfa(&expr, &mut states, 0);
-        Arc::new(CompiledRegex { states, start })
+        let start = compile_nfa(&expr, &mut states, 0)?;
+        Some(Arc::new(CompiledRegex { states, start }))
     });
     let mut guard = cache.write();
     if guard.len() >= MAX_REGEX_CACHE_ENTRIES {
@@ -134,70 +135,75 @@ fn compile_cached_regex(pattern: &str) -> Option<Arc<CompiledRegex>> {
     compiled
 }
 
-fn compile_nfa(expr: &RegexExpr, states: &mut Vec<NfaInst>, next: usize) -> usize {
+fn push_nfa_state(states: &mut Vec<NfaInst>, inst: NfaInst) -> Option<usize> {
+    if states.len() >= MAX_NFA_STATES {
+        return None;
+    }
+    let id = states.len();
+    states.push(inst);
+    Some(id)
+}
+
+fn compile_nfa(expr: &RegexExpr, states: &mut Vec<NfaInst>, next: usize) -> Option<usize> {
     match expr {
-        RegexExpr::Atom(Atom::StartAnchor) => {
-            let id = states.len();
-            states.push(NfaInst::StartAnchor(next));
-            id
-        }
-        RegexExpr::Atom(Atom::EndAnchor) => {
-            let id = states.len();
-            states.push(NfaInst::EndAnchor(next));
-            id
-        }
-        RegexExpr::Atom(atom) => {
-            let id = states.len();
-            states.push(NfaInst::Atom {
+        RegexExpr::Atom(Atom::StartAnchor) => push_nfa_state(states, NfaInst::StartAnchor(next)),
+        RegexExpr::Atom(Atom::EndAnchor) => push_nfa_state(states, NfaInst::EndAnchor(next)),
+        RegexExpr::Atom(atom) => push_nfa_state(
+            states,
+            NfaInst::Atom {
                 atom: atom.clone(),
                 next,
-            });
-            id
-        }
+            },
+        ),
         RegexExpr::Seq(seq) => {
             let mut target = next;
             for item in seq.iter().rev() {
-                target = compile_nfa(item, states, target);
+                target = compile_nfa(item, states, target)?;
             }
-            target
+            Some(target)
         }
         RegexExpr::Alt(branches) => {
             if branches.is_empty() {
-                return next;
+                return Some(next);
             }
             let mut entries = Vec::with_capacity(branches.len());
             for b in branches {
-                entries.push(compile_nfa(b, states, next));
+                entries.push(compile_nfa(b, states, next)?);
             }
             let mut cur = entries[0];
             for &entry in &entries[1..] {
-                let id = states.len();
-                states.push(NfaInst::Split(cur, entry));
-                cur = id;
+                cur = push_nfa_state(states, NfaInst::Split(cur, entry))?;
             }
-            cur
+            Some(cur)
         }
         RegexExpr::Repeat { inner, min, max } => {
-            let mut tail = if let Some(m) = max {
+            if let Some(m) = max {
                 let mut cur = next;
                 for _ in *min..*m {
-                    let body = compile_nfa(inner, states, cur);
-                    let id = states.len();
-                    states.push(NfaInst::Split(body, cur));
-                    cur = id;
+                    let body = compile_nfa(inner, states, cur)?;
+                    cur = push_nfa_state(states, NfaInst::Split(body, cur))?;
                 }
-                cur
+                for _ in 0..*min {
+                    cur = compile_nfa(inner, states, cur)?;
+                }
+                Some(cur)
+            } else if *min >= 1 {
+                // Thompson's `e+` layout compiles `inner` once for the loop (linear on nested `+`),
+                // then prepends any additional `min - 1` mandatory copies for `{min,}`.
+                let split_id = push_nfa_state(states, NfaInst::Jump(next))?;
+                let plus_entry = compile_nfa(inner, states, split_id)?;
+                states[split_id] = NfaInst::Split(plus_entry, next);
+                let mut tail = plus_entry;
+                for _ in 1..*min {
+                    tail = compile_nfa(inner, states, tail)?;
+                }
+                Some(tail)
             } else {
-                let split_id = states.len();
-                states.push(NfaInst::Jump(next));
-                let body = compile_nfa(inner, states, split_id);
+                let split_id = push_nfa_state(states, NfaInst::Jump(next))?;
+                let body = compile_nfa(inner, states, split_id)?;
                 states[split_id] = NfaInst::Split(body, next);
-                split_id
-            };
-            for _ in 0..*min {
-                tail = compile_nfa(inner, states, tail);
+                Some(split_id)
             }
-            tail
         }
     }
 }
@@ -1053,5 +1059,43 @@ mod tests {
             !jwt_has_vhost_access(&jwt, "prodX1"),
             "literal vhost 'prod.1' must not regex-match 'prodX1'"
         );
+    }
+
+    #[test]
+    fn regex_nfa_bounds_nested_plus_and_bounded_quantifier_states() {
+        use super::compile_cached_regex;
+
+        // 1) Nested '+' quantifiers must compile linearly (1 copy per level, not 2^depth!).
+        let nested_plus_16 = format!("^{}a{}$", "(".repeat(16), "+)".repeat(16));
+        let compiled = compile_cached_regex(&nested_plus_16).expect("depth-16 nested '+' compiles");
+        assert!(
+            compiled.states.len() < 256,
+            "depth-16 nested '+' must compile linearly, got {} NFA states",
+            compiled.states.len()
+        );
+        assert!(regex_is_match(&nested_plus_16, "aaa"));
+        assert!(!regex_is_match(&nested_plus_16, "bbb"));
+
+        // 2) Deeply nested '+' (depth=50) must still compile quickly and match accurately.
+        let nested_plus_50 = format!("^{}a{}$", "(".repeat(50), "+)".repeat(50));
+        let compiled50 = compile_cached_regex(&nested_plus_50).expect("depth-50 nested '+' compiles");
+        assert!(compiled50.states.len() < 512);
+        assert!(regex_is_match(&nested_plus_50, "aaaa"));
+
+        // 3) Direct NFA compilation with nested bounded Repeat must fail closed via MAX_NFA_STATES instead of OOM.
+        let mut expr = super::RegexExpr::Atom(super::Atom::Literal('a'));
+        for _ in 0..8 {
+            expr = super::RegexExpr::Repeat {
+                inner: Box::new(expr),
+                min: 10,
+                max: Some(10),
+            };
+        }
+        let mut states = vec![super::NfaInst::Match];
+        assert!(
+            super::compile_nfa(&expr, &mut states, 0).is_none(),
+            "exponentially exploding Repeat AST must be rejected cleanly by MAX_NFA_STATES"
+        );
+        assert!(states.len() <= super::MAX_NFA_STATES);
     }
 }
