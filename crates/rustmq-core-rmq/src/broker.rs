@@ -17,8 +17,8 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::auth::{
-    JwtPermAction, RABBIT_HASH_ALGO, VerifiedJwt, hash_password, is_jwt_token, jwt_has_permission,
-    jwt_has_vhost_access, regex_is_match, verify_hs256_jwt, verify_password,
+    JwtPermAction, JwtPermissionGrant, RABBIT_HASH_ALGO, VerifiedJwt, hash_password, is_jwt_token,
+    jwt_has_permission, jwt_has_vhost_access, regex_is_match, verify_hs256_jwt, verify_password,
 };
 use crate::error::{AmqpError, RmqResult, reply_code};
 use crate::persistence::{
@@ -2153,6 +2153,37 @@ impl RabbitMqBroker {
         };
         self.state.lock().connections.insert(id, conn);
         id
+    }
+
+    /// Registers an internal broker link connection (Shovel/Federation) strictly scoped to `vhost`.
+    /// Independent of `default_user` so deleting `guest` or restricting `guest` never breaks links,
+    /// while preventing the link from accessing any other vhost.
+    pub fn register_internal_link_connection(&self, vhost: &str, link_name: &str) -> u64 {
+        let scoped_grant = VerifiedJwt {
+            subject: format!("rustmq.internal.{link_name}"),
+            exp: u64::MAX,
+            issuer: None,
+            grants: vec![JwtPermissionGrant {
+                vhost_pattern: vhost.to_owned(),
+                resource_regex: ".*".into(),
+                configure: true,
+                write: true,
+                read: true,
+            }],
+            tags: Vec::new(),
+        };
+        self.register_connection_with_jwt(
+            ConnectionRegistration {
+                vhost: vhost.to_owned(),
+                user: format!("rustmq.internal.{link_name}"),
+                peer_host: "127.0.0.1".into(),
+                peer_port: 0,
+                client_properties: FieldTable::new(),
+                frame_max: 131_072,
+                heartbeat: 0,
+            },
+            Some(scoped_grant),
+        )
     }
 
     pub fn subscribe_connection_close(&self, conn_id: u64) -> Option<watch::Receiver<bool>> {
@@ -4666,6 +4697,47 @@ impl RabbitMqBroker {
             validate_published_user_id(&state, None, None, user, &req.properties)?;
         }
         self.publish_internal(Some(user), vhost, req, false, true, None)
+            .await
+    }
+
+    /// Trusted internal link publish entry point (Shovel / Federation) scoped to `vhost`.
+    /// Preserves original `properties.user_id` without failing user impersonation checks.
+    pub async fn internal_link_publish(
+        &self,
+        vhost: &str,
+        req: PublishRequest,
+    ) -> RmqResult<PublishOutcome> {
+        {
+            let state = self.state.lock();
+            if !state.vhosts.contains_key(vhost) {
+                return Err(AmqpError::not_found(
+                    60,
+                    40,
+                    format!("NOT_FOUND - vhost '{vhost}' not found"),
+                ));
+            }
+            let Some(ex) = state.exchanges.get(&(vhost.to_owned(), req.exchange.clone())) else {
+                return Err(AmqpError::not_found(
+                    60,
+                    40,
+                    format!(
+                        "NOT_FOUND - no exchange '{}' in vhost '{vhost}'",
+                        req.exchange
+                    ),
+                ));
+            };
+            if ex.meta.internal {
+                return Err(AmqpError::access_refused(
+                    60,
+                    40,
+                    format!(
+                        "ACCESS_REFUSED - cannot publish to internal exchange '{}'",
+                        req.exchange
+                    ),
+                ));
+            }
+        }
+        self.publish_internal(None, vhost, req, false, true, None)
             .await
     }
 

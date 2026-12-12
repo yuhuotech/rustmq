@@ -1874,6 +1874,11 @@ async fn put_parameter(
     if let Err(resp) = require_strict_vhost_access(&broker, &auth, &vhost) {
         return resp;
     }
+    if matches!(component.as_str(), "shovel" | "federation-upstream")
+        && let Err(resp) = validate_link_parameter_vhost_scope(&broker, &auth, &vhost, &body.value)
+    {
+        return resp;
+    }
     let param = RuntimeParameter {
         component,
         vhost,
@@ -1884,6 +1889,46 @@ async fn put_parameter(
         Ok(()) => StatusCode::CREATED.into_response(),
         Err(err) => amqp_err_response(err),
     }
+}
+
+fn validate_link_parameter_vhost_scope(
+    broker: &RabbitMqBroker,
+    auth: &AuthUser,
+    param_vhost: &str,
+    value: &JsonValue,
+) -> std::result::Result<(), Response> {
+    let Some(obj) = value.as_object() else {
+        return Ok(());
+    };
+    let mut uris = Vec::new();
+    for key in ["src-uri", "src_uri", "dest-uri", "dest_uri", "uri"] {
+        match obj.get(key) {
+            Some(JsonValue::String(s)) => uris.push(s.as_str()),
+            Some(JsonValue::Array(arr)) => {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        uris.push(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for raw_uri in uris {
+        if let Ok(crate::shovel_federation::AmqpEndpoint::Local {
+            vhost: Some(target_vh),
+        }) = crate::shovel_federation::parse_amqp_uri(raw_uri)
+            && target_vh != param_vhost
+        {
+            if !auth.has_tag("administrator") {
+                return Err(forbidden_response(
+                    "Cross-vhost local shovel/federation URIs require administrator tag",
+                ));
+            }
+            require_strict_vhost_access(broker, auth, &target_vh)?;
+        }
+    }
+    Ok(())
 }
 
 async fn delete_parameter(

@@ -752,6 +752,33 @@ async fn monitoring_plus_policymaker_cannot_access_other_vhost_policies_or_param
     .await;
     assert_eq!(st, 201);
 
+    // Non-admin policymaker in team-a MUST NOT target another vhost via local Shovel/Federation URIs.
+    let (st, _) = http_request(
+        addr,
+        "PUT",
+        "/api/parameters/shovel/team-a/cross-vhost-steal",
+        mp,
+        Some(r#"{"value":{"src-uri":"amqp://local/%2F","src-queue":"secret","dest-uri":"local","dest-queue":"loot"}}"#),
+    )
+    .await;
+    assert_eq!(
+        st, 403,
+        "non-admin policymaker must be blocked from pointing local shovel at another vhost"
+    );
+
+    let (st, _) = http_request(
+        addr,
+        "PUT",
+        "/api/parameters/federation-upstream/team-a/cross-vhost-fed",
+        mp,
+        Some(r#"{"value":{"uri":"amqp://local/team-b","exchange":"secret-ex"}}"#),
+    )
+    .await;
+    assert_eq!(
+        st, 403,
+        "non-admin policymaker must be blocked from pointing local federation at another vhost"
+    );
+
     let _ = shutdown_tx.send(true);
     let _ = srv_handle.await;
     broker.shutdown().await.unwrap();

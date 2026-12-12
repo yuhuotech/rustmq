@@ -1528,3 +1528,102 @@ async fn amqps_mtls_sasl_external_sha256_auth_and_authzid_validation() {
     let _ = shutdown_tx.send(true);
     let _ = srv.await;
 }
+
+#[tokio::test]
+async fn shovel_preserves_non_guest_user_id_and_does_not_ack_unroutable_dest_queue() {
+    let dir = tempdir().unwrap();
+    let mut cfg = make_cfg(dir.path(), 1);
+    cfg.rabbitmq.shovels = vec![rustmq_config::ShovelConfig {
+        name: "user-id-and-dest-guard".into(),
+        vhost: "/".into(),
+        src_uri: "local".into(),
+        src_queue: "shovel.src".into(),
+        dest_uri: "local".into(),
+        dest_exchange: String::new(),
+        dest_routing_key: String::new(),
+        dest_queue: "shovel.delayed.dest".into(),
+    }];
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    // Create normal user 'alice' who sets properties.user_id = Some("alice").
+    broker
+        .put_user("alice", Some("alicepass"), None, vec!["management".into()])
+        .unwrap();
+    broker
+        .set_permission(rustmq_core_rmq::PermissionMeta {
+            user: "alice".into(),
+            vhost: "/".into(),
+            configure: ".*".into(),
+            write: ".*".into(),
+            read: ".*".into(),
+        })
+        .unwrap();
+    broker
+        .declare_queue(
+            None,
+            Some("alice"),
+            "/",
+            "shovel.src",
+            QueueDeclareOptions::default(),
+        )
+        .unwrap();
+
+    // Start shovel BEFORE destination queue exists.
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let links = LinkSupervisor::start(&cfg, Arc::clone(&broker), stop_rx);
+
+    broker
+        .management_publish(
+            "alice",
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "shovel.src".into(),
+                mandatory: true,
+                immediate: false,
+                properties: BasicProperties {
+                    user_id: Some("alice".into()),
+                    ..Default::default()
+                },
+                body: Bytes::from_static(b"must-not-drop-or-poison"),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Wait long enough for shovel to attempt delivery while dest queue does not exist.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Now create destination queue; shovel must deliver the un-ACKed message with user_id intact.
+    broker
+        .declare_queue(
+            None,
+            Some("alice"),
+            "/",
+            "shovel.delayed.dest",
+            QueueDeclareOptions::default(),
+        )
+        .unwrap();
+
+    let mut received = None;
+    for _ in 0..40 {
+        let msgs = broker
+            .management_get_messages("alice", "/", "shovel.delayed.dest", 1, false, false)
+            .await
+            .unwrap();
+        if let Some(m) = msgs.into_iter().next() {
+            received = Some(m);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let msg = received.expect("shovel must retry unroutable dest-queue and preserve alice user_id");
+    assert_eq!(msg.body, Bytes::from_static(b"must-not-drop-or-poison"));
+    assert_eq!(msg.properties.user_id.as_deref(), Some("alice"));
+
+    let _ = stop_tx.send(true);
+    links.join().await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
