@@ -1,6 +1,10 @@
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, Mac};
+use parking_lot::RwLock;
 use rustmq_config::JwtAuthConfig;
 use serde_json::Value as JsonValue;
 use sha2::Sha256;
@@ -93,11 +97,240 @@ fn hex_nibble(b: u8) -> Option<u8> {
 
 const MAX_REGEX_LEN: usize = 4096;
 const MAX_REGEX_DEPTH: usize = 64;
+const MAX_REGEX_CACHE_ENTRIES: usize = 1024;
+
+#[derive(Debug, Clone)]
+enum NfaInst {
+    Match,
+    Atom { atom: Atom, next: usize },
+    StartAnchor(usize),
+    EndAnchor(usize),
+    Split(usize, usize),
+    Jump(usize),
+}
+
+#[derive(Debug)]
+struct CompiledRegex {
+    states: Vec<NfaInst>,
+    start: usize,
+}
+
+fn compile_cached_regex(pattern: &str) -> Option<Arc<CompiledRegex>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, Option<Arc<CompiledRegex>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(entry) = cache.read().get(pattern) {
+        return entry.clone();
+    }
+    let compiled = parse_regex(pattern).ok().map(|expr| {
+        let mut states = vec![NfaInst::Match];
+        let start = compile_nfa(&expr, &mut states, 0);
+        Arc::new(CompiledRegex { states, start })
+    });
+    let mut guard = cache.write();
+    if guard.len() >= MAX_REGEX_CACHE_ENTRIES {
+        guard.clear();
+    }
+    guard.insert(pattern.to_owned(), compiled.clone());
+    compiled
+}
+
+fn compile_nfa(expr: &RegexExpr, states: &mut Vec<NfaInst>, next: usize) -> usize {
+    match expr {
+        RegexExpr::Atom(Atom::StartAnchor) => {
+            let id = states.len();
+            states.push(NfaInst::StartAnchor(next));
+            id
+        }
+        RegexExpr::Atom(Atom::EndAnchor) => {
+            let id = states.len();
+            states.push(NfaInst::EndAnchor(next));
+            id
+        }
+        RegexExpr::Atom(atom) => {
+            let id = states.len();
+            states.push(NfaInst::Atom {
+                atom: atom.clone(),
+                next,
+            });
+            id
+        }
+        RegexExpr::Seq(seq) => {
+            let mut target = next;
+            for item in seq.iter().rev() {
+                target = compile_nfa(item, states, target);
+            }
+            target
+        }
+        RegexExpr::Alt(branches) => {
+            if branches.is_empty() {
+                return next;
+            }
+            let mut entries = Vec::with_capacity(branches.len());
+            for b in branches {
+                entries.push(compile_nfa(b, states, next));
+            }
+            let mut cur = entries[0];
+            for &entry in &entries[1..] {
+                let id = states.len();
+                states.push(NfaInst::Split(cur, entry));
+                cur = id;
+            }
+            cur
+        }
+        RegexExpr::Repeat { inner, min, max } => {
+            let mut tail = if let Some(m) = max {
+                let mut cur = next;
+                for _ in *min..*m {
+                    let body = compile_nfa(inner, states, cur);
+                    let id = states.len();
+                    states.push(NfaInst::Split(body, cur));
+                    cur = id;
+                }
+                cur
+            } else {
+                let split_id = states.len();
+                states.push(NfaInst::Jump(next));
+                let body = compile_nfa(inner, states, split_id);
+                states[split_id] = NfaInst::Split(body, next);
+                split_id
+            };
+            for _ in 0..*min {
+                tail = compile_nfa(inner, states, tail);
+            }
+            tail
+        }
+    }
+}
+
+#[inline]
+fn atom_matches(atom: &Atom, c: char) -> bool {
+    match atom {
+        Atom::Any => c != '\n',
+        Atom::Literal(expected) => c == *expected,
+        Atom::Digit => c.is_ascii_digit(),
+        Atom::Word => c.is_ascii_alphanumeric() || c == '_',
+        Atom::Space => c.is_whitespace(),
+        Atom::Class { negated, items } => {
+            let matched = items.iter().any(|item| match item {
+                ClassItem::Single(x) => c == *x,
+                ClassItem::Range(lo, hi) => c >= *lo && c <= *hi,
+                ClassItem::Digit => c.is_ascii_digit(),
+                ClassItem::Word => c.is_ascii_alphanumeric() || c == '_',
+                ClassItem::Space => c.is_whitespace(),
+            });
+            if *negated { !matched } else { matched }
+        }
+        Atom::StartAnchor | Atom::EndAnchor => false,
+    }
+}
+
+fn add_eps_closure(
+    states: &[NfaInst],
+    char_idx: usize,
+    text_len: usize,
+    seen: &mut [u32],
+    gen_stamp: u32,
+    out: &mut Vec<usize>,
+    stack: &mut Vec<usize>,
+) -> bool {
+    let mut matched = false;
+    while let Some(s) = stack.pop() {
+        if seen[s] == gen_stamp {
+            continue;
+        }
+        seen[s] = gen_stamp;
+        match &states[s] {
+            NfaInst::Match => matched = true,
+            NfaInst::Atom { .. } => out.push(s),
+            NfaInst::Jump(t) => stack.push(*t),
+            NfaInst::Split(a, b) => {
+                stack.push(*b);
+                stack.push(*a);
+            }
+            NfaInst::StartAnchor(t) => {
+                if char_idx == 0 {
+                    stack.push(*t);
+                }
+            }
+            NfaInst::EndAnchor(t) => {
+                if char_idx == text_len {
+                    stack.push(*t);
+                }
+            }
+        }
+    }
+    matched
+}
+
+fn run_nfa(nfa: &CompiledRegex, text: &str, full_match: bool) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let text_len = chars.len();
+    let mut seen = vec![0u32; nfa.states.len()];
+    let mut gen_stamp: u32 = 1;
+    let mut current = Vec::with_capacity(16);
+    let mut next_set = Vec::with_capacity(16);
+    let mut stack = Vec::with_capacity(16);
+
+    stack.push(nfa.start);
+    let mut matched = add_eps_closure(
+        &nfa.states,
+        0,
+        text_len,
+        &mut seen,
+        gen_stamp,
+        &mut current,
+        &mut stack,
+    );
+    if !full_match && matched {
+        return true;
+    }
+    if text_len == 0 {
+        return matched;
+    }
+
+    for (i, &c) in chars.iter().enumerate() {
+        gen_stamp = gen_stamp.wrapping_add(1);
+        if gen_stamp == 0 {
+            seen.fill(0);
+            gen_stamp = 1;
+        }
+        next_set.clear();
+        for &s in &current {
+            if let NfaInst::Atom { atom, next } = &nfa.states[s]
+                && atom_matches(atom, c)
+            {
+                stack.push(*next);
+            }
+        }
+        if !full_match {
+            stack.push(nfa.start);
+        }
+        matched = add_eps_closure(
+            &nfa.states,
+            i + 1,
+            text_len,
+            &mut seen,
+            gen_stamp,
+            &mut next_set,
+            &mut stack,
+        );
+        if !full_match && matched {
+            return true;
+        }
+        std::mem::swap(&mut current, &mut next_set);
+        if full_match && current.is_empty() && i + 1 < text_len {
+            return false;
+        }
+    }
+
+    full_match && matched
+}
 
 /// Regex matcher for RabbitMQ permissions (`configure`/`write`/`read`) and policy patterns.
 ///
-/// Supports `^`, `$`, `.`, `*`, `+`, `?`, lazy quantifiers, `|`, `(...)`, `[abc]`/`[^a-z]`/`[\d\w\s]`,
-/// `\d`, `\w`, `\s`, and backslash escapes, following unanchored search semantics (matching Erlang `re:run`).
+/// Uses a cached linear-time Thompson NFA (`O(|states| * |text|)` worst-case, immune to ReDoS),
+/// supporting `^`, `$`, `.`, `*`, `+`, `?`, lazy quantifiers, `|`, `(...)`, `[abc]`/`[^a-z]`/`[\d\w\s]`,
+/// `\d`, `\w`, `\s`, and backslash escapes with unanchored search semantics (matching Erlang `re:run`).
 pub fn regex_is_match(pattern: &str, text: &str) -> bool {
     if pattern.is_empty() {
         return false;
@@ -109,20 +342,13 @@ pub fn regex_is_match(pattern: &str, text: &str) -> bool {
         return text.is_empty();
     }
 
-    let Ok(expr) = parse_regex(pattern) else {
+    let Some(nfa) = compile_cached_regex(pattern) else {
         return false;
     };
-    let chars: Vec<char> = text.chars().collect();
-    let mut memo = std::collections::HashMap::new();
-    for start in 0..=chars.len() {
-        if !match_expr(&expr, &chars, start, &mut memo).is_empty() {
-            return true;
-        }
-    }
-    false
+    run_nfa(&nfa, text, false)
 }
 
-/// Anchored full-string regex matcher used for OAuth2/JWT vhost and resource scope patterns.
+/// Anchored full-string regex matcher used for OAuth2/JWT resource scope patterns.
 pub fn regex_is_full_match(pattern: &str, text: &str) -> bool {
     if pattern.is_empty() {
         return false;
@@ -134,12 +360,10 @@ pub fn regex_is_full_match(pattern: &str, text: &str) -> bool {
         return text.is_empty();
     }
 
-    let Ok(expr) = parse_regex(pattern) else {
+    let Some(nfa) = compile_cached_regex(pattern) else {
         return false;
     };
-    let chars: Vec<char> = text.chars().collect();
-    let mut memo = std::collections::HashMap::new();
-    match_expr(&expr, &chars, 0, &mut memo).contains(&chars.len())
+    run_nfa(&nfa, text, true)
 }
 
 #[derive(Debug, Clone)]
@@ -372,138 +596,6 @@ fn parse_class_char(chars: &[char], pos: &mut usize) -> Result<char, ()> {
     Ok(c)
 }
 
-fn match_expr(
-    expr: &RegexExpr,
-    chars: &[char],
-    pos: usize,
-    memo: &mut std::collections::HashMap<(usize, usize), Vec<usize>>,
-) -> Vec<usize> {
-    let key = (std::ptr::from_ref(expr).addr(), pos);
-    if let Some(cached) = memo.get(&key) {
-        return cached.clone();
-    }
-
-    let result = match expr {
-        RegexExpr::Atom(atom) => match atom {
-            Atom::StartAnchor => {
-                if pos == 0 {
-                    vec![pos]
-                } else {
-                    Vec::new()
-                }
-            }
-            Atom::EndAnchor => {
-                if pos == chars.len() {
-                    vec![pos]
-                } else {
-                    Vec::new()
-                }
-            }
-            _ => {
-                if pos >= chars.len() {
-                    Vec::new()
-                } else {
-                    let c = chars[pos];
-                    let ok = match atom {
-                        Atom::Any => c != '\n',
-                        Atom::Literal(expected) => c == *expected,
-                        Atom::Digit => c.is_ascii_digit(),
-                        Atom::Word => c.is_ascii_alphanumeric() || c == '_',
-                        Atom::Space => c.is_whitespace(),
-                        Atom::Class { negated, items } => {
-                            let matched = items.iter().any(|item| match item {
-                                ClassItem::Single(x) => c == *x,
-                                ClassItem::Range(lo, hi) => c >= *lo && c <= *hi,
-                                ClassItem::Digit => c.is_ascii_digit(),
-                                ClassItem::Word => c.is_ascii_alphanumeric() || c == '_',
-                                ClassItem::Space => c.is_whitespace(),
-                            });
-                            if *negated { !matched } else { matched }
-                        }
-                        Atom::StartAnchor | Atom::EndAnchor => unreachable!(),
-                    };
-                    if ok { vec![pos + 1] } else { Vec::new() }
-                }
-            }
-        },
-        RegexExpr::Seq(seq) => {
-            let mut positions = vec![pos];
-            for item in seq {
-                let mut next = Vec::new();
-                for p in positions {
-                    for np in match_expr(item, chars, p, memo) {
-                        if !next.contains(&np) {
-                            next.push(np);
-                        }
-                    }
-                }
-                positions = next;
-                if positions.is_empty() {
-                    break;
-                }
-            }
-            positions
-        }
-        RegexExpr::Alt(branches) => {
-            let mut out = Vec::new();
-            for b in branches {
-                for np in match_expr(b, chars, pos, memo) {
-                    if !out.contains(&np) {
-                        out.push(np);
-                    }
-                }
-            }
-            out
-        }
-        RegexExpr::Repeat { inner, min, max } => {
-            let mut results = Vec::new();
-            let mut frontier = vec![pos];
-            let mut count = 0usize;
-            if *min == 0 {
-                results.push(pos);
-            }
-            loop {
-                if let Some(m) = max
-                    && count >= *m
-                {
-                    break;
-                }
-                let mut next = Vec::new();
-                let mut zero_len_hit = false;
-                for &p in &frontier {
-                    for np in match_expr(inner, chars, p, memo) {
-                        if np == p {
-                            zero_len_hit = true;
-                            if count + 1 >= *min && !results.contains(&p) {
-                                results.push(p);
-                            }
-                        } else if !next.contains(&np) {
-                            next.push(np);
-                        }
-                    }
-                }
-                if next.is_empty() {
-                    let _ = zero_len_hit;
-                    break;
-                }
-                count += 1;
-                if count >= *min {
-                    for &np in &next {
-                        if !results.contains(&np) {
-                            results.push(np);
-                        }
-                    }
-                }
-                frontier = next;
-            }
-            results
-        }
-    };
-
-    memo.insert(key, result.clone());
-    result
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JwtPermAction {
     Configure,
@@ -647,10 +739,7 @@ pub fn jwt_has_permission(
 }
 
 fn vhost_matches(pattern: &str, vhost: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    pattern == vhost || regex_is_full_match(pattern, vhost)
+    pattern == "*" || pattern == vhost
 }
 
 fn resource_matches(pattern: &str, resource: &str) -> bool {
@@ -727,11 +816,9 @@ fn parse_rabbitmq_scopes(
             } else {
                 continue;
             }
-        } else if let Some((_, after_dot)) = raw.split_once('.')
-            && after_dot.contains(':')
-        {
-            after_dot
         } else {
+            // When resource_server_id is unconfigured, only accept bare RabbitMQ scopes
+            // (never strip arbitrary foreign '<other_app>.' prefixes).
             raw.as_str()
         };
 
@@ -765,7 +852,9 @@ fn parse_rabbitmq_scopes(
             _ => continue,
         };
 
-        let (vhost_pattern, resource_regex) = parse_scope_target(target);
+        let Some((vhost_pattern, resource_regex)) = parse_scope_target(target) else {
+            continue;
+        };
         grants.push(JwtPermissionGrant {
             vhost_pattern,
             resource_regex,
@@ -778,35 +867,50 @@ fn parse_rabbitmq_scopes(
     (grants, tags)
 }
 
-fn parse_scope_target(target: &str) -> (String, String) {
-    if target == "*" || target.is_empty() {
-        return ("*".into(), ".*".into());
+fn parse_scope_target(target: &str) -> Option<(String, String)> {
+    if target.is_empty() {
+        return None;
+    }
+    if target == "*" {
+        return Some(("*".into(), ".*".into()));
     }
     // Literal default vhost written as "//<regex>" (vhost "/" + separator "/" + regex).
     if let Some(rest) = target.strip_prefix("//") {
-        let rx = normalize_scope_regex(rest);
-        return ("/".into(), rx);
+        let rx = normalize_scope_regex(rest)?;
+        return Some(("/".into(), rx));
     }
-    if let Some((vh_raw, rx_raw)) = target.split_once('/') {
-        let vhost = percent_decode_simple(vh_raw);
-        let rx = normalize_scope_regex(rx_raw);
-        (vhost, rx)
-    } else {
-        (percent_decode_simple(target), ".*".into())
+    let (vh_raw, rx_raw) = target.split_once('/')?;
+    if vh_raw.is_empty() {
+        return None;
     }
+    let vhost = percent_decode_simple(vh_raw);
+    let rx = normalize_scope_regex(rx_raw)?;
+    Some((vhost, rx))
 }
 
-fn normalize_scope_regex(raw: &str) -> String {
-    if raw.is_empty() || raw == "*" || raw == "*/*" {
-        ".*".into()
-    } else if let Some((res, _rk)) = raw.split_once('/') {
-        if res == "*" || res.is_empty() {
-            ".*".into()
+fn normalize_scope_regex(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw == "*" {
+        return Some(".*".into());
+    }
+    if let Some((res, rk)) = raw.split_once('/') {
+        if res.is_empty() || rk.is_empty() {
+            return None;
+        }
+        // Only accept 3-part topic scopes when the routing-key segment is an unrestricted wildcard;
+        // never silently drop a narrower routing-key constraint and escalate to full exchange access.
+        if rk != "*" {
+            return None;
+        }
+        if res == "*" {
+            Some(".*".into())
         } else {
-            percent_decode_simple(res)
+            Some(percent_decode_simple(res))
         }
     } else {
-        percent_decode_simple(raw)
+        Some(percent_decode_simple(raw))
     }
 }
 
@@ -876,14 +980,78 @@ mod tests {
         let deep = format!("{}a{}", "(".repeat(200), ")".repeat(200));
         assert!(!regex_is_match(&deep, "a"));
 
-        // 3) Catastrophic ReDoS pattern must complete in polynomial time (< 200ms).
+        // 3) Catastrophic ReDoS pattern at full AMQP 255-byte name length must run in linear time (< 50ms).
         let start = std::time::Instant::now();
-        let evil_input = format!("{}c", "a".repeat(28));
+        let evil_input = format!("{}c", "a".repeat(255));
         assert!(!regex_is_match("^(a+)+b$", &evil_input));
         assert!(
-            start.elapsed() < std::time::Duration::from_millis(200),
-            "ReDoS pattern took {:?}",
+            start.elapsed() < std::time::Duration::from_millis(50),
+            "ReDoS pattern at N=255 took {:?}",
             start.elapsed()
+        );
+    }
+
+    #[test]
+    fn jwt_scope_parser_rejects_empty_targets_topic_escalation_foreign_prefixes_and_vhost_dot_regex() {
+        use super::{JwtPermAction, VerifiedJwt, jwt_has_permission, jwt_has_vhost_access, parse_rabbitmq_scopes};
+
+        // 1) Empty target or empty resource segment must NEVER escalate to wildcard.
+        let (grants, _) = parse_rabbitmq_scopes(
+            &[
+                "rabbitmq.configure:".into(),
+                "rabbitmq.write:".into(),
+                "rabbitmq.read:prod/".into(),
+                "rabbitmq.read:prod//secret".into(),
+                "rabbitmq.read:/orders".into(),
+            ],
+            "rabbitmq",
+        );
+        assert!(
+            grants.is_empty(),
+            "malformed empty scope targets/segments must be rejected, got {grants:?}"
+        );
+
+        // 2) 3-part scope with non-wildcard routing-key constraint must NOT silently drop the constraint.
+        let (grants, _) = parse_rabbitmq_scopes(
+            &["rabbitmq.write:prod/amq.topic/tenant-a.*".into()],
+            "rabbitmq",
+        );
+        assert!(
+            grants.is_empty(),
+            "non-wildcard routing-key scope must not escalate to unrestricted exchange write: {grants:?}"
+        );
+        // 3-part scope with explicit wildcard routing key ('*') remains valid.
+        let (grants_wild_rk, _) = parse_rabbitmq_scopes(
+            &["rabbitmq.write:prod/amq.topic/*".into()],
+            "rabbitmq",
+        );
+        assert_eq!(grants_wild_rk.len(), 1);
+
+        // 3) Empty resource_server_id must NOT accept foreign '<other_app>.*' scopes/tags.
+        let (foreign_grants, foreign_tags) = parse_rabbitmq_scopes(
+            &[
+                "other_app.tag:administrator".into(),
+                "other_app.read:*/*".into(),
+            ],
+            "",
+        );
+        assert!(foreign_grants.is_empty(), "foreign service grants must be ignored: {foreign_grants:?}");
+        assert!(foreign_tags.is_empty(), "foreign service tags must be ignored: {foreign_tags:?}");
+
+        // 4) Vhost names with regex metacharacters like '.' must match literally.
+        let (dot_grants, _) = parse_rabbitmq_scopes(&["rabbitmq.read:prod.1/orders".into()], "rabbitmq");
+        let jwt = VerifiedJwt {
+            subject: "u".into(),
+            exp: u64::MAX,
+            issuer: None,
+            grants: dot_grants,
+            tags: Vec::new(),
+        };
+        assert!(jwt_has_vhost_access(&jwt, "prod.1"));
+        assert!(jwt_has_permission(&jwt, "prod.1", "orders", JwtPermAction::Read));
+        assert!(
+            !jwt_has_vhost_access(&jwt, "prodX1"),
+            "literal vhost 'prod.1' must not regex-match 'prodX1'"
         );
     }
 }
