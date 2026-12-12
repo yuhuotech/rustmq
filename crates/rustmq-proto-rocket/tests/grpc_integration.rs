@@ -1112,7 +1112,8 @@ async fn grpc_enforces_acl_and_strips_reserved_user_properties() {
 
     // Properly signed MQv2-HMAC-SHA1 request succeeds on grpc-pub-ok, strips reserved user properties,
     // and is Forbidden on denied topic.
-    let date_time = "20261212T120000Z";
+    let date_time_owned = rustmq_core_rocket::format_grpc_v2_utc_now();
+    let date_time = date_time_owned.as_str();
     let auth_hdr = rustmq_core_rocket::compute_grpc_v2_authorization("grpc-ak", "grpc-sk", date_time);
     let mut signed_req = with_client_id(
         SendMessageRequest {
@@ -1333,7 +1334,8 @@ async fn grpc_tx_cross_replica_recovery_topic_spoof_rejection_and_go_credential_
     use tonic::metadata::MetadataValue;
 
     fn signed_go_req<T>(body: T, ak: &str, sk: &str, client_id: &str) -> tonic::Request<T> {
-        let dt = "20260101T000000Z";
+        let dt_owned = rustmq_core_rocket::format_grpc_v2_utc_now();
+        let dt = dt_owned.as_str();
         // Construct Go SDK style `Credential=<ak>//Rocketmq` header!
         let java_hdr = compute_grpc_v2_authorization(ak, sk, dt);
         let go_hdr = java_hdr.replacen(

@@ -25,7 +25,8 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::acl::{
-    ACL_ACCESS_KEY, ACL_SIGNATURE, AclCredential, verify_grpc_v2_signature, verify_signature,
+    ACL_ACCESS_KEY, ACL_SIGNATURE, AclCredential, verify_grpc_v2_signature,
+    verify_grpc_v2_signature_for_session, verify_signature,
 };
 use crate::client_registry::{ClientRegistry, ConsumerGroupState};
 use crate::constants::{
@@ -607,6 +608,45 @@ impl RocketMqBroker {
         cred.check_permissions(topic, group, need_pub, need_sub)
     }
 
+    /// Verifies RocketMQ Remoting ACL signature and returns the authenticated credential
+    /// so callers checking multiple topics/groups/LMQ targets verify HMAC once.
+    pub fn authenticate_acl_cred(
+        &self,
+        ext_fields: &BTreeMap<String, String>,
+        body: &[u8],
+    ) -> BrokerResult<AclCredential> {
+        self.authenticate_acl(ext_fields, body)
+    }
+
+    /// Verifies RocketMQ Remoting credentials and requires either PUB or SUB access to `topic`
+    /// (allowing `TBW102` route discovery when `auto_create_topic` is enabled).
+    pub fn authorize_acl_route(
+        &self,
+        ext_fields: &BTreeMap<String, String>,
+        body: &[u8],
+        topic: &str,
+    ) -> BrokerResult<()> {
+        if !self.acl_enabled() {
+            return Ok(());
+        }
+        let cred = self.authenticate_acl(ext_fields, body)?;
+        if cred.admin {
+            return Ok(());
+        }
+        if topic == AUTO_CREATE_TOPIC_KEY_TOPIC && self.auto_create_topic.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if cred.check_permissions(Some(topic), None, true, false).is_ok()
+            || cred.check_permissions(Some(topic), None, false, true).is_ok()
+        {
+            return Ok(());
+        }
+        Err(BrokerError::NoPermission(format!(
+            "ACL access_key '{}' has neither PUB nor SUB permission on topic '{topic}'",
+            cred.access_key
+        )))
+    }
+
     /// Verifies RocketMQ 5.x gRPC `MQv2-HMAC-SHA1` credentials and fine-grained Topic/Group ACL.
     #[allow(clippy::too_many_arguments)]
     pub fn authorize_grpc_acl(
@@ -623,6 +663,37 @@ impl RocketMqBroker {
             return Ok(());
         }
         let cred = self.authenticate_grpc_acl(access_key, date_time, sig_hex)?;
+        cred.check_permissions(topic, group, need_pub, need_sub)
+    }
+
+    /// Re-verifies credentials and permissions on an already-opened long-lived gRPC Telemetry stream
+    /// (enforcing live secret-key rotation, revocation, and permission updates without expiring the
+    /// stream's initial `x-mq-date-time` handshake timestamp).
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_grpc_session_acl(
+        &self,
+        access_key: &str,
+        date_time: &str,
+        sig_hex: &str,
+        topic: Option<&str>,
+        group: Option<&str>,
+        need_pub: bool,
+        need_sub: bool,
+    ) -> BrokerResult<()> {
+        if !self.acl_enabled() {
+            return Ok(());
+        }
+        if access_key.is_empty() {
+            return Err(BrokerError::AuthFailed("missing AccessKey".into()));
+        }
+        let cred = self
+            .acls
+            .get(access_key)
+            .map(|e| e.value().clone())
+            .ok_or_else(|| {
+                BrokerError::AuthFailed(format!("unknown RocketMQ ACL AccessKey '{access_key}'"))
+            })?;
+        verify_grpc_v2_signature_for_session(&cred.secret_key, date_time, sig_hex)?;
         cred.check_permissions(topic, group, need_pub, need_sub)
     }
 

@@ -10,7 +10,8 @@ pub mod types;
 
 pub use acl::{
     ACL_ACCESS_KEY, ACL_SIGNATURE, AclCredential, compute_grpc_v2_authorization, compute_signature,
-    parse_grpc_v2_authorization, perm_allows, verify_grpc_v2_signature, verify_signature,
+    format_grpc_v2_utc_now, parse_grpc_v2_authorization, parse_grpc_v2_utc_secs, perm_allows,
+    verify_grpc_v2_signature, verify_grpc_v2_signature_for_session, verify_signature,
 };
 pub use broker::RocketMqBroker;
 pub use client_registry::ConsumerGroupState;

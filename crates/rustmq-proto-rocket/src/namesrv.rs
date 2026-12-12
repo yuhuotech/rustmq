@@ -185,11 +185,18 @@ fn authorize_namesrv_command(
     let res = match cmd.code {
         request_code::PUT_KV_CONFIG
         | request_code::DELETE_KV_CONFIG
+        | request_code::GET_KV_CONFIG
+        | request_code::GET_ALL_TOPIC_LIST_FROM_NAMESERVER
+        | request_code::GET_TOPICS_BY_CLUSTER
         | request_code::REGISTER_BROKER
         | request_code::UNREGISTER_BROKER
         | request_code::WIPE_WRITE_PERM_OF_BROKER
         | request_code::DELETE_TOPIC_IN_NAMESRV => {
             broker.authorize_acl_admin(&cmd.ext_fields, &cmd.body)
+        }
+        request_code::GET_ROUTEINFO_BY_TOPIC => {
+            let topic = cmd.ext_fields.get("topic").map(String::as_str).unwrap_or("");
+            broker.authorize_acl_route(&cmd.ext_fields, &cmd.body, topic)
         }
         _ => broker.verify_acl(&cmd.ext_fields, &cmd.body),
     };

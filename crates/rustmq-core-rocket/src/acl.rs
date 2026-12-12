@@ -6,17 +6,20 @@ use std::collections::BTreeMap;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use hmac::{Hmac, Mac};
+use rustmq_common::now_millis;
 use rustmq_config::RocketMqAclAccountConfig;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 
-use crate::constants::{DLQ_GROUP_TOPIC_PREFIX, RETRY_GROUP_TOPIC_PREFIX};
+use crate::constants::{DLQ_GROUP_TOPIC_PREFIX, RETRY_GROUP_TOPIC_PREFIX, is_system_topic};
 use crate::types::{BrokerError, BrokerResult};
 
 type HmacSha1 = Hmac<Sha1>;
 
 pub const ACL_ACCESS_KEY: &str = "AccessKey";
 pub const ACL_SIGNATURE: &str = "Signature";
+/// Maximum allowed clock skew for RocketMQ 5.x gRPC `x-mq-date-time` signatures (15 minutes).
+pub const GRPC_ACL_MAX_CLOCK_SKEW_SECS: i64 = 900;
 
 /// Persistent RocketMQ ACL credential entry matching `RocketMqAclAccountConfig`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +69,12 @@ impl AclCredential {
             if t.is_empty() {
                 return Err(BrokerError::NoPermission(format!(
                     "ACL access_key '{}' denied: empty topic name",
+                    self.access_key
+                )));
+            }
+            if is_system_topic(t) {
+                return Err(BrokerError::NoPermission(format!(
+                    "ACL access_key '{}' denied: non-admin access to system topic '{t}' is forbidden",
                     self.access_key
                 )));
             }
@@ -227,8 +236,122 @@ pub fn parse_grpc_v2_authorization(header: &str) -> Option<(String, String)> {
     Some((ak, sig))
 }
 
-/// Verifies a RocketMQ 5.x gRPC `MQv2-HMAC-SHA1` hex signature over `x-mq-date-time` in constant time.
+/// Formats the current UTC timestamp in RocketMQ 5.x `x-mq-date-time` format (`YYYYMMDDTHHMMSSZ`).
+pub fn format_grpc_v2_utc_now() -> String {
+    format_utc_epoch_secs((now_millis() / 1000) as i64)
+}
+
+fn format_utc_epoch_secs(epoch_secs: i64) -> String {
+    let days = epoch_secs.div_euclid(86_400);
+    let secs_of_day = epoch_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    // Howard Hinnant's civil_from_days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
+}
+
+/// Parses RocketMQ 5.x `x-mq-date-time` (`YYYYMMDDTHHMMSSZ` or `YYYY-MM-DDTHH:MM:SS[.fff]Z`)
+/// into Unix epoch seconds.
+pub fn parse_grpc_v2_utc_secs(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let without_z = s.strip_suffix('Z').or_else(|| s.strip_suffix('z'))?;
+    let base = without_z.split('.').next()?;
+    let (year, month, day, hour, minute, second): (i64, u32, u32, u32, u32, u32) =
+        if base.len() == 15 && base.as_bytes()[8] == b'T' {
+            (
+                base.get(0..4)?.parse().ok()?,
+                base.get(4..6)?.parse().ok()?,
+                base.get(6..8)?.parse().ok()?,
+                base.get(9..11)?.parse().ok()?,
+                base.get(11..13)?.parse().ok()?,
+                base.get(13..15)?.parse().ok()?,
+            )
+        } else if base.len() == 19
+            && base.as_bytes()[4] == b'-'
+            && base.as_bytes()[7] == b'-'
+            && base.as_bytes()[10] == b'T'
+            && base.as_bytes()[13] == b':'
+            && base.as_bytes()[16] == b':'
+        {
+            (
+                base.get(0..4)?.parse().ok()?,
+                base.get(5..7)?.parse().ok()?,
+                base.get(8..10)?.parse().ok()?,
+                base.get(11..13)?.parse().ok()?,
+                base.get(14..16)?.parse().ok()?,
+                base.get(17..19)?.parse().ok()?,
+            )
+        } else {
+            return None;
+        };
+
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if day > max_day {
+        return None;
+    }
+
+    // Howard Hinnant's days_from_civil algorithm.
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    days.checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))
+}
+
+/// Verifies a RocketMQ 5.x gRPC `MQv2-HMAC-SHA1` hex signature over `x-mq-date-time` in constant
+/// time and enforces the replay/clock-skew window (`GRPC_ACL_MAX_CLOCK_SKEW_SECS`).
 pub fn verify_grpc_v2_signature(
+    secret_key: &str,
+    date_time: &str,
+    provided_sig_hex: &str,
+) -> BrokerResult<()> {
+    let ts_secs = parse_grpc_v2_utc_secs(date_time).ok_or_else(|| {
+        BrokerError::AuthFailed(format!(
+            "invalid or missing x-mq-date-time UTC header '{date_time}'"
+        ))
+    })?;
+    let now_secs = (now_millis() / 1000) as i64;
+    if (now_secs - ts_secs).abs() > GRPC_ACL_MAX_CLOCK_SKEW_SECS {
+        return Err(BrokerError::AuthFailed(format!(
+            "expired or skewed x-mq-date-time header '{date_time}'"
+        )));
+    }
+    verify_grpc_v2_signature_for_session(secret_key, date_time, provided_sig_hex)
+}
+
+/// Verifies the `MQv2-HMAC-SHA1` signature against live `secret_key` without re-checking wall-clock
+/// expiry (used for ongoing permission/key-rotation checks on an already-authenticated Telemetry stream).
+pub fn verify_grpc_v2_signature_for_session(
     secret_key: &str,
     date_time: &str,
     provided_sig_hex: &str,
@@ -369,6 +492,49 @@ mod tests {
         assert_eq!(
             super::parse_grpc_v2_authorization(cpp_hdr),
             Some(("cpp-ak".into(), "cafebabe".into()))
+        );
+
+        // Non-admin must NEVER be allowed PUB/SUB on internal system topics even with default PUB|SUB.
+        let default_open = AclCredential {
+            access_key: "bob".into(),
+            secret_key: "bob-sk".into(),
+            admin: false,
+            default_topic_perm: "PUB|SUB".into(),
+            default_group_perm: "PUB|SUB".into(),
+            topic_perms: BTreeMap::new(),
+            group_perms: BTreeMap::new(),
+        };
+        for sys in [
+            crate::constants::SCHEDULE_TOPIC,
+            crate::constants::RMQ_SYS_TIMER_TOPIC,
+            crate::constants::RMQ_SYS_TRANS_HALF_TOPIC,
+            crate::constants::RMQ_SYS_TRANS_OP_HALF_TOPIC,
+            crate::constants::AUTO_CREATE_TOPIC_KEY_TOPIC,
+        ] {
+            assert!(
+                default_open.check_permissions(Some(sys), None, false, true).is_err(),
+                "non-admin must be denied SUB on system topic {sys}"
+            );
+            assert!(
+                default_open.check_permissions(Some(sys), None, true, false).is_err(),
+                "non-admin must be denied PUB on system topic {sys}"
+            );
+        }
+
+        // Stale or malformed x-mq-date-time timestamps must fail replay validation.
+        let stale_dt = "20200101T000000Z";
+        let stale_hdr = super::compute_grpc_v2_authorization("ak", "sk", stale_dt);
+        let (_, stale_sig) = super::parse_grpc_v2_authorization(&stale_hdr).unwrap();
+        assert!(
+            super::verify_grpc_v2_signature("sk", stale_dt, &stale_sig).is_err(),
+            "stale x-mq-date-time must be rejected against replay"
+        );
+        let bad_dt = "not-a-timestamp";
+        let bad_hdr = super::compute_grpc_v2_authorization("ak", "sk", bad_dt);
+        let (_, bad_sig) = super::parse_grpc_v2_authorization(&bad_hdr).unwrap();
+        assert!(
+            super::verify_grpc_v2_signature("sk", bad_dt, &bad_sig).is_err(),
+            "malformed x-mq-date-time must be rejected"
         );
     }
 }

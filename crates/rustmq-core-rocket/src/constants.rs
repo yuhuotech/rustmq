@@ -138,19 +138,28 @@ pub fn is_lmq(name: &str) -> bool {
 }
 
 /// Scopes `name` under `namespace` using RocketMQ's `{namespace}%{name}` convention.
-/// Leaves system topics, LMQ names, `%RETRY%`/`%DLQ%` topics, and already-qualified names intact.
+/// Properly scopes `%RETRY%{group}` / `%DLQ%{group}` into `%RETRY%{ns}%{group}` / `%DLQ%{ns}%{group}`
+/// so namespaced requests cannot escape into another namespace's retry/DLQ topics.
 pub fn qualify_with_namespace(namespace: &str, name: &str) -> String {
     let ns = namespace.trim();
-    if ns.is_empty()
-        || name.is_empty()
-        || is_system_topic(name)
-        || is_lmq(name)
-        || name.starts_with(RETRY_GROUP_TOPIC_PREFIX)
-        || name.starts_with(DLQ_GROUP_TOPIC_PREFIX)
-    {
+    if ns.is_empty() || name.is_empty() || is_system_topic(name) || is_lmq(name) {
         return name.to_string();
     }
     let prefix = format!("{ns}{NAMESPACE_SEPARATOR}");
+    if let Some(group) = name.strip_prefix(RETRY_GROUP_TOPIC_PREFIX) {
+        return if group.starts_with(&prefix) {
+            name.to_string()
+        } else {
+            format!("{RETRY_GROUP_TOPIC_PREFIX}{prefix}{group}")
+        };
+    }
+    if let Some(group) = name.strip_prefix(DLQ_GROUP_TOPIC_PREFIX) {
+        return if group.starts_with(&prefix) {
+            name.to_string()
+        } else {
+            format!("{DLQ_GROUP_TOPIC_PREFIX}{prefix}{group}")
+        };
+    }
     if name.starts_with(&prefix) {
         name.to_string()
     } else {

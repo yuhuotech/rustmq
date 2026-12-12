@@ -12,10 +12,12 @@ use futures::{Stream, StreamExt};
 use prost_types::{Duration as ProtoDuration, Timestamp as ProtoTimestamp};
 use rustmq_common::{Result, RustMqError, crc32, now_millis};
 use rustmq_core_rocket::constants::{
-    PERM_READ, PERM_WRITE, PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS, PROPERTY_DELAY_TIME_LEVEL,
-    PROPERTY_DLQ_ORIGIN_MESSAGE_ID, PROPERTY_DLQ_ORIGIN_TOPIC, PROPERTY_INNER_MULTI_DISPATCH,
-    PROPERTY_KEYS, PROPERTY_ORIGIN_MESSAGE_ID, PROPERTY_POP_CK, PROPERTY_PRODUCER_GROUP,
-    PROPERTY_REAL_QUEUE_ID, PROPERTY_REAL_TOPIC, PROPERTY_RETRY_TOPIC, PROPERTY_SHARDING_KEY,
+    PERM_READ, PERM_WRITE, PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS, PROPERTY_CORRELATION_ID,
+    PROPERTY_DELAY_TIME_LEVEL, PROPERTY_DLQ_ORIGIN_MESSAGE_ID, PROPERTY_DLQ_ORIGIN_TOPIC,
+    PROPERTY_FIRST_POP_TIME, PROPERTY_INNER_MULTI_DISPATCH, PROPERTY_KEYS,
+    PROPERTY_MAX_RECONSUME_TIMES, PROPERTY_MESSAGE_REPLY_TO_CLIENT, PROPERTY_MESSAGE_TYPE,
+    PROPERTY_ORIGIN_MESSAGE_ID, PROPERTY_POP_CK, PROPERTY_PRODUCER_GROUP, PROPERTY_REAL_QUEUE_ID,
+    PROPERTY_REAL_TOPIC, PROPERTY_RECONSUME_TIME, PROPERTY_RETRY_TOPIC, PROPERTY_SHARDING_KEY,
     PROPERTY_TAGS, PROPERTY_TIMER_DELAY_MS, PROPERTY_TIMER_DELAY_SEC, PROPERTY_TIMER_DELIVER_MS,
     PROPERTY_TIMER_DEQUEUE_MS, PROPERTY_TIMER_ENQUEUE_MS, PROPERTY_TRANSACTION_ID,
     PROPERTY_TRANSACTION_PREPARED, PROPERTY_TRANSACTION_PREPARED_QUEUE_OFFSET,
@@ -920,11 +922,6 @@ impl MessagingService for RocketMqGrpcService {
         request: Request<NotifyClientTerminationRequest>,
     ) -> std::result::Result<Response<NotifyClientTerminationResponse>, TonicStatus> {
         let metadata = request.metadata().clone();
-        if let Err(st) = self.authorize_grpc(&metadata, None, None, false, false) {
-            return Ok(Response::new(NotifyClientTerminationResponse {
-                status: Some(st),
-            }));
-        }
         let client_id = extract_client_id(&request);
         let group = request
             .into_inner()
@@ -932,6 +929,17 @@ impl MessagingService for RocketMqGrpcService {
             .as_ref()
             .filter(|g| !g.name.is_empty())
             .map(|g| self.broker.qualify_resource(&g.resource_namespace, &g.name));
+        let auth_res = match group.as_deref() {
+            Some(g) => self
+                .authorize_grpc(&metadata, None, Some(g), false, true)
+                .or_else(|_| self.authorize_grpc(&metadata, None, Some(g), true, false)),
+            None => self.authorize_grpc(&metadata, None, None, false, false),
+        };
+        if let Err(st) = auth_res {
+            return Ok(Response::new(NotifyClientTerminationResponse {
+                status: Some(st),
+            }));
+        }
         self.broker
             .unregister_client(&client_id, group.as_deref(), group.as_deref());
         Ok(Response::new(NotifyClientTerminationResponse {
@@ -996,7 +1004,7 @@ impl MessagingService for RocketMqGrpcService {
                                         .qualify_resource(&topic.resource_namespace, &topic.name);
                                     let allowed = match &acl_creds {
                                         Some((ak, dt, sig)) => broker
-                                            .authorize_grpc_acl(
+                                            .authorize_grpc_session_acl(
                                                 ak,
                                                 dt,
                                                 sig,
@@ -1030,7 +1038,7 @@ impl MessagingService for RocketMqGrpcService {
                                     broker.qualify_resource(&grp.resource_namespace, &grp.name);
                                 let allowed = match &acl_creds {
                                     Some((ak, dt, sig)) => broker
-                                        .authorize_grpc_acl(
+                                        .authorize_grpc_session_acl(
                                             ak,
                                             dt,
                                             sig,
@@ -1128,7 +1136,15 @@ fn register_grpc_tx_forwarder(
             match &acl_creds {
                 Some((ak, dt, sig)) => {
                     if broker_ref
-                        .authorize_grpc_acl(ak, dt, sig, Some(&ev.message.topic), None, true, false)
+                        .authorize_grpc_session_acl(
+                            ak,
+                            dt,
+                            sig,
+                            Some(&ev.message.topic),
+                            None,
+                            true,
+                            false,
+                        )
                         .is_err()
                     {
                         continue;
@@ -1168,19 +1184,7 @@ fn message_ext_to_proto(
 ) -> ProtoMessage {
     let mut user_properties: HashMap<String, String> = HashMap::new();
     for (k, v) in &msg.properties {
-        if !matches!(
-            k.as_str(),
-            "TAGS"
-                | "KEYS"
-                | "UNIQ_KEY"
-                | "POP_CK"
-                | "REAL_TOPIC"
-                | "REAL_QID"
-                | "TRAN_MSG"
-                | "PGROUP"
-                | "RETRY_TOPIC"
-                | "__SHARDINGKEY"
-        ) {
+        if !is_reserved_system_property(k) {
             user_properties.insert(k.clone(), v.clone());
         }
     }
@@ -1354,7 +1358,7 @@ fn millis_to_proto_timestamp(ms: i64) -> ProtoTimestamp {
 }
 
 /// Returns `true` for broker-internal RocketMQ system property keys that clients must not forge
-/// via gRPC `user_properties`.
+/// via gRPC `user_properties` and that must not leak back into outbound `user_properties`.
 fn is_reserved_system_property(key: &str) -> bool {
     matches!(
         key,
@@ -1375,6 +1379,13 @@ fn is_reserved_system_property(key: &str) -> bool {
             | PROPERTY_DLQ_ORIGIN_MESSAGE_ID
             | PROPERTY_INNER_MULTI_DISPATCH
             | PROPERTY_POP_CK
+            | PROPERTY_FIRST_POP_TIME
+            | PROPERTY_RECONSUME_TIME
+            | PROPERTY_MAX_RECONSUME_TIMES
+            | PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS
+            | PROPERTY_MESSAGE_REPLY_TO_CLIENT
+            | PROPERTY_CORRELATION_ID
+            | PROPERTY_MESSAGE_TYPE
             | PROPERTY_PRODUCER_GROUP
             | PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX
             | PROPERTY_TAGS

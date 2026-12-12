@@ -1778,6 +1778,90 @@ async fn acl_blocks_non_admin_broker_and_namesrv_mutations_and_cross_topic_reads
         response_code::QUERY_NOT_FOUND
     );
 
+    // 5) Low-privilege user must NOT hijack Heartbeat producer/consumer groups, lock queues,
+    //    bypass LMQ ACL via INNER_MULTI_DISPATCH, or mutate groups via NameServer %RETRY% route query.
+    let evil_hb = sign_as(
+        "low-ak",
+        "low-sk",
+        RemotingCommand::new_request(request_code::HEART_BEAT, 14, SerializeType::Json).with_body(
+            Bytes::from_static(
+                br#"{"clientID":"victim-client","producerDataSet":[{"groupName":"pg-admin"}],"consumerDataSet":[{"groupName":"cg-admin","subscriptionDataSet":[]}]}"#,
+            ),
+        ),
+    );
+    assert_eq!(
+        rpc(&mut br, &evil_hb).await.code,
+        response_code::NO_PERMISSION,
+        "HEART_BEAT with unauthorized producer/consumer groups must be denied"
+    );
+
+    let evil_lock = sign_as(
+        "low-ak",
+        "low-sk",
+        RemotingCommand::new_request(request_code::LOCK_BATCH_MQ, 15, SerializeType::Json)
+            .with_body(Bytes::from_static(
+                br#"{"consumerGroup":"cg-admin","clientId":"attacker","mqSet":[{"topic":"secret-topic","brokerName":"broker-a","queueId":0}]}"#,
+            )),
+    );
+    assert_eq!(
+        rpc(&mut br, &evil_lock).await.code,
+        response_code::NO_PERMISSION,
+        "LOCK_BATCH_MQ without SUB permission must be denied"
+    );
+
+    let evil_ns_retry = sign_as(
+        "low-ak",
+        "low-sk",
+        RemotingCommand::new_request(
+            request_code::GET_ROUTEINFO_BY_TOPIC,
+            16,
+            SerializeType::Json,
+        )
+        .with_ext("topic", "%RETRY%forged-group"),
+    );
+    assert_eq!(
+        rpc(&mut ns, &evil_ns_retry).await.code,
+        response_code::NO_PERMISSION,
+        "DENY-all user must not auto-create %RETRY% subscription groups via NameServer"
+    );
+    assert!(
+        broker.get_subscription_group("forged-group").is_none(),
+        "forged-group must not be persisted by unauthorized route query"
+    );
+
+    // 6) LMQ INNER_MULTI_DISPATCH must enforce PUB ACL on every %LMQ% target.
+    broker
+        .upsert_acl_account(rustmq_core_rocket::AclCredential {
+            access_key: "pub-only-ak".into(),
+            secret_key: "pub-only-sk".into(),
+            admin: false,
+            default_topic_perm: "DENY".into(),
+            default_group_perm: "DENY".into(),
+            topic_perms: std::collections::BTreeMap::from([("public-topic".into(), "PUB".into())]),
+            group_perms: std::collections::BTreeMap::new(),
+        })
+        .unwrap();
+    let evil_lmq = sign_as(
+        "pub-only-ak",
+        "pub-only-sk",
+        RemotingCommand::new_request(request_code::SEND_MESSAGE_V2, 17, SerializeType::Json)
+            .with_ext("a", "pg-pub")
+            .with_ext("b", "public-topic")
+            .with_ext("c", AUTO_CREATE_TOPIC_KEY_TOPIC)
+            .with_ext("d", "4")
+            .with_ext("e", "0")
+            .with_ext("f", "0")
+            .with_ext("g", now_millis().to_string())
+            .with_ext("h", "0")
+            .with_ext("i", "INNER_MULTI_DISPATCH\x01%LMQ%victim-queue\x02")
+            .with_body(Bytes::from_static(b"lmq-inject")),
+    );
+    assert_eq!(
+        rpc(&mut br, &evil_lmq).await.code,
+        response_code::NO_PERMISSION,
+        "INNER_MULTI_DISPATCH to unauthorized %LMQ% target must be denied"
+    );
+
     let _ = shutdown_tx.send(true);
     let _ = ns_task.await;
     let _ = br_task.await;

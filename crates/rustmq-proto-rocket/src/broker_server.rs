@@ -11,8 +11,11 @@ use parking_lot::Mutex;
 use rustmq_common::Result;
 use rustmq_core_rocket::constants::{
     MESSAGE_TYPE_REPLY, MESSAGE_TYPE_REQUEST, PERM_READ, PERM_WRITE, PROPERTY_CORRELATION_ID,
-    PROPERTY_MESSAGE_REPLY_TO_CLIENT, PROPERTY_MESSAGE_TYPE, PROPERTY_REAL_TOPIC,
-    SYS_FLAG_TRANSACTION_COMMIT_TYPE, SYS_FLAG_TRANSACTION_ROLLBACK_TYPE,
+    PROPERTY_DLQ_ORIGIN_MESSAGE_ID, PROPERTY_DLQ_ORIGIN_TOPIC, PROPERTY_FIRST_POP_TIME,
+    PROPERTY_INNER_MULTI_DISPATCH, PROPERTY_MESSAGE_REPLY_TO_CLIENT, PROPERTY_MESSAGE_TYPE,
+    PROPERTY_POP_CK, PROPERTY_REAL_QUEUE_ID, PROPERTY_REAL_TOPIC, PROPERTY_RETRY_TOPIC,
+    RETRY_GROUP_TOPIC_PREFIX, SYS_FLAG_TRANSACTION_COMMIT_TYPE, SYS_FLAG_TRANSACTION_ROLLBACK_TYPE,
+    is_lmq, is_system_topic,
 };
 use rustmq_core_rocket::{
     AclCredential, BrokerError, BrokerResult, ClientHeartbeat, ConsumerGroupHeartbeat,
@@ -384,7 +387,13 @@ fn authorize_broker_command(broker: &RocketMqBroker, cmd: &RemotingCommand) -> B
         | request_code::DELETE_SUBSCRIPTIONGROUP
         | request_code::RESET_CONSUMER_CLIENT_OFFSET
         | request_code::CLONE_GROUP_OFFSET
-        | request_code::CONSUME_MESSAGE_DIRECTLY => {
+        | request_code::CONSUME_MESSAGE_DIRECTLY
+        | request_code::GET_ALL_TOPIC_CONFIG
+        | request_code::GET_ALL_SUBSCRIPTIONGROUP_CONFIG
+        | request_code::GET_ALL_CONSUMER_OFFSET
+        | request_code::GET_ALL_DELAY_OFFSET
+        | request_code::GET_BROKER_RUNTIME_INFO
+        | request_code::GET_TOPIC_LIST_FROM_BROKER => {
             broker.authorize_acl_admin(&cmd.ext_fields, &cmd.body)
         }
         request_code::SEND_MESSAGE
@@ -392,15 +401,11 @@ fn authorize_broker_command(broker: &RocketMqBroker, cmd: &RemotingCommand) -> B
         | request_code::SEND_BATCH_MESSAGE
         | request_code::SEND_REPLY_MESSAGE
         | request_code::SEND_REPLY_MESSAGE_V2 => {
+            let cred = broker.authenticate_acl_cred(&cmd.ext_fields, &cmd.body)?;
             let hdr = parse_send_header(cmd);
-            broker.authorize_acl(
-                &cmd.ext_fields,
-                &cmd.body,
-                Some(&hdr.topic),
-                None,
-                true,
-                false,
-            )
+            cred.check_permissions(Some(&hdr.topic), None, true, false)?;
+            authorize_lmq_targets(&cred, &hdr.properties)?;
+            Ok(())
         }
         request_code::PULL_MESSAGE
         | request_code::POP_MESSAGE
@@ -427,9 +432,57 @@ fn authorize_broker_command(broker: &RocketMqBroker, cmd: &RemotingCommand) -> B
         | request_code::SEARCH_OFFSET_BY_TIMESTAMP
         | request_code::GET_MAX_OFFSET
         | request_code::GET_MIN_OFFSET
-        | request_code::GET_EARLIEST_MSG_STORETIME => {
+        | request_code::GET_EARLIEST_MSG_STORETIME
+        | request_code::GET_TOPIC_STATS_INFO
+        | request_code::QUERY_TOPIC_CONSUME_BY_WHO
+        | request_code::QUERY_CONSUME_TIME_SPAN => {
             let topic = cmd.ext_fields.get("topic").map(String::as_str).unwrap_or("");
             broker.authorize_acl(&cmd.ext_fields, &cmd.body, Some(topic), None, false, true)
+        }
+        request_code::GET_CONSUME_STATS
+        | request_code::GET_CONSUMER_LIST_BY_GROUP
+        | request_code::GET_CONSUMER_CONNECTION_LIST
+        | request_code::GET_CONSUMER_RUNNING_INFO => {
+            let group = cmd
+                .ext_fields
+                .get("consumerGroup")
+                .map(String::as_str)
+                .unwrap_or("");
+            broker.authorize_acl(&cmd.ext_fields, &cmd.body, None, Some(group), false, true)
+        }
+        request_code::GET_PRODUCER_CONNECTION_LIST => {
+            let group = cmd
+                .ext_fields
+                .get("producerGroup")
+                .map(String::as_str)
+                .unwrap_or("");
+            broker.authorize_acl(&cmd.ext_fields, &cmd.body, None, Some(group), true, false)
+        }
+        request_code::UNREGISTER_CLIENT => {
+            let cred = broker.authenticate_acl_cred(&cmd.ext_fields, &cmd.body)?;
+            let pg = cmd
+                .ext_fields
+                .get("producerGroup")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty());
+            let cg = cmd
+                .ext_fields
+                .get("consumerGroup")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty());
+            if pg.is_none() && cg.is_none() && !cred.admin {
+                return Err(BrokerError::NoPermission(format!(
+                    "ACL access_key '{}' requires producerGroup or consumerGroup on UNREGISTER_CLIENT",
+                    cred.access_key
+                )));
+            }
+            if let Some(g) = pg {
+                cred.check_permissions(None, Some(g), true, false)?;
+            }
+            if let Some(g) = cg {
+                cred.check_permissions(None, Some(g), false, true)?;
+            }
+            Ok(())
         }
         request_code::CONSUMER_SEND_MSG_BACK => {
             let group = cmd.ext_fields.get("group").map(String::as_str).unwrap_or("");
@@ -437,6 +490,42 @@ fn authorize_broker_command(broker: &RocketMqBroker, cmd: &RemotingCommand) -> B
             broker.authorize_acl(&cmd.ext_fields, &cmd.body, None, Some(group), false, true)
         }
         _ => broker.verify_acl(&cmd.ext_fields, &cmd.body),
+    }
+}
+
+fn authorize_lmq_targets(
+    cred: &AclCredential,
+    props: &BTreeMap<String, String>,
+) -> BrokerResult<()> {
+    if let Some(multi) = props.get(PROPERTY_INNER_MULTI_DISPATCH) {
+        for raw_target in multi.split(',') {
+            let target = raw_target.trim();
+            if !target.is_empty() && is_lmq(target) {
+                cred.check_permissions(Some(target), None, true, false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn strip_forged_remoting_properties(props: &mut BTreeMap<String, String>, is_reply_cmd: bool) {
+    for key in [
+        PROPERTY_REAL_TOPIC,
+        PROPERTY_REAL_QUEUE_ID,
+        PROPERTY_RETRY_TOPIC,
+        PROPERTY_DLQ_ORIGIN_TOPIC,
+        PROPERTY_DLQ_ORIGIN_MESSAGE_ID,
+        PROPERTY_POP_CK,
+        PROPERTY_FIRST_POP_TIME,
+    ] {
+        props.remove(key);
+    }
+    if !is_reply_cmd
+        && props
+            .get(PROPERTY_MESSAGE_TYPE)
+            .is_some_and(|v| v == MESSAGE_TYPE_REPLY)
+    {
+        props.remove(PROPERTY_MESSAGE_TYPE);
     }
 }
 
@@ -611,10 +700,12 @@ async fn handle_send_message(
         return handle_send_batch_message(broker, peer, cmd).await;
     }
 
-    if matches!(
+    let is_reply_cmd = matches!(
         cmd.code,
         request_code::SEND_REPLY_MESSAGE | request_code::SEND_REPLY_MESSAGE_V2
-    ) {
+    );
+    strip_forged_remoting_properties(&mut hdr.properties, is_reply_cmd);
+    if is_reply_cmd {
         hdr.properties.insert(
             PROPERTY_MESSAGE_TYPE.to_string(),
             MESSAGE_TYPE_REPLY.to_string(),
@@ -671,7 +762,7 @@ async fn handle_send_batch_message(
     cmd: &RemotingCommand,
 ) -> RemotingCommand {
     let hdr = parse_send_header(cmd);
-    let items = match decode_batch_messages(&cmd.body) {
+    let mut items = match decode_batch_messages(&cmd.body) {
         Ok(list) => list,
         Err(e) => {
             return RemotingCommand::create_response(
@@ -681,6 +772,20 @@ async fn handle_send_batch_message(
             );
         }
     };
+    if broker.acl_enabled() {
+        let cred = match broker.authenticate_acl_cred(&cmd.ext_fields, &cmd.body) {
+            Ok(c) => c,
+            Err(e) => return error_response(cmd, e),
+        };
+        for item in &items {
+            if let Err(e) = authorize_lmq_targets(&cred, &item.properties) {
+                return error_response(cmd, e);
+            }
+        }
+    }
+    for item in &mut items {
+        strip_forged_remoting_properties(&mut item.properties, false);
+    }
 
     let req = PutBatchRequest {
         producer_group: hdr.producer_group,
@@ -957,8 +1062,17 @@ fn handle_view_message_by_id(broker: &RocketMqBroker, cmd: &RemotingCommand) -> 
             if broker.acl_enabled() {
                 let effective_topic = msg
                     .properties
-                    .get(PROPERTY_REAL_TOPIC)
+                    .get(PROPERTY_RETRY_TOPIC)
                     .map(String::as_str)
+                    .or_else(|| {
+                        if is_system_topic(&msg.topic)
+                            || msg.topic.starts_with(RETRY_GROUP_TOPIC_PREFIX)
+                        {
+                            msg.properties.get(PROPERTY_REAL_TOPIC).map(String::as_str)
+                        } else {
+                            None
+                        }
+                    })
                     .unwrap_or(&msg.topic);
                 if let Err(err) = broker.authorize_acl(
                     &cmd.ext_fields,
@@ -1038,6 +1152,34 @@ fn handle_heartbeat(
             );
         }
     };
+
+    if broker.acl_enabled() {
+        let cred = match broker.authenticate_acl_cred(&cmd.ext_fields, &cmd.body) {
+            Ok(c) => c,
+            Err(e) => return error_response(cmd, e),
+        };
+        for p in &parsed.producer_data_set {
+            if !p.group_name.is_empty()
+                && let Err(e) = cred.check_permissions(None, Some(&p.group_name), true, false)
+            {
+                return error_response(cmd, e);
+            }
+        }
+        for c in &parsed.consumer_data_set {
+            if !c.group_name.is_empty()
+                && let Err(e) = cred.check_permissions(None, Some(&c.group_name), false, true)
+            {
+                return error_response(cmd, e);
+            }
+            for sub in &c.subscription_data_set {
+                if !sub.topic.is_empty()
+                    && let Err(e) = cred.check_permissions(Some(&sub.topic), None, false, true)
+                {
+                    return error_response(cmd, e);
+                }
+            }
+        }
+    }
 
     if !parsed.client_id.is_empty() {
         tx_ctx.ensure_client_push(broker, &parsed.client_id, cmd.serialize_type);
@@ -1276,6 +1418,20 @@ fn handle_lock_batch_mq(broker: &RocketMqBroker, cmd: &RemotingCommand) -> Remot
             );
         }
     };
+    if broker.acl_enabled() {
+        let cred = match broker.authenticate_acl_cred(&cmd.ext_fields, &cmd.body) {
+            Ok(c) => c,
+            Err(e) => return error_response(cmd, e),
+        };
+        if let Err(e) = cred.check_permissions(None, Some(&req.consumer_group), false, true) {
+            return error_response(cmd, e);
+        }
+        for mq in &req.mq_set {
+            if let Err(e) = cred.check_permissions(Some(&mq.topic), None, false, true) {
+                return error_response(cmd, e);
+            }
+        }
+    }
     let locked = broker.lock_batch_mq(&req.consumer_group, &req.client_id, &req.mq_set);
     let body = Bytes::from(
         serde_json::to_vec(&LockBatchResponseBody {
@@ -1297,6 +1453,20 @@ fn handle_unlock_batch_mq(broker: &RocketMqBroker, cmd: &RemotingCommand) -> Rem
             );
         }
     };
+    if broker.acl_enabled() {
+        let cred = match broker.authenticate_acl_cred(&cmd.ext_fields, &cmd.body) {
+            Ok(c) => c,
+            Err(e) => return error_response(cmd, e),
+        };
+        if let Err(e) = cred.check_permissions(None, Some(&req.consumer_group), false, true) {
+            return error_response(cmd, e);
+        }
+        for mq in &req.mq_set {
+            if let Err(e) = cred.check_permissions(Some(&mq.topic), None, false, true) {
+                return error_response(cmd, e);
+            }
+        }
+    }
     broker.unlock_batch_mq(&req.consumer_group, &req.client_id, &req.mq_set);
     RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
 }
