@@ -360,3 +360,265 @@ async fn management_http_api_end_to_end() {
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn management_api_enforces_tags_vhost_isolation_and_delete_query_flags() {
+    use rustmq_core_rmq::{PermissionMeta, PublishRequest, QueueDeclareOptions, VHostMeta};
+
+    let dir = tempdir().unwrap();
+    let mut cfg = RustMqConfig::default();
+    cfg.node.data_dir = dir.path().to_path_buf();
+    cfg.storage.segment_size = ByteSize(1024 * 1024);
+    cfg.storage.group_commit_max_batch_bytes = ByteSize(256 * 1024);
+    cfg.rocketmq.enabled = false;
+    cfg.rabbitmq.amqp_listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.rabbitmq.management_listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.observability.admin_listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.validate().unwrap();
+
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    // Setup two vhosts and two restricted users:
+    // - "plain": no management tags at all
+    // - "tenant_mgr": management tag, only permitted on "tenant_a"
+    broker
+        .put_vhost(VHostMeta {
+            name: "tenant_a".into(),
+            description: String::new(),
+            tags: Vec::new(),
+            default_queue_type: "classic".into(),
+            tracing: false,
+        })
+        .unwrap();
+    broker
+        .put_user("plain", Some("pw"), None, Vec::new())
+        .unwrap();
+    broker
+        .set_permission(PermissionMeta {
+            user: "plain".into(),
+            vhost: "/".into(),
+            configure: ".*".into(),
+            write: ".*".into(),
+            read: ".*".into(),
+        })
+        .unwrap();
+    broker
+        .put_user("tenant_mgr", Some("pw"), None, vec!["management".into()])
+        .unwrap();
+    broker
+        .set_permission(PermissionMeta {
+            user: "tenant_mgr".into(),
+            vhost: "tenant_a".into(),
+            configure: ".*".into(),
+            write: ".*".into(),
+            read: ".*".into(),
+        })
+        .unwrap();
+
+    // Seed a queue in "/" (with 1 message) and a queue in "tenant_a".
+    broker
+        .declare_queue(None, None, "/", "root-secret", QueueDeclareOptions::default())
+        .unwrap();
+    broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "root-secret".into(),
+                mandatory: false,
+                immediate: false,
+                properties: Default::default(),
+                body: bytes::Bytes::from_static(b"msg"),
+            },
+        )
+        .await
+        .unwrap();
+    broker
+        .declare_queue(
+            None,
+            None,
+            "tenant_a",
+            "tenant-q",
+            QueueDeclareOptions::default(),
+        )
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let b_ref = Arc::clone(&broker);
+    let srv_handle = tokio::spawn(async move {
+        start_management_server(listener, b_ref, shutdown_rx)
+            .await
+            .unwrap();
+    });
+
+    // 1) User without any management tag is denied across Management API.
+    let plain_auth = Some(("plain", "pw"));
+    let (st, _) = http_request(addr, "GET", "/api/overview", plain_auth, None).await;
+    assert_eq!(st, 403, "non-management user must be forbidden on /api/overview");
+    let (st, _) = http_request(
+        addr,
+        "PUT",
+        "/api/users/pwned",
+        plain_auth,
+        Some(r#"{"password":"x","tags":"administrator"}"#),
+    )
+    .await;
+    assert_eq!(st, 403, "non-management user must not create admin users");
+
+    // 2) Management-only user cannot escalate privileges or read global admin endpoints.
+    let mgr_auth = Some(("tenant_mgr", "pw"));
+    let (st, _) = http_request(addr, "GET", "/api/whoami", mgr_auth, None).await;
+    assert_eq!(st, 200);
+    for (method, path, body) in [
+        ("GET", "/api/users", None),
+        (
+            "PUT",
+            "/api/users/evil",
+            Some(r#"{"password":"x","tags":"administrator"}"#),
+        ),
+        (
+            "PUT",
+            "/api/permissions/%2F/tenant_mgr",
+            Some(r#"{"configure":".*","write":".*","read":".*"}"#),
+        ),
+        ("PUT", "/api/vhosts/evil-vh", Some("{}")),
+        ("GET", "/api/definitions", None),
+        ("POST", "/api/definitions", Some("{}")),
+        ("GET", "/api/parameters", None),
+        (
+            "PUT",
+            "/api/parameters/shovel/tenant_a/s1",
+            Some(r#"{"value":{"src-uri":"amqp://local","src-queue":"q","dest-uri":"amqp://local","dest-queue":"q"}}"#),
+        ),
+        (
+            "PUT",
+            "/api/policies/tenant_a/p1",
+            Some(r#"{"pattern":".*","definition":{}}"#),
+        ),
+        ("PUT", "/api/cluster-name", Some(r#"{"name":"hijacked"}"#)),
+    ] {
+        let (st, resp) = http_request(addr, method, path, mgr_auth, body).await;
+        assert_eq!(
+            st, 403,
+            "management-only user must be forbidden on {method} {path}, got {st}: {resp}"
+        );
+    }
+
+    // 3) VHost isolation: tenant_mgr cannot read "/" queues, and GET /api/queues only returns tenant_a.
+    let (st, _) = http_request(addr, "GET", "/api/queues/%2F", mgr_auth, None).await;
+    assert_eq!(st, 403);
+    let (st, _) = http_request(addr, "GET", "/api/queues/%2F/root-secret", mgr_auth, None).await;
+    assert_eq!(st, 403);
+    let (st, body) = http_request(addr, "GET", "/api/queues", mgr_auth, None).await;
+    assert_eq!(st, 200);
+    let qs: JsonValue = serde_json::from_str(&body).unwrap();
+    let arr = qs.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["name"], "tenant-q");
+
+    // 4) DELETE /api/queues/{vhost}/{name}?if-empty=true refuses non-empty queue.
+    let admin_auth = Some(("guest", "guest"));
+    let (st, _) = http_request(
+        addr,
+        "DELETE",
+        "/api/queues/%2F/root-secret?if-empty=true",
+        admin_auth,
+        None,
+    )
+    .await;
+    assert_eq!(st, 400, "if-empty=true must refuse deleting non-empty queue");
+    assert!(broker.get_queue_stats("/", "root-secret").is_some());
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_handle.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn management_https_slow_handshake_does_not_block_concurrent_clients() {
+    use std::fs;
+    use std::time::Duration;
+    use rcgen::generate_simple_self_signed;
+    use rustmq_common::tls::{
+        TlsClientOptions, TlsServerOptions, build_tls_acceptor, build_tls_connector,
+        server_name_from_host,
+    };
+    use rustmq_proto_amqp::start_management_tls_server;
+
+    let dir = tempdir().unwrap();
+    let certified = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_path = dir.path().join("cert.pem");
+    let key_path = dir.path().join("key.pem");
+    fs::write(&cert_path, certified.cert.pem()).unwrap();
+    fs::write(&key_path, certified.signing_key.serialize_pem()).unwrap();
+
+    let acceptor = build_tls_acceptor(&TlsServerOptions {
+        cert_path: cert_path.clone(),
+        key_path,
+        client_ca_path: None,
+        alpn_protocols: Vec::new(),
+    })
+    .unwrap();
+    let connector = build_tls_connector(&TlsClientOptions {
+        ca_cert_path: Some(cert_path),
+        client_cert_path: None,
+        client_key_path: None,
+        alpn_protocols: Vec::new(),
+    })
+    .unwrap();
+
+    let mut cfg = RustMqConfig::default();
+    cfg.node.data_dir = dir.path().join("data");
+    cfg.storage.segment_size = ByteSize(1024 * 1024);
+    cfg.storage.group_commit_max_batch_bytes = ByteSize(256 * 1024);
+    cfg.rocketmq.enabled = false;
+    cfg.validate().unwrap();
+
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let b_ref = Arc::clone(&broker);
+    let srv_handle = tokio::spawn(async move {
+        start_management_tls_server(listener, acceptor, b_ref, shutdown_rx)
+            .await
+            .unwrap();
+    });
+
+    // Open a slowloris TCP socket that NEVER sends TLS ClientHello.
+    let _stalled = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // A legitimate HTTPS client must succeed immediately (< 2s) despite the stalled socket.
+    let resp = tokio::time::timeout(Duration::from_secs(2), async {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut tls = connector
+            .connect(server_name_from_host("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let token = BASE64.encode("guest:guest");
+        let req = format!(
+            "GET /api/whoami HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {token}\r\nConnection: close\r\n\r\n"
+        );
+        tls.write_all(req.as_bytes()).await.unwrap();
+        tls.flush().await.unwrap();
+        let mut out = String::new();
+        tls.read_to_string(&mut out).await.unwrap();
+        out
+    })
+    .await
+    .expect("legitimate HTTPS client was head-of-line blocked by stalled TLS handshake");
+    assert!(resp.starts_with("HTTP/1.1 200"));
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_handle.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

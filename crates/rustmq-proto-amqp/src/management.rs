@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{FromRequestParts, Path, State};
+use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode};
@@ -25,7 +25,8 @@ use rustmq_core_rmq::{
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
@@ -55,9 +56,98 @@ pub async fn start_management_server(
         .map_err(RustMqError::Io)
 }
 
+const MAX_CONCURRENT_TLS_HANDSHAKES: usize = 256;
+const MAX_MANAGEMENT_GET_COUNT: usize = 10_000;
+
 struct TlsTcpListener {
-    tcp: TcpListener,
-    acceptor: TlsAcceptor,
+    local_addr: SocketAddr,
+    rx: mpsc::Receiver<(TransportStream, SocketAddr)>,
+    accept_task: JoinHandle<()>,
+}
+
+impl TlsTcpListener {
+    fn new(
+        tcp: TcpListener,
+        acceptor: TlsAcceptor,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> io::Result<Self> {
+        let local_addr = tcp.local_addr()?;
+        let (tx, rx) = mpsc::channel(MAX_CONCURRENT_TLS_HANDSHAKES);
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TLS_HANDSHAKES));
+
+        let accept_task = tokio::spawn(async move {
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                let accepted = tokio::select! {
+                    biased;
+                    res = shutdown.changed() => {
+                        if res.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    res = tcp.accept() => res,
+                };
+                match accepted {
+                    Ok((stream, peer_addr)) => {
+                        let _ = stream.set_nodelay(true);
+                        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                            debug!(
+                                peer = %peer_addr,
+                                "dropping management HTTPS connection: concurrent TLS handshake limit reached"
+                            );
+                            continue;
+                        };
+                        let acc = acceptor.clone();
+                        let tx_clone = tx.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            match tokio::time::timeout(Duration::from_secs(10), acc.accept(stream))
+                                .await
+                            {
+                                Ok(Ok(tls_stream)) => {
+                                    let _ = tx_clone
+                                        .send((TransportStream::server_tls(tls_stream), peer_addr))
+                                        .await;
+                                }
+                                Ok(Err(e)) => {
+                                    debug!(
+                                        peer = %peer_addr,
+                                        error = %e,
+                                        "management HTTPS TLS handshake failed"
+                                    );
+                                }
+                                Err(_) => {
+                                    debug!(
+                                        peer = %peer_addr,
+                                        "management HTTPS TLS handshake timed out"
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "management HTTPS accept error");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            local_addr,
+            rx,
+            accept_task,
+        })
+    }
+}
+
+impl Drop for TlsTcpListener {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
 }
 
 impl axum::serve::Listener for TlsTcpListener {
@@ -65,37 +155,14 @@ impl axum::serve::Listener for TlsTcpListener {
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            match self.tcp.accept().await {
-                Ok((tcp, peer_addr)) => {
-                    let _ = tcp.set_nodelay(true);
-                    match tokio::time::timeout(
-                        Duration::from_secs(10),
-                        self.acceptor.accept(tcp),
-                    )
-                    .await
-                    {
-                        Ok(Ok(tls_stream)) => {
-                            return (TransportStream::server_tls(tls_stream), peer_addr);
-                        }
-                        Ok(Err(e)) => {
-                            debug!(peer = %peer_addr, error = %e, "management HTTPS TLS handshake failed");
-                        }
-                        Err(_) => {
-                            debug!(peer = %peer_addr, "management HTTPS TLS handshake timed out");
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!(error = %e, "management HTTPS accept error");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
+        match self.rx.recv().await {
+            Some(conn) => conn,
+            None => std::future::pending().await,
         }
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
-        self.tcp.local_addr()
+        Ok(self.local_addr)
     }
 }
 
@@ -109,10 +176,7 @@ pub async fn start_management_tls_server(
     let local_addr = listener.local_addr()?;
     info!(addr = %local_addr, "RabbitMQ Management HTTPS (TLS) API listener started");
     let app = build_management_router(broker);
-    let tls_listener = TlsTcpListener {
-        tcp: listener,
-        acceptor: tls_acceptor,
-    };
+    let tls_listener = TlsTcpListener::new(listener, tls_acceptor, shutdown.clone())?;
     axum::serve(tls_listener, app)
         .with_graceful_shutdown(async move {
             loop {
@@ -244,6 +308,96 @@ pub fn build_management_router(broker: Arc<RabbitMqBroker>) -> Router {
 
 struct AuthUser(UserMeta);
 
+impl AuthUser {
+    fn has_tag(&self, tag: &str) -> bool {
+        self.0.tags.iter().any(|t| t == tag)
+    }
+
+    fn is_admin(&self) -> bool {
+        self.has_tag("administrator")
+    }
+
+    fn is_policymaker(&self) -> bool {
+        self.is_admin() || self.has_tag("policymaker")
+    }
+
+    fn is_monitoring(&self) -> bool {
+        self.is_admin() || self.has_tag("monitoring")
+    }
+
+    fn has_management_access(&self) -> bool {
+        self.is_admin()
+            || self.has_tag("monitoring")
+            || self.has_tag("policymaker")
+            || self.has_tag("management")
+    }
+
+    fn can_access_vhost(&self, broker: &RabbitMqBroker, vhost: &str) -> bool {
+        self.is_monitoring() || broker.user_has_vhost_access(&self.0.name, vhost).is_ok()
+    }
+}
+
+fn forbidden_response(reason: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": "not_authorised",
+            "reason": reason
+        })),
+    )
+        .into_response()
+}
+
+fn bad_request_response(reason: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": "bad_request",
+            "reason": reason.into()
+        })),
+    )
+        .into_response()
+}
+
+fn require_admin(auth: &AuthUser) -> std::result::Result<(), Response> {
+    if auth.is_admin() {
+        Ok(())
+    } else {
+        Err(forbidden_response("Not administrator user"))
+    }
+}
+
+fn require_policymaker(auth: &AuthUser) -> std::result::Result<(), Response> {
+    if auth.is_policymaker() {
+        Ok(())
+    } else {
+        Err(forbidden_response("Not policymaker user"))
+    }
+}
+
+fn require_monitoring(auth: &AuthUser) -> std::result::Result<(), Response> {
+    if auth.is_monitoring() {
+        Ok(())
+    } else {
+        Err(forbidden_response("Not monitoring user"))
+    }
+}
+
+fn require_vhost_access(
+    broker: &RabbitMqBroker,
+    auth: &AuthUser,
+    vhost: &str,
+) -> std::result::Result<(), Response> {
+    if auth.can_access_vhost(broker, vhost) {
+        Ok(())
+    } else {
+        Err(forbidden_response(&format!(
+            "User '{}' does not have access to vhost '{vhost}'",
+            auth.0.name
+        )))
+    }
+}
+
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = Response;
 
@@ -273,9 +427,12 @@ impl FromRequestParts<AppState> for AuthUser {
         let Ok(auth_str) = auth_hdr.to_str() else {
             return Err(unauthorized());
         };
-        let Some(encoded) = auth_str.strip_prefix("Basic ") else {
+        let Some((scheme, encoded)) = auth_str.split_once(' ') else {
             return Err(unauthorized());
         };
+        if !scheme.eq_ignore_ascii_case("basic") {
+            return Err(unauthorized());
+        }
         let Ok(decoded_bytes) = BASE64.decode(encoded.trim()) else {
             return Err(unauthorized());
         };
@@ -287,26 +444,36 @@ impl FromRequestParts<AppState> for AuthUser {
         };
 
         match state.authenticate(user, pass) {
-            Some(meta) => Ok(AuthUser(meta)),
+            Some(meta) => {
+                let auth_user = AuthUser(meta);
+                if !auth_user.has_management_access() {
+                    return Err(forbidden_response("Not management user"));
+                }
+                Ok(auth_user)
+            }
             None => Err(unauthorized()),
         }
     }
 }
 
 fn amqp_err_response(err: AmqpError) -> Response {
-    let status = match err.code {
-        reply_code::ACCESS_REFUSED | reply_code::NOT_ALLOWED => StatusCode::FORBIDDEN,
-        reply_code::NOT_FOUND | reply_code::INVALID_PATH => StatusCode::NOT_FOUND,
-        reply_code::PRECONDITION_FAILED | reply_code::SYNTAX_ERROR | reply_code::COMMAND_INVALID => {
-            StatusCode::BAD_REQUEST
+    let (status, error_code) = match err.code {
+        reply_code::ACCESS_REFUSED | reply_code::NOT_ALLOWED => {
+            (StatusCode::FORBIDDEN, "not_authorised")
         }
-        reply_code::RESOURCE_LOCKED => StatusCode::CONFLICT,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
+        reply_code::NOT_FOUND | reply_code::INVALID_PATH => {
+            (StatusCode::NOT_FOUND, "not_found")
+        }
+        reply_code::PRECONDITION_FAILED
+        | reply_code::SYNTAX_ERROR
+        | reply_code::COMMAND_INVALID => (StatusCode::BAD_REQUEST, "bad_request"),
+        reply_code::RESOURCE_LOCKED => (StatusCode::CONFLICT, "conflict"),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_server_error"),
     };
     (
         status,
         Json(json!({
-            "error": "bad_request",
+            "error": error_code,
             "reason": err.text
         })),
     )
@@ -421,26 +588,36 @@ struct ClusterNameBody {
 }
 
 async fn put_cluster_name(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Json(body): Json<ClusterNameBody>,
-) -> StatusCode {
+) -> Response {
+    if let Err(resp) = require_admin(&auth) {
+        return resp;
+    }
     broker.set_cluster_name(body.name);
-    StatusCode::NO_CONTENT
+    StatusCode::NO_CONTENT.into_response()
 }
 
-async fn get_nodes(_auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
+async fn get_nodes(auth: AuthUser, State(broker): State<AppState>) -> Response {
+    if let Err(resp) = require_monitoring(&auth) {
+        return resp;
+    }
     let (blocked, _) = broker.is_blocked();
-    Json(json!([
-        {
-            "name": broker.node_name(),
-            "type": "disc",
-            "running": true,
-            "mem_alarm": blocked,
-            "disk_free_alarm": false,
-            "partitions": []
-        }
-    ]))
+    (
+        StatusCode::OK,
+        Json(json!([
+            {
+                "name": broker.node_name(),
+                "type": "disc",
+                "running": true,
+                "mem_alarm": blocked,
+                "disk_free_alarm": false,
+                "partitions": []
+            }
+        ])),
+    )
+        .into_response()
 }
 
 async fn get_extensions(_auth: AuthUser) -> Json<JsonValue> {
@@ -458,7 +635,10 @@ async fn aliveness_test(
     }
 }
 
-async fn health_check_alarms(_auth: AuthUser, State(broker): State<AppState>) -> Response {
+async fn health_check_alarms(auth: AuthUser, State(broker): State<AppState>) -> Response {
+    if let Err(resp) = require_monitoring(&auth) {
+        return resp;
+    }
     let (blocked, reason) = broker.is_blocked();
     if blocked {
         (
@@ -478,16 +658,24 @@ async fn health_check_alarms(_auth: AuthUser, State(broker): State<AppState>) ->
 // VHosts
 // =========================================================================
 
-async fn list_vhosts(_auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
-    let vhosts: Vec<JsonValue> = broker.list_vhosts().into_iter().map(vhost_to_json).collect();
+async fn list_vhosts(auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
+    let vhosts: Vec<JsonValue> = broker
+        .list_vhosts()
+        .into_iter()
+        .filter(|vh| auth.can_access_vhost(&broker, &vh.name))
+        .map(vhost_to_json)
+        .collect();
     Json(JsonValue::Array(vhosts))
 }
 
 async fn get_vhost(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path(vhost): Path<String>,
 ) -> Response {
+    if let Err(resp) = require_vhost_access(&broker, &auth, &vhost) {
+        return resp;
+    }
     match broker.get_vhost(&vhost) {
         Some(vh) => (StatusCode::OK, Json(vhost_to_json(vh))).into_response(),
         None => not_found_response("Virtual host not found"),
@@ -507,11 +695,14 @@ struct PutVHostBody {
 }
 
 async fn put_vhost(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path(vhost): Path<String>,
     body: Option<Json<PutVHostBody>>,
 ) -> Response {
+    if let Err(resp) = require_admin(&auth) {
+        return resp;
+    }
     let payload = body.map(|b| b.0).unwrap_or_default();
     let meta = VHostMeta {
         name: vhost,
@@ -529,10 +720,13 @@ async fn put_vhost(
 }
 
 async fn delete_vhost(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path(vhost): Path<String>,
 ) -> Response {
+    if let Err(resp) = require_admin(&auth) {
+        return resp;
+    }
     match broker.delete_vhost(&vhost) {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => not_found_response("Virtual host not found"),
@@ -554,20 +748,24 @@ fn vhost_to_json(vh: VHostMeta) -> JsonValue {
 // Exchanges
 // =========================================================================
 
-async fn list_all_exchanges(_auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
+async fn list_all_exchanges(auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
     let list: Vec<JsonValue> = broker
         .list_exchanges(None)
         .into_iter()
+        .filter(|e| auth.can_access_vhost(&broker, &e.vhost))
         .map(exchange_to_json)
         .collect();
     Json(JsonValue::Array(list))
 }
 
 async fn list_vhost_exchanges(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path(vhost): Path<String>,
 ) -> Response {
+    if let Err(resp) = require_vhost_access(&broker, &auth, &vhost) {
+        return resp;
+    }
     if broker.get_vhost(&vhost).is_none() {
         return not_found_response("Virtual host not found");
     }
@@ -580,10 +778,13 @@ async fn list_vhost_exchanges(
 }
 
 async fn get_exchange(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path((vhost, name)): Path<(String, String)>,
 ) -> Response {
+    if let Err(resp) = require_vhost_access(&broker, &auth, &vhost) {
+        return resp;
+    }
     let ex_name = normalize_exchange_name(&name);
     match broker.get_exchange(&vhost, ex_name) {
         Some(ex) => (StatusCode::OK, Json(exchange_to_json(ex))).into_response(),
@@ -631,13 +832,20 @@ async fn put_exchange(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct DeleteExchangeQuery {
+    #[serde(rename = "if-unused", default)]
+    if_unused: bool,
+}
+
 async fn delete_exchange(
     AuthUser(user): AuthUser,
     State(broker): State<AppState>,
     Path((vhost, name)): Path<(String, String)>,
+    Query(query): Query<DeleteExchangeQuery>,
 ) -> Response {
     let ex_name = normalize_exchange_name(&name);
-    match broker.delete_exchange(Some(&user.name), &vhost, ex_name, false) {
+    match broker.delete_exchange(Some(&user.name), &vhost, ex_name, query.if_unused) {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => not_found_response("Exchange not found"),
         Err(err) => amqp_err_response(err),
@@ -668,17 +876,18 @@ async fn publish_to_exchange(
 ) -> Response {
     let ex_name = normalize_exchange_name(&name);
     let raw_bytes = match body.payload_encoding.as_str() {
+        "string" => Bytes::from(body.payload.into_bytes()),
         "base64" => match BASE64.decode(body.payload.trim()) {
             Ok(b) => Bytes::from(b),
             Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"error": "bad_request", "reason": format!("invalid base64 payload: {e}")})),
-                )
-                    .into_response();
+                return bad_request_response(format!("invalid base64 payload: {e}"));
             }
         },
-        _ => Bytes::from(body.payload.into_bytes()),
+        other => {
+            return bad_request_response(format!(
+                "invalid payload_encoding '{other}'; expected 'string' or 'base64'"
+            ));
+        }
     };
 
     let props = BasicProperties::from_json(&body.properties);
@@ -698,17 +907,20 @@ async fn publish_to_exchange(
 }
 
 async fn list_exchange_source_bindings(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path((vhost, name)): Path<(String, String)>,
-) -> Json<JsonValue> {
+) -> Response {
+    if let Err(resp) = require_vhost_access(&broker, &auth, &vhost) {
+        return resp;
+    }
     let ex_name = normalize_exchange_name(&name);
     let list: Vec<JsonValue> = broker
         .list_exchange_source_bindings(&vhost, ex_name)
         .into_iter()
         .map(binding_to_json)
         .collect();
-    Json(JsonValue::Array(list))
+    (StatusCode::OK, Json(JsonValue::Array(list))).into_response()
 }
 
 fn exchange_to_json(ex: ExchangeMeta) -> JsonValue {
@@ -727,20 +939,24 @@ fn exchange_to_json(ex: ExchangeMeta) -> JsonValue {
 // Queues
 // =========================================================================
 
-async fn list_all_queues(_auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
+async fn list_all_queues(auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
     let list: Vec<JsonValue> = broker
         .list_queues(None)
         .into_iter()
+        .filter(|q| auth.can_access_vhost(&broker, &q.meta.vhost))
         .map(|q| queue_to_json(&broker, q))
         .collect();
     Json(JsonValue::Array(list))
 }
 
 async fn list_vhost_queues(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path(vhost): Path<String>,
 ) -> Response {
+    if let Err(resp) = require_vhost_access(&broker, &auth, &vhost) {
+        return resp;
+    }
     if broker.get_vhost(&vhost).is_none() {
         return not_found_response("Virtual host not found");
     }
@@ -753,10 +969,13 @@ async fn list_vhost_queues(
 }
 
 async fn get_queue(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path((vhost, name)): Path<(String, String)>,
 ) -> Response {
+    if let Err(resp) = require_vhost_access(&broker, &auth, &vhost) {
+        return resp;
+    }
     match broker.get_queue_stats(&vhost, &name) {
         Some(q) => (StatusCode::OK, Json(queue_to_json(&broker, q))).into_response(),
         None => not_found_response("Queue not found"),
@@ -793,12 +1012,29 @@ async fn put_queue(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct DeleteQueueQuery {
+    #[serde(rename = "if-unused", default)]
+    if_unused: bool,
+    #[serde(rename = "if-empty", default)]
+    if_empty: bool,
+}
+
 async fn delete_queue(
     AuthUser(user): AuthUser,
     State(broker): State<AppState>,
     Path((vhost, name)): Path<(String, String)>,
+    Query(query): Query<DeleteQueueQuery>,
 ) -> Response {
-    match broker.delete_queue(None, Some(&user.name), &vhost, &name, false, false, true) {
+    match broker.delete_queue(
+        None,
+        Some(&user.name),
+        &vhost,
+        &name,
+        query.if_unused,
+        query.if_empty,
+        true,
+    ) {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => amqp_err_response(err),
     }
@@ -846,11 +1082,15 @@ async fn get_queue_messages(
         Some("ack_requeue_false") => (false, false),
         Some("reject_requeue_true") => (true, true),
         Some("reject_requeue_false") => (false, true),
-        _ => (body.requeue.unwrap_or(true), false),
+        None => (body.requeue.unwrap_or(true), false),
+        Some(other) => {
+            return bad_request_response(format!("unsupported ackmode '{other}'"));
+        }
     };
+    let count = body.count.min(MAX_MANAGEMENT_GET_COUNT);
 
     match broker
-        .management_get_messages(&user.name, &vhost, &name, body.count, requeue, reject)
+        .management_get_messages(&user.name, &vhost, &name, count, requeue, reject)
         .await
     {
         Ok(msgs) => {
@@ -885,16 +1125,19 @@ async fn get_queue_messages(
 }
 
 async fn list_queue_bindings(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path((vhost, name)): Path<(String, String)>,
-) -> Json<JsonValue> {
+) -> Response {
+    if let Err(resp) = require_vhost_access(&broker, &auth, &vhost) {
+        return resp;
+    }
     let list: Vec<JsonValue> = broker
         .list_queue_bindings(&vhost, &name)
         .into_iter()
         .map(binding_to_json)
         .collect();
-    Json(JsonValue::Array(list))
+    (StatusCode::OK, Json(JsonValue::Array(list))).into_response()
 }
 
 fn queue_to_json(broker: &RabbitMqBroker, q: QueueStatsSnapshot) -> JsonValue {
@@ -926,20 +1169,24 @@ fn queue_to_json(broker: &RabbitMqBroker, q: QueueStatsSnapshot) -> JsonValue {
 // Bindings
 // =========================================================================
 
-async fn list_all_bindings(_auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
+async fn list_all_bindings(auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
     let list: Vec<JsonValue> = broker
         .list_bindings(None)
         .into_iter()
+        .filter(|b| auth.can_access_vhost(&broker, &b.vhost))
         .map(binding_to_json)
         .collect();
     Json(JsonValue::Array(list))
 }
 
 async fn list_vhost_bindings(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path(vhost): Path<String>,
 ) -> Response {
+    if let Err(resp) = require_vhost_access(&broker, &auth, &vhost) {
+        return resp;
+    }
     if broker.get_vhost(&vhost).is_none() {
         return not_found_response("Virtual host not found");
     }
@@ -1062,35 +1309,46 @@ fn binding_to_json(b: BindingMeta) -> JsonValue {
 // Live Connections / Channels / Consumers
 // =========================================================================
 
-async fn list_connections(_auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
+async fn list_connections(auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
     let list: Vec<JsonValue> = broker
         .list_connections()
         .into_iter()
+        .filter(|c| auth.is_monitoring() || c.user == auth.0.name)
         .map(|c| connection_to_json(&broker, c))
         .collect();
     Json(JsonValue::Array(list))
 }
 
 async fn get_connection(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path(name): Path<String>,
 ) -> Response {
     match broker.list_connections().into_iter().find(|c| c.name == name) {
-        Some(c) => (StatusCode::OK, Json(connection_to_json(&broker, c))).into_response(),
+        Some(c) if auth.is_monitoring() || c.user == auth.0.name => {
+            (StatusCode::OK, Json(connection_to_json(&broker, c))).into_response()
+        }
+        Some(_) => forbidden_response("Not authorised to view this connection"),
         None => not_found_response("Connection not found"),
     }
 }
 
 async fn delete_connection(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path(name): Path<String>,
 ) -> Response {
-    if broker.force_close_connection_by_name(&name) {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        not_found_response("Connection not found")
+    let target = broker.list_connections().into_iter().find(|c| c.name == name);
+    match target {
+        None => not_found_response("Connection not found"),
+        Some(c) if auth.is_admin() || c.user == auth.0.name => {
+            if broker.force_close_connection_by_name(&name) {
+                StatusCode::NO_CONTENT.into_response()
+            } else {
+                not_found_response("Connection not found")
+            }
+        }
+        Some(_) => forbidden_response("Not authorised to close this connection"),
     }
 }
 
@@ -1115,10 +1373,11 @@ fn connection_to_json(
     })
 }
 
-async fn list_channels(_auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
+async fn list_channels(auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
     let list: Vec<JsonValue> = broker
         .list_channels()
         .into_iter()
+        .filter(|ch| auth.is_monitoring() || ch.user == auth.0.name)
         .map(|ch| {
             json!({
                 "name": ch.name,
@@ -1142,10 +1401,11 @@ async fn list_channels(_auth: AuthUser, State(broker): State<AppState>) -> Json<
     Json(JsonValue::Array(list))
 }
 
-async fn list_consumers(_auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
+async fn list_consumers(auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
     let list: Vec<JsonValue> = broker
         .list_consumers()
         .into_iter()
+        .filter(|c| auth.can_access_vhost(&broker, &c.vhost))
         .map(|c| {
             json!({
                 "consumer_tag": c.consumer_tag,
@@ -1192,16 +1452,22 @@ impl TagsInput {
     }
 }
 
-async fn list_users(_auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
+async fn list_users(auth: AuthUser, State(broker): State<AppState>) -> Response {
+    if let Err(resp) = require_admin(&auth) {
+        return resp;
+    }
     let list: Vec<JsonValue> = broker.list_users().into_iter().map(user_to_json).collect();
-    Json(JsonValue::Array(list))
+    (StatusCode::OK, Json(JsonValue::Array(list))).into_response()
 }
 
 async fn get_user(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path(name): Path<String>,
 ) -> Response {
+    if !auth.is_admin() && auth.0.name != name {
+        return forbidden_response("Not administrator user");
+    }
     match broker.get_user(&name) {
         Some(u) => (StatusCode::OK, Json(user_to_json(u))).into_response(),
         None => not_found_response("User not found"),
@@ -1219,11 +1485,14 @@ struct PutUserBody {
 }
 
 async fn put_user(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path(name): Path<String>,
     Json(body): Json<PutUserBody>,
 ) -> Response {
+    if let Err(resp) = require_admin(&auth) {
+        return resp;
+    }
     let tags = body.tags.map(TagsInput::into_vec).unwrap_or_default();
     match broker.put_user(
         &name,
@@ -1237,10 +1506,13 @@ async fn put_user(
 }
 
 async fn delete_user(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path(name): Path<String>,
 ) -> Response {
+    if let Err(resp) = require_admin(&auth) {
+        return resp;
+    }
     match broker.delete_user(&name) {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => not_found_response("User not found"),
@@ -1257,20 +1529,26 @@ fn user_to_json(u: UserMeta) -> JsonValue {
     })
 }
 
-async fn list_permissions(_auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
+async fn list_permissions(auth: AuthUser, State(broker): State<AppState>) -> Response {
+    if let Err(resp) = require_admin(&auth) {
+        return resp;
+    }
     let list: Vec<JsonValue> = broker
         .list_permissions()
         .into_iter()
         .map(perm_to_json)
         .collect();
-    Json(JsonValue::Array(list))
+    (StatusCode::OK, Json(JsonValue::Array(list))).into_response()
 }
 
 async fn get_permission(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path((vhost, user)): Path<(String, String)>,
 ) -> Response {
+    if !auth.is_admin() && auth.0.name != user {
+        return forbidden_response("Not administrator user");
+    }
     match broker.get_permission(&vhost, &user) {
         Some(p) => (StatusCode::OK, Json(perm_to_json(p))).into_response(),
         None => not_found_response("Permission not found"),
@@ -1285,11 +1563,14 @@ struct PutPermissionBody {
 }
 
 async fn put_permission(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path((vhost, user)): Path<(String, String)>,
     Json(body): Json<PutPermissionBody>,
 ) -> Response {
+    if let Err(resp) = require_admin(&auth) {
+        return resp;
+    }
     let perm = PermissionMeta {
         user,
         vhost,
@@ -1304,10 +1585,13 @@ async fn put_permission(
 }
 
 async fn delete_permission(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path((vhost, user)): Path<(String, String)>,
 ) -> Response {
+    if let Err(resp) = require_admin(&auth) {
+        return resp;
+    }
     match broker.delete_permission(&vhost, &user) {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => not_found_response("Permission not found"),
@@ -1325,20 +1609,30 @@ fn perm_to_json(p: PermissionMeta) -> JsonValue {
     })
 }
 
-async fn list_all_policies(_auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
+async fn list_all_policies(auth: AuthUser, State(broker): State<AppState>) -> Response {
+    if !auth.is_policymaker() && !auth.is_monitoring() {
+        return forbidden_response("Not policymaker or monitoring user");
+    }
     let list: Vec<JsonValue> = broker
         .list_policies(None)
         .into_iter()
+        .filter(|p| auth.can_access_vhost(&broker, &p.vhost))
         .map(policy_to_json)
         .collect();
-    Json(JsonValue::Array(list))
+    (StatusCode::OK, Json(JsonValue::Array(list))).into_response()
 }
 
 async fn get_policy(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path((vhost, name)): Path<(String, String)>,
 ) -> Response {
+    if !auth.is_policymaker() && !auth.is_monitoring() {
+        return forbidden_response("Not policymaker or monitoring user");
+    }
+    if let Err(resp) = require_vhost_access(&broker, &auth, &vhost) {
+        return resp;
+    }
     match broker.get_policy(&vhost, &name) {
         Some(p) => (StatusCode::OK, Json(policy_to_json(p))).into_response(),
         None => not_found_response("Policy not found"),
@@ -1361,11 +1655,19 @@ fn default_apply_all() -> String {
 }
 
 async fn put_policy(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path((vhost, name)): Path<(String, String)>,
     Json(body): Json<PutPolicyBody>,
 ) -> Response {
+    if let Err(resp) = require_policymaker(&auth) {
+        return resp;
+    }
+    if !auth.is_admin()
+        && let Err(resp) = require_vhost_access(&broker, &auth, &vhost)
+    {
+        return resp;
+    }
     let policy = PolicyMeta {
         vhost,
         name,
@@ -1381,10 +1683,18 @@ async fn put_policy(
 }
 
 async fn delete_policy(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path((vhost, name)): Path<(String, String)>,
 ) -> Response {
+    if let Err(resp) = require_policymaker(&auth) {
+        return resp;
+    }
+    if !auth.is_admin()
+        && let Err(resp) = require_vhost_access(&broker, &auth, &vhost)
+    {
+        return resp;
+    }
     match broker.delete_policy(&vhost, &name) {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => not_found_response("Policy not found"),
@@ -1407,33 +1717,49 @@ fn policy_to_json(p: PolicyMeta) -> JsonValue {
 // Runtime Parameters (/api/parameters)
 // =========================================================================
 
-async fn list_all_parameters(_auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
+async fn list_all_parameters(auth: AuthUser, State(broker): State<AppState>) -> Response {
+    if let Err(resp) = require_policymaker(&auth) {
+        return resp;
+    }
     let list: Vec<JsonValue> = broker
         .list_parameters(None, None)
         .into_iter()
+        .filter(|p| auth.can_access_vhost(&broker, &p.vhost))
         .map(param_to_json)
         .collect();
-    Json(JsonValue::Array(list))
+    (StatusCode::OK, Json(JsonValue::Array(list))).into_response()
 }
 
 async fn list_component_parameters(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path(component): Path<String>,
-) -> Json<JsonValue> {
+) -> Response {
+    if let Err(resp) = require_policymaker(&auth) {
+        return resp;
+    }
     let list: Vec<JsonValue> = broker
         .list_parameters(Some(&component), None)
         .into_iter()
+        .filter(|p| auth.can_access_vhost(&broker, &p.vhost))
         .map(param_to_json)
         .collect();
-    Json(JsonValue::Array(list))
+    (StatusCode::OK, Json(JsonValue::Array(list))).into_response()
 }
 
 async fn list_component_vhost_parameters(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path((component, vhost)): Path<(String, String)>,
 ) -> Response {
+    if let Err(resp) = require_policymaker(&auth) {
+        return resp;
+    }
+    if !auth.is_admin()
+        && let Err(resp) = require_vhost_access(&broker, &auth, &vhost)
+    {
+        return resp;
+    }
     if broker.get_vhost(&vhost).is_none() {
         return not_found_response("Virtual host not found");
     }
@@ -1446,10 +1772,18 @@ async fn list_component_vhost_parameters(
 }
 
 async fn get_parameter(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path((component, vhost, name)): Path<(String, String, String)>,
 ) -> Response {
+    if let Err(resp) = require_policymaker(&auth) {
+        return resp;
+    }
+    if !auth.is_admin()
+        && let Err(resp) = require_vhost_access(&broker, &auth, &vhost)
+    {
+        return resp;
+    }
     match broker.get_parameter(&component, &vhost, &name) {
         Some(p) => (StatusCode::OK, Json(param_to_json(p))).into_response(),
         None => not_found_response("Parameter not found"),
@@ -1462,11 +1796,19 @@ struct PutParameterBody {
 }
 
 async fn put_parameter(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path((component, vhost, name)): Path<(String, String, String)>,
     Json(body): Json<PutParameterBody>,
 ) -> Response {
+    if let Err(resp) = require_policymaker(&auth) {
+        return resp;
+    }
+    if !auth.is_admin()
+        && let Err(resp) = require_vhost_access(&broker, &auth, &vhost)
+    {
+        return resp;
+    }
     let param = RuntimeParameter {
         component,
         vhost,
@@ -1480,10 +1822,18 @@ async fn put_parameter(
 }
 
 async fn delete_parameter(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Path((component, vhost, name)): Path<(String, String, String)>,
 ) -> Response {
+    if let Err(resp) = require_policymaker(&auth) {
+        return resp;
+    }
+    if !auth.is_admin()
+        && let Err(resp) = require_vhost_access(&broker, &auth, &vhost)
+    {
+        return resp;
+    }
     match broker.delete_parameter(&component, &vhost, &name) {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => not_found_response("Parameter not found"),
@@ -1511,7 +1861,10 @@ fn is_builtin_exchange_name(name: &str) -> bool {
     )
 }
 
-async fn export_definitions(_auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
+async fn export_definitions(auth: AuthUser, State(broker): State<AppState>) -> Response {
+    if let Err(resp) = require_admin(&auth) {
+        return resp;
+    }
     let users: Vec<JsonValue> = broker.list_users().into_iter().map(user_to_json).collect();
     let vhosts: Vec<JsonValue> = broker.list_vhosts().into_iter().map(vhost_to_json).collect();
     let permissions: Vec<JsonValue> = broker
@@ -1554,20 +1907,24 @@ async fn export_definitions(_auth: AuthUser, State(broker): State<AppState>) -> 
         .map(binding_to_json)
         .collect();
 
-    Json(json!({
-        "rabbit_version": "3.13.0-rustmq",
-        "rabbitmq_version": "3.13.0-rustmq",
-        "product_name": "RabbitMQ",
-        "product_version": "3.13.0-rustmq",
-        "users": users,
-        "vhosts": vhosts,
-        "permissions": permissions,
-        "parameters": parameters,
-        "policies": policies,
-        "exchanges": exchanges,
-        "queues": queues,
-        "bindings": bindings
-    }))
+    (
+        StatusCode::OK,
+        Json(json!({
+            "rabbit_version": "3.13.0-rustmq",
+            "rabbitmq_version": "3.13.0-rustmq",
+            "product_name": "RabbitMQ",
+            "product_version": "3.13.0-rustmq",
+            "users": users,
+            "vhosts": vhosts,
+            "permissions": permissions,
+            "parameters": parameters,
+            "policies": policies,
+            "exchanges": exchanges,
+            "queues": queues,
+            "bindings": bindings
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -1685,10 +2042,13 @@ struct ImportBinding {
 }
 
 async fn import_definitions(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(broker): State<AppState>,
     Json(def): Json<ImportDefinitionsBody>,
 ) -> Response {
+    if let Err(resp) = require_admin(&auth) {
+        return resp;
+    }
     for vh in def.vhosts {
         let meta = VHostMeta {
             name: vh.name,
