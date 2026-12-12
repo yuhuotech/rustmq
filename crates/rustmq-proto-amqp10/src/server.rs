@@ -2256,20 +2256,34 @@ async fn handle_disposition<W: AsyncWrite + Unpin>(
             let Some(del) = session.outgoing_deliveries.remove(&delivery_id) else {
                 continue;
             };
+            let remote_incoming_window = session.remote_incoming_window;
             let sync =
                 if let Some(LinkState::Outgoing(out_link)) = session.links.get_mut(&del.link_handle)
                 {
                     out_link.unacked_count = out_link.unacked_count.saturating_sub(1);
-                    Some((out_link.broker_ch_id, out_link.credit, out_link.unacked_count))
+                    let allow_flow = out_link.pending_delivery.is_none()
+                        && out_link.buffered.is_empty()
+                        && remote_incoming_window > 0;
+                    Some((
+                        out_link.broker_ch_id,
+                        out_link.credit,
+                        out_link.unacked_count,
+                        allow_flow,
+                    ))
                 } else {
                     None
                 };
             (del, sync)
         };
-        if let Some((bch, credit, unacked_count)) = flow_sync {
+        if let Some((bch, credit, unacked_count, allow_flow)) = flow_sync {
             // CRITICAL: update broker flow/prefetch BEFORE ack/nack/reject so broker
-            // respects remaining AMQP 1.0 link credit and never over-dispatches.
-            sync_broker_flow_params(&conn.broker, conn.conn_id, bch, credit, unacked_count);
+            // respects remaining AMQP 1.0 link credit and never creeps prefetch while
+            // session incoming_window == 0 or an outgoing backlog is queued.
+            if allow_flow {
+                sync_broker_flow_params(&conn.broker, conn.conn_id, bch, credit, unacked_count);
+            } else {
+                let _ = conn.broker.set_channel_flow(conn.conn_id, bch, false);
+            }
         }
 
         let broker_res = match &disp.state {

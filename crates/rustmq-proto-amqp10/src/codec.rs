@@ -693,14 +693,49 @@ fn encode_array_element(ctor: u8, val: &Value, out: &mut BytesMut) -> Result<()>
 const MAX_DECODE_NODES: usize = 65_536;
 const MAX_DECODE_CLONE_BYTES: usize = 4 * 1024 * 1024;
 
-fn consume_nodes(budget: &mut usize, count: usize) -> Result<()> {
-    if *budget < count {
-        return Err(RustMqError::Protocol(
-            "AMQP 1.0 value exceeds maximum decoded element budget".into(),
-        ));
+#[derive(Debug, Clone, Copy)]
+struct DecodeBudget {
+    nodes: usize,
+    clone_bytes: usize,
+}
+
+impl DecodeBudget {
+    fn new() -> Self {
+        Self {
+            nodes: MAX_DECODE_NODES,
+            clone_bytes: MAX_DECODE_CLONE_BYTES,
+        }
     }
-    *budget -= count;
-    Ok(())
+
+    fn consume_node(&mut self) -> Result<()> {
+        if self.nodes == 0 {
+            return Err(RustMqError::Protocol(format!(
+                "AMQP 1.0 decoded value exceeds maximum node budget ({MAX_DECODE_NODES})"
+            )));
+        }
+        self.nodes -= 1;
+        Ok(())
+    }
+
+    fn consume_nodes(&mut self, count: usize) -> Result<()> {
+        if self.nodes < count {
+            return Err(RustMqError::Protocol(
+                "AMQP 1.0 value exceeds maximum decoded element budget".into(),
+            ));
+        }
+        self.nodes -= count;
+        Ok(())
+    }
+
+    fn consume_clone_bytes(&mut self, bytes: usize) -> Result<()> {
+        if self.clone_bytes < bytes {
+            return Err(RustMqError::Protocol(format!(
+                "AMQP 1.0 described array exceeds maximum descriptor clone memory budget ({MAX_DECODE_CLONE_BYTES} bytes)"
+            )));
+        }
+        self.clone_bytes -= bytes;
+        Ok(())
+    }
 }
 
 fn value_clone_cost(val: &Value) -> (usize, usize) {
@@ -742,28 +777,18 @@ fn value_clone_cost(val: &Value) -> (usize, usize) {
 
 /// Decode a single AMQP 1.0 `Value` from `input`, advancing `input` past the consumed bytes.
 pub fn decode_value(input: &mut &[u8]) -> Result<Value> {
-    let mut budget = MAX_DECODE_NODES;
+    let mut budget = DecodeBudget::new();
     decode_value_depth(input, 0, &mut budget)
 }
 
 /// Decode all concatenated AMQP 1.0 `Value`s from a slice (e.g., Message sections).
 pub fn decode_all_values(mut input: &[u8]) -> Result<Vec<Value>> {
-    let mut budget = MAX_DECODE_NODES;
+    let mut budget = DecodeBudget::new();
     let mut values = Vec::new();
     while !input.is_empty() {
         values.push(decode_value_depth(&mut input, 0, &mut budget)?);
     }
     Ok(values)
-}
-
-fn consume_node(budget: &mut usize) -> Result<()> {
-    if *budget == 0 {
-        return Err(RustMqError::Protocol(format!(
-            "AMQP 1.0 decoded value exceeds maximum node budget ({MAX_DECODE_NODES})"
-        )));
-    }
-    *budget -= 1;
-    Ok(())
 }
 
 fn take_bytes<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
@@ -799,13 +824,17 @@ fn take_u64(input: &mut &[u8]) -> Result<u64> {
     ]))
 }
 
-fn decode_value_depth(input: &mut &[u8], depth: usize, budget: &mut usize) -> Result<Value> {
+fn decode_value_depth(
+    input: &mut &[u8],
+    depth: usize,
+    budget: &mut DecodeBudget,
+) -> Result<Value> {
     if depth >= MAX_DECODE_DEPTH {
         return Err(RustMqError::Protocol(
             "AMQP 1.0 value exceeds maximum nesting depth".into(),
         ));
     }
-    consume_node(budget)?;
+    budget.consume_node()?;
     let code = take_u8(input)?;
     if code == 0x00 {
         let descriptor = decode_value_depth(input, depth + 1, budget)?;
@@ -853,13 +882,17 @@ impl ArrayCtor {
     }
 }
 
-fn decode_array_ctor(input: &mut &[u8], depth: usize, budget: &mut usize) -> Result<ArrayCtor> {
+fn decode_array_ctor(
+    input: &mut &[u8],
+    depth: usize,
+    budget: &mut DecodeBudget,
+) -> Result<ArrayCtor> {
     if depth >= MAX_DECODE_DEPTH {
         return Err(RustMqError::Protocol(
             "AMQP 1.0 array constructor exceeds maximum nesting depth".into(),
         ));
     }
-    consume_node(budget)?;
+    budget.consume_node()?;
     let code = take_u8(input)?;
     if code == 0x00 {
         let desc = decode_value_depth(input, depth + 1, budget)?;
@@ -880,9 +913,9 @@ fn decode_array_element(
     ctor: &ArrayCtor,
     input: &mut &[u8],
     depth: usize,
-    budget: &mut usize,
+    budget: &mut DecodeBudget,
 ) -> Result<Value> {
-    consume_node(budget)?;
+    budget.consume_node()?;
     match ctor {
         ArrayCtor::Primitive(code) => decode_body_for_code(*code, input, depth, budget),
         ArrayCtor::Described {
@@ -891,7 +924,7 @@ fn decode_array_element(
             inner,
             ..
         } => {
-            consume_nodes(budget, *desc_nodes)?;
+            budget.consume_nodes(*desc_nodes)?;
             let val = decode_array_element(inner, input, depth + 1, budget)?;
             Ok(Value::Described(Box::new(desc.clone()), Box::new(val)))
         }
@@ -902,7 +935,7 @@ fn decode_body_for_code(
     code: u8,
     input: &mut &[u8],
     depth: usize,
-    budget: &mut usize,
+    budget: &mut DecodeBudget,
 ) -> Result<Value> {
     match code {
         // Fixed 0-byte
@@ -1079,9 +1112,9 @@ fn decode_list_items(
     sub: &mut &[u8],
     count: usize,
     depth: usize,
-    budget: &mut usize,
+    budget: &mut DecodeBudget,
 ) -> Result<Value> {
-    if count > sub.len() || count > *budget {
+    if count > sub.len() || count > budget.nodes {
         return Err(RustMqError::Protocol(format!(
             "AMQP 1.0 list count {count} exceeds remaining {} bytes or decode budget",
             sub.len()
@@ -1098,14 +1131,14 @@ fn decode_map_entries(
     sub: &mut &[u8],
     count: usize,
     depth: usize,
-    budget: &mut usize,
+    budget: &mut DecodeBudget,
 ) -> Result<Value> {
     if !count.is_multiple_of(2) {
         return Err(RustMqError::Protocol(format!(
             "AMQP 1.0 map count {count} is odd"
         )));
     }
-    if count > sub.len() || count > *budget {
+    if count > sub.len() || count > budget.nodes {
         return Err(RustMqError::Protocol(format!(
             "AMQP 1.0 map count {count} exceeds remaining {} bytes or decode budget",
             sub.len()
@@ -1125,22 +1158,18 @@ fn decode_array_items(
     sub: &mut &[u8],
     count: usize,
     depth: usize,
-    budget: &mut usize,
+    budget: &mut DecodeBudget,
 ) -> Result<Value> {
     let ctor = decode_array_ctor(sub, depth, budget)?;
     let is_zero_width = ctor.is_zero_width();
     let (nodes_per_elem, bytes_per_elem) = ctor.per_element_cost();
-    if count.saturating_mul(nodes_per_elem) > *budget {
+    if count.saturating_mul(nodes_per_elem) > budget.nodes {
         return Err(RustMqError::Protocol(format!(
             "AMQP 1.0 array count {count} (cost {nodes_per_elem}/elem) exceeds remaining decode budget ({})",
-            *budget
+            budget.nodes
         )));
     }
-    if count.saturating_mul(bytes_per_elem) > MAX_DECODE_CLONE_BYTES {
-        return Err(RustMqError::Protocol(format!(
-            "AMQP 1.0 described array count {count} exceeds maximum descriptor clone memory budget"
-        )));
-    }
+    budget.consume_clone_bytes(count.saturating_mul(bytes_per_elem))?;
     if !is_zero_width && count > sub.len() {
         return Err(RustMqError::Protocol(format!(
             "AMQP 1.0 array count {count} exceeds remaining {} bytes",
@@ -1219,6 +1248,32 @@ mod tests {
         assert!(
             decode_value(&mut str_cur).is_err(),
             "described array large-string clone bomb must be rejected before allocation"
+        );
+
+        // Multi-array cumulative clone bomb within a single 64 KiB pre-auth frame:
+        // 16 described arrays each cloning 1_048 * 4_000 bytes (~4.19 MiB each -> ~67 MiB total)
+        // stays under MAX_DECODE_NODES and per-array 4 MiB cap unless clone budget is shared.
+        let mut multi_list = vec![0xd0, 0, 0, 0, 0, 0, 0, 0, 16]; // list32, count=16
+        let mut item_desc = vec![0xb1];
+        let chunk_str = vec![b'B'; 4_000];
+        item_desc.extend_from_slice(&(chunk_str.len() as u32).to_be_bytes());
+        item_desc.extend_from_slice(&chunk_str);
+        let item_size = (4 + 1 + item_desc.len() + 1) as u32;
+        for _ in 0..16 {
+            multi_list.push(0xf0); // array32
+            multi_list.extend_from_slice(&item_size.to_be_bytes());
+            multi_list.extend_from_slice(&1_048u32.to_be_bytes());
+            multi_list.push(0x00);
+            multi_list.extend_from_slice(&item_desc);
+            multi_list.push(0x40);
+        }
+        let multi_body_size = (multi_list.len() - 5) as u32;
+        multi_list[1..5].copy_from_slice(&multi_body_size.to_be_bytes());
+        assert!(multi_list.len() < 65_536);
+        let mut multi_cur = multi_list.as_slice();
+        assert!(
+            decode_value(&mut multi_cur).is_err(),
+            "multi-array cumulative descriptor clone bomb must be rejected by shared clone budget"
         );
     }
 }

@@ -2501,6 +2501,121 @@ async fn amqp10_rejects_unattached_transfer_and_streams_multiframe_across_small_
     let decoded = Amqp10Message::decode(&reassembled).unwrap();
     assert_eq!(decoded.body_bytes().unwrap(), big_payload);
 
+    // 3) Settling via Disposition while remote_incoming_window == 0 must NOT creep broker prefetch.
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "disp-window.q",
+            QueueDeclareOptions::default(),
+        )
+        .unwrap();
+    for i in 0..15u32 {
+        broker
+            .management_publish(
+                "guest",
+                "/",
+                PublishRequest {
+                    exchange: String::new(),
+                    routing_key: "disp-window.q".into(),
+                    mandatory: false,
+                    immediate: false,
+                    properties: BasicProperties::default(),
+                    body: Bytes::from(format!("m-{i}")),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut d = TestAmqp10Client::connect_sasl_plain(addr, "guest", "guest", None, None).await;
+    d.send_perf(
+        0,
+        &Performative::Begin(Begin {
+            remote_channel: None,
+            next_outgoing_id: 0,
+            incoming_window: 2,
+            outgoing_window: 10,
+            handle_max: Some(64),
+        }),
+    )
+    .await;
+    assert!(matches!(d.recv_perf().await.1, Performative::Begin(_)));
+    d.send_perf(
+        0,
+        &Performative::Attach(Attach {
+            name: "disp-win-rcv".into(),
+            handle: 0,
+            role: true,
+            source: Some(Source {
+                address: Some("/queues/disp-window.q".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert!(matches!(d.recv_perf().await.1, Performative::Attach(_)));
+    d.send_perf(
+        0,
+        &Performative::Flow(Flow {
+            next_incoming_id: Some(0),
+            incoming_window: 2,
+            next_outgoing_id: 0,
+            outgoing_window: 10,
+            handle: Some(0),
+            delivery_count: Some(0),
+            link_credit: Some(5),
+            ..Default::default()
+        }),
+    )
+    .await;
+
+    // Receive the 2 messages permitted by incoming_window=2; server buffers up to remaining credit (3).
+    let mut del_ids = Vec::new();
+    for _ in 0..2 {
+        let (_, perf, _) = tokio::time::timeout(Duration::from_secs(2), d.recv_perf())
+            .await
+            .expect("expected initial windowed Transfer");
+        let Performative::Transfer(tr) = perf else {
+            panic!("expected Transfer, got {perf:?}");
+        };
+        del_ids.push(tr.delivery_id.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Settle both deliveries WITHOUT sending Flow to reopen incoming_window.
+    for id in del_ids {
+        d.send_perf(
+            0,
+            &Performative::Disposition(Disposition {
+                role: true,
+                first: id,
+                last: None,
+                settled: true,
+                state: Some(DeliveryState::Accepted),
+                batchable: false,
+            }),
+        )
+        .await;
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let stats = broker.get_queue_stats("/", "disp-window.q").unwrap();
+    assert!(
+        stats.messages_unacknowledged <= 3,
+        "Disposition with remote_incoming_window==0 must not creep broker prefetch beyond buffered credit (unacked={}, ready={})",
+        stats.messages_unacknowledged,
+        stats.messages_ready
+    );
+    assert!(
+        stats.messages_ready >= 10,
+        "at least 10 of 15 messages must remain ready in queue (ready={}, unacked={})",
+        stats.messages_ready,
+        stats.messages_unacknowledged
+    );
+
     let _ = shutdown_tx.send(true);
     let _ = server_task.await;
     broker.shutdown().await.unwrap();
