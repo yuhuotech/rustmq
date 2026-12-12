@@ -221,6 +221,7 @@ impl RustMqServer {
 
         let bridge = ClusterBridge::attach(
             Arc::clone(&cluster),
+            storage.meta_kv(),
             rabbitmq.clone(),
             rocketmq.clone(),
             local_rocket_endpoint,
