@@ -1,0 +1,194 @@
+syntax = "proto3";
+
+package apache.rocketmq.v2;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+import "apache/rocketmq/v2/definition.proto";
+
+message QueryRouteRequest {
+  Resource topic = 1;
+  Endpoints endpoints = 2;
+}
+
+message QueryRouteResponse {
+  Status status = 1;
+  repeated MessageQueue message_queues = 2;
+}
+
+message SendMessageRequest {
+  repeated Message messages = 1;
+}
+
+message SendResultEntry {
+  Status status = 1;
+  string message_id = 2;
+  string transaction_id = 3;
+  int64 offset = 4;
+}
+
+message SendMessageResponse {
+  Status status = 1;
+  repeated SendResultEntry entries = 2;
+}
+
+message QueryAssignmentRequest {
+  Resource topic = 1;
+  Resource group = 2;
+  Endpoints endpoints = 3;
+}
+
+message QueryAssignmentResponse {
+  Status status = 1;
+  repeated Assignment assignments = 2;
+}
+
+message ReceiveMessageRequest {
+  Resource group = 1;
+  MessageQueue message_queue = 2;
+  FilterExpression filter_expression = 3;
+  int32 batch_size = 4;
+  optional google.protobuf.Duration invisible_duration = 5;
+  bool auto_renew = 6;
+  optional google.protobuf.Duration long_polling_timeout = 7;
+  optional string attempt_id = 8;
+}
+
+message ReceiveMessageResponse {
+  oneof content {
+    Status status = 1;
+    Message message = 2;
+    google.protobuf.Timestamp delivery_timestamp = 3;
+  }
+}
+
+message AckMessageEntry {
+  string message_id = 1;
+  string receipt_handle = 2;
+}
+
+message AckMessageRequest {
+  Resource group = 1;
+  Resource topic = 2;
+  repeated AckMessageEntry entries = 3;
+}
+
+message AckMessageResultEntry {
+  string message_id = 1;
+  string receipt_handle = 2;
+  Status status = 3;
+}
+
+message AckMessageResponse {
+  Status status = 1;
+  repeated AckMessageResultEntry entries = 2;
+}
+
+message ForwardMessageToDeadLetterQueueRequest {
+  Resource group = 1;
+  Resource topic = 2;
+  string receipt_handle = 3;
+  string message_id = 4;
+  int32 delivery_attempt = 5;
+  int32 max_delivery_attempts = 6;
+}
+
+message ForwardMessageToDeadLetterQueueResponse {
+  Status status = 1;
+}
+
+message HeartbeatRequest {
+  optional Resource group = 1;
+  ClientType client_type = 2;
+}
+
+message HeartbeatResponse {
+  Status status = 1;
+}
+
+message EndTransactionRequest {
+  Resource topic = 1;
+  string message_id = 2;
+  string transaction_id = 3;
+  TransactionResolution resolution = 4;
+  TransactionSource source = 5;
+  string trace_context = 6;
+}
+
+message EndTransactionResponse {
+  Status status = 1;
+}
+
+message PrintThreadStackTraceCommand {
+  string nonce = 1;
+}
+
+message ThreadStackTrace {
+  string nonce = 1;
+  Status status = 2;
+  optional string thread_stack_trace = 3;
+}
+
+message VerifyMessageCommand {
+  string nonce = 1;
+  Message message = 2;
+}
+
+message VerifyMessageResult {
+  string nonce = 1;
+}
+
+message RecoverOrphanedTransactionCommand {
+  Message message = 1;
+  string transaction_id = 2;
+}
+
+message TelemetryCommand {
+  optional Status status = 1;
+  oneof command {
+    Settings settings = 2;
+    ThreadStackTrace thread_stack_trace = 3;
+    VerifyMessageResult verify_message_result = 4;
+    RecoverOrphanedTransactionCommand recover_orphaned_transaction_command = 5;
+    PrintThreadStackTraceCommand print_thread_stack_trace_command = 6;
+    VerifyMessageCommand verify_message_command = 7;
+  }
+}
+
+message NotifyClientTerminationRequest {
+  optional Resource group = 1;
+}
+
+message NotifyClientTerminationResponse {
+  Status status = 1;
+}
+
+message ChangeInvisibleDurationRequest {
+  Resource group = 1;
+  Resource topic = 2;
+  string receipt_handle = 3;
+  google.protobuf.Duration invisible_duration = 4;
+  string message_id = 5;
+}
+
+message ChangeInvisibleDurationResponse {
+  Status status = 1;
+  string receipt_handle = 2;
+}
+
+service MessagingService {
+  rpc QueryRoute(QueryRouteRequest) returns (QueryRouteResponse);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
+  rpc QueryAssignment(QueryAssignmentRequest) returns (QueryAssignmentResponse);
+  rpc ReceiveMessage(ReceiveMessageRequest) returns (stream ReceiveMessageResponse);
+  rpc AckMessage(AckMessageRequest) returns (AckMessageResponse);
+  rpc ForwardMessageToDeadLetterQueue(ForwardMessageToDeadLetterQueueRequest)
+      returns (ForwardMessageToDeadLetterQueueResponse);
+  rpc EndTransaction(EndTransactionRequest) returns (EndTransactionResponse);
+  rpc Telemetry(stream TelemetryCommand) returns (stream TelemetryCommand);
+  rpc NotifyClientTermination(NotifyClientTerminationRequest)
+      returns (NotifyClientTerminationResponse);
+  rpc ChangeInvisibleDuration(ChangeInvisibleDurationRequest)
+      returns (ChangeInvisibleDurationResponse);
+}

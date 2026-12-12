@@ -1,0 +1,1113 @@
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use rustmq_common::ByteSize;
+use rustmq_config::RustMqConfig;
+use rustmq_core_rmq::{
+    BasicProperties, ChannelEvent, ConnectionRegistration, ConsumeOptions, FieldTable,
+    PermissionMeta, PublishRequest, QueueDeclareOptions, RabbitMqBroker, VHostMeta,
+};
+use rustmq_proto_mqtt::{
+    ConnAckPacket, ConnectPacket, DisconnectPacket, LastWill, MQTT_EXCHANGE, MqttPacket,
+    MqttProperties, ProtocolVersion, PubAckLike, PublishPacket, QoS, SubAckPacket,
+    SubscribeFilter, SubscribePacket, UnsubAckPacket, UnsubscribePacket, connack_v3,
+    encode_packet_to_bytes, mqtt_queue_name, read_packet_buffered, reason_v5, start_mqtt_server,
+    write_packet,
+};
+use rustmq_storage::StorageHub;
+use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
+use tokio::time::timeout;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn test_config(dir: &Path) -> RustMqConfig {
+    let mut cfg = RustMqConfig::default();
+    cfg.node.data_dir = dir.to_path_buf();
+    cfg.storage.segment_size = ByteSize(1024 * 1024);
+    cfg.storage.group_commit_max_batch_bytes = ByteSize(256 * 1024);
+    cfg.rocketmq.enabled = false;
+    cfg.rabbitmq.amqp_listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.rabbitmq.management_listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.observability.admin_listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.validate().unwrap();
+    cfg
+}
+
+struct TestMqttEnv {
+    _dir: tempfile::TempDir,
+    _storage: Arc<StorageHub>,
+    broker: Arc<RabbitMqBroker>,
+    addr: SocketAddr,
+    shutdown_tx: watch::Sender<bool>,
+    server_task: tokio::task::JoinHandle<()>,
+}
+
+impl TestMqttEnv {
+    async fn start() -> Self {
+        let dir = tempdir().unwrap();
+        let cfg = test_config(dir.path());
+        let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+        let broker = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let broker_ref = Arc::clone(&broker);
+        let server_task = tokio::spawn(async move {
+            let _ = start_mqtt_server(listener, broker_ref, shutdown_rx).await;
+        });
+
+        Self {
+            _dir: dir,
+            _storage: storage,
+            broker,
+            addr,
+            shutdown_tx,
+            server_task,
+        }
+    }
+
+    async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = timeout(IO_TIMEOUT, self.server_task).await;
+        let _ = self.broker.shutdown().await;
+    }
+}
+
+struct MqttTestClient {
+    stream: TcpStream,
+    buf: BytesMut,
+    version: ProtocolVersion,
+}
+
+impl MqttTestClient {
+    async fn connect(addr: SocketAddr, connect: ConnectPacket) -> (Self, ConnAckPacket) {
+        let version = connect.version;
+        let mut client = Self {
+            stream: TcpStream::connect(addr).await.unwrap(),
+            buf: BytesMut::with_capacity(4096),
+            version,
+        };
+        client.send(&MqttPacket::Connect(Box::new(connect))).await;
+        let ack = match client.recv().await {
+            MqttPacket::ConnAck(a) => a,
+            other => panic!("expected CONNACK, got {other:?}"),
+        };
+        (client, ack)
+    }
+
+    async fn send(&mut self, packet: &MqttPacket) {
+        timeout(
+            IO_TIMEOUT,
+            write_packet(&mut self.stream, packet, self.version),
+        )
+        .await
+        .expect("write timed out")
+        .expect("write failed");
+    }
+
+    async fn recv(&mut self) -> MqttPacket {
+        timeout(
+            IO_TIMEOUT,
+            read_packet_buffered(&mut self.stream, &mut self.buf, self.version),
+        )
+        .await
+        .expect("read timed out")
+        .expect("read failed")
+        .expect("unexpected EOF")
+    }
+
+    async fn try_recv_within(&mut self, wait: Duration) -> Option<MqttPacket> {
+        match timeout(
+            wait,
+            read_packet_buffered(&mut self.stream, &mut self.buf, self.version),
+        )
+        .await
+        {
+            Ok(Ok(pkt)) => pkt,
+            Ok(Err(e)) => panic!("unexpected decode error: {e}"),
+            Err(_) => None,
+        }
+    }
+}
+
+fn connect_pkt(version: ProtocolVersion, client_id: &str, clean_session: bool) -> ConnectPacket {
+    ConnectPacket {
+        version,
+        clean_session,
+        keep_alive: 60,
+        client_id: client_id.into(),
+        will: None,
+        username: Some("guest".into()),
+        password: Some(Bytes::from_static(b"guest")),
+        properties: MqttProperties::default(),
+    }
+}
+
+#[tokio::test]
+async fn mqtt_311_live_tcp_full_qos0_qos1_qos2_ping_unsub_disconnect() {
+    let env = TestMqttEnv::start().await;
+    let v = ProtocolVersion::V311;
+
+    let (mut sub_client, ack) =
+        MqttTestClient::connect(env.addr, connect_pkt(v, "sub-v311", true)).await;
+    assert!(!ack.session_present);
+    assert_eq!(ack.code, connack_v3::ACCEPTED);
+
+    let (mut pub_client, ack) =
+        MqttTestClient::connect(env.addr, connect_pkt(v, "pub-v311", true)).await;
+    assert_eq!(ack.code, connack_v3::ACCEPTED);
+
+    // SUBSCRIBE to sensors/+/temp (QoS 1) and alerts/# (QoS 2)
+    sub_client
+        .send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![
+                SubscribeFilter::simple("sensors/+/temp", QoS::AtLeastOnce),
+                SubscribeFilter::simple("alerts/#", QoS::ExactlyOnce),
+            ],
+        }))
+        .await;
+    assert_eq!(
+        sub_client.recv().await,
+        MqttPacket::SubAck(SubAckPacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            return_codes: vec![1, 2],
+        })
+    );
+
+    // 1) QoS 0 publish -> delivered at QoS 0 (min(0, 1) == 0) and auto-acked in broker.
+    pub_client
+        .send(&MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtMostOnce,
+            retain: false,
+            topic: "sensors/room1/temp".into(),
+            packet_id: None,
+            properties: MqttProperties::default(),
+            payload: Bytes::from_static(b"21.5"),
+        }))
+        .await;
+
+    let delivered0 = match sub_client.recv().await {
+        MqttPacket::Publish(p) => p,
+        other => panic!("expected QoS 0 PUBLISH, got {other:?}"),
+    };
+    assert_eq!(delivered0.topic, "sensors/room1/temp");
+    assert_eq!(delivered0.qos, QoS::AtMostOnce);
+    assert_eq!(delivered0.packet_id, None);
+    assert_eq!(delivered0.payload, Bytes::from_static(b"21.5"));
+
+    // 2) QoS 1 publish -> PUBACK on publisher + QoS 1 delivery on subscriber -> subscriber PUBACK -> broker acked.
+    pub_client
+        .send(&MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            topic: "sensors/room2/temp".into(),
+            packet_id: Some(10),
+            properties: MqttProperties::default(),
+            payload: Bytes::from_static(b"24.0"),
+        }))
+        .await;
+    assert_eq!(
+        pub_client.recv().await,
+        MqttPacket::PubAck(PubAckLike::success(10))
+    );
+
+    let delivered1 = match sub_client.recv().await {
+        MqttPacket::Publish(p) => p,
+        other => panic!("expected QoS 1 PUBLISH, got {other:?}"),
+    };
+    assert_eq!(delivered1.topic, "sensors/room2/temp");
+    assert_eq!(delivered1.qos, QoS::AtLeastOnce);
+    let sub_pid1 = delivered1.packet_id.expect("QoS 1 requires packet_id");
+    assert_eq!(delivered1.payload, Bytes::from_static(b"24.0"));
+    sub_client
+        .send(&MqttPacket::PubAck(PubAckLike::success(sub_pid1)))
+        .await;
+
+    // 3) QoS 2 publish with duplicate retransmission -> PUBREC -> PUBREL -> PUBCOMP (deduplicated!)
+    //    Subscriber completes full 4-way QoS 2 handshake (PUBLISH -> PUBREC -> PUBREL -> PUBCOMP).
+    let qos2_pkt = PublishPacket {
+        dup: false,
+        qos: QoS::ExactlyOnce,
+        retain: false,
+        topic: "alerts/cpu/high".into(),
+        packet_id: Some(20),
+        properties: MqttProperties::default(),
+        payload: Bytes::from_static(b"99%"),
+    };
+    pub_client
+        .send(&MqttPacket::Publish(qos2_pkt.clone()))
+        .await;
+    assert_eq!(
+        pub_client.recv().await,
+        MqttPacket::PubRec(PubAckLike::success(20))
+    );
+
+    // Retransmit duplicate PUBLISH with dup=true before PUBREL: must NOT double-publish!
+    let mut dup_pkt = qos2_pkt;
+    dup_pkt.dup = true;
+    pub_client.send(&MqttPacket::Publish(dup_pkt)).await;
+    assert_eq!(
+        pub_client.recv().await,
+        MqttPacket::PubRec(PubAckLike::success(20))
+    );
+
+    // Verify subscriber has NOT received anything before PUBREL!
+    assert!(
+        sub_client
+            .try_recv_within(Duration::from_millis(80))
+            .await
+            .is_none()
+    );
+
+    // Now send PUBREL -> server publishes ONCE and replies PUBCOMP.
+    pub_client
+        .send(&MqttPacket::PubRel(PubAckLike::success(20)))
+        .await;
+    assert_eq!(
+        pub_client.recv().await,
+        MqttPacket::PubComp(PubAckLike::success(20))
+    );
+
+    // Subscriber receives QoS 2 PUBLISH and runs full 4-way handshake.
+    let delivered2 = match sub_client.recv().await {
+        MqttPacket::Publish(p) => p,
+        other => panic!("expected QoS 2 PUBLISH, got {other:?}"),
+    };
+    assert_eq!(delivered2.topic, "alerts/cpu/high");
+    assert_eq!(delivered2.qos, QoS::ExactlyOnce);
+    let sub_pid2 = delivered2.packet_id.expect("QoS 2 requires packet_id");
+    assert_eq!(delivered2.payload, Bytes::from_static(b"99%"));
+
+    sub_client
+        .send(&MqttPacket::PubRec(PubAckLike::success(sub_pid2)))
+        .await;
+    assert_eq!(
+        sub_client.recv().await,
+        MqttPacket::PubRel(PubAckLike::success(sub_pid2))
+    );
+    sub_client
+        .send(&MqttPacket::PubComp(PubAckLike::success(sub_pid2)))
+        .await;
+
+    // Ensure no duplicate delivery occurred!
+    assert!(
+        sub_client
+            .try_recv_within(Duration::from_millis(100))
+            .await
+            .is_none()
+    );
+
+    // 4) PINGREQ -> PINGRESP
+    sub_client.send(&MqttPacket::PingReq).await;
+    assert_eq!(sub_client.recv().await, MqttPacket::PingResp);
+
+    // Check broker queue stats: all messages acked!
+    let qname = mqtt_queue_name("sub-v311", 1);
+    let stats = env.broker.get_queue_stats("/", &qname).unwrap();
+    assert_eq!(stats.messages_ready, 0);
+    assert_eq!(stats.messages_unacknowledged, 0);
+
+    // 5) UNSUBSCRIBE -> UNSUBACK, subsequent publish is NOT delivered
+    sub_client
+        .send(&MqttPacket::Unsubscribe(UnsubscribePacket {
+            packet_id: 30,
+            properties: MqttProperties::default(),
+            filters: vec!["alerts/#".into()],
+        }))
+        .await;
+    assert_eq!(
+        sub_client.recv().await,
+        MqttPacket::UnsubAck(UnsubAckPacket {
+            packet_id: 30,
+            properties: MqttProperties::default(),
+            reason_codes: Vec::new(),
+        })
+    );
+
+    pub_client
+        .send(&MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtMostOnce,
+            retain: false,
+            topic: "alerts/disk".into(),
+            packet_id: None,
+            properties: MqttProperties::default(),
+            payload: Bytes::from_static(b"full"),
+        }))
+        .await;
+    assert!(
+        sub_client
+            .try_recv_within(Duration::from_millis(100))
+            .await
+            .is_none()
+    );
+
+    // 6) Graceful DISCONNECT deletes clean_session queue
+    sub_client
+        .send(&MqttPacket::Disconnect(DisconnectPacket::default()))
+        .await;
+    pub_client
+        .send(&MqttPacket::Disconnect(DisconnectPacket::default()))
+        .await;
+    drop(sub_client);
+    drop(pub_client);
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(env.broker.get_queue_stats("/", &qname).is_none());
+
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn mqtt_50_live_tcp_handshake_properties_and_pubsub_roundtrip() {
+    let env = TestMqttEnv::start().await;
+    let v = ProtocolVersion::V5;
+
+    // Verify raw wire bytes of MQTT 5.0 CONNACK include properties length byte 0x00!
+    let mut raw_stream = TcpStream::connect(env.addr).await.unwrap();
+    let mut conn_pkt = connect_pkt(v, "v5-sub", true);
+    conn_pkt.properties.receive_maximum = Some(64);
+    conn_pkt
+        .properties
+        .user_properties
+        .push(("sdk".into(), "rustmq-test".into()));
+    let conn_bytes = encode_packet_to_bytes(&MqttPacket::Connect(Box::new(conn_pkt)), v).unwrap();
+    raw_stream.write_all(&conn_bytes).await.unwrap();
+    raw_stream.flush().await.unwrap();
+
+    let mut connack_raw = [0u8; 5];
+    timeout(IO_TIMEOUT, raw_stream.read_exact(&mut connack_raw))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(connack_raw, [0x20, 0x03, 0x00, 0x00, 0x00]);
+
+    let mut sub_client = MqttTestClient {
+        stream: raw_stream,
+        buf: BytesMut::with_capacity(4096),
+        version: v,
+    };
+
+    // Test MQTT 5.0 AssignedClientIdentifier when client sends empty client_id.
+    let (mut pub_client, pub_ack) =
+        MqttTestClient::connect(env.addr, connect_pkt(v, "", true)).await;
+    assert_eq!(pub_ack.code, reason_v5::SUCCESS);
+    assert!(
+        pub_ack
+            .properties
+            .assigned_client_identifier
+            .as_deref()
+            .is_some_and(|s| s.starts_with("mqtt-client-"))
+    );
+
+    // Subscribe with MQTT 5.0 Subscription Identifier = 77
+    sub_client
+        .send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties {
+                subscription_identifiers: vec![77],
+                ..Default::default()
+            },
+            filters: vec![SubscribeFilter {
+                topic_filter: "telemetry/+/metrics".into(),
+                qos: QoS::AtLeastOnce,
+                no_local: false,
+                retain_as_published: true,
+                retain_handling: 0,
+            }],
+        }))
+        .await;
+    assert_eq!(
+        sub_client.recv().await,
+        MqttPacket::SubAck(SubAckPacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            return_codes: vec![1],
+        })
+    );
+
+    // Publish with MQTT 5.0 properties
+    let mut pub_props = MqttProperties {
+        payload_format_indicator: Some(1),
+        content_type: Some("application/json".into()),
+        response_topic: Some("telemetry/reply".into()),
+        correlation_data: Some(Bytes::from_static(b"req-501")),
+        ..Default::default()
+    };
+    pub_props
+        .user_properties
+        .push(("region".into(), "us-east".into()));
+
+    pub_client
+        .send(&MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            topic: "telemetry/node1/metrics".into(),
+            packet_id: Some(5),
+            properties: pub_props,
+            payload: Bytes::from_static(br#"{"cpu":42}"#),
+        }))
+        .await;
+    assert_eq!(
+        pub_client.recv().await,
+        MqttPacket::PubAck(PubAckLike::success(5))
+    );
+
+    let delivered = match sub_client.recv().await {
+        MqttPacket::Publish(p) => p,
+        other => panic!("expected v5 PUBLISH, got {other:?}"),
+    };
+    assert_eq!(delivered.topic, "telemetry/node1/metrics");
+    assert_eq!(delivered.qos, QoS::AtLeastOnce);
+    assert_eq!(delivered.payload, Bytes::from_static(br#"{"cpu":42}"#));
+    assert_eq!(delivered.properties.payload_format_indicator, Some(1));
+    assert_eq!(
+        delivered.properties.content_type.as_deref(),
+        Some("application/json")
+    );
+    assert_eq!(
+        delivered.properties.response_topic.as_deref(),
+        Some("telemetry/reply")
+    );
+    assert_eq!(
+        delivered.properties.correlation_data,
+        Some(Bytes::from_static(b"req-501"))
+    );
+    assert_eq!(delivered.properties.subscription_identifiers, vec![77]);
+    assert_eq!(
+        delivered.properties.user_properties,
+        vec![("region".into(), "us-east".into())]
+    );
+    sub_client
+        .send(&MqttPacket::PubAck(PubAckLike::success(
+            delivered.packet_id.unwrap(),
+        )))
+        .await;
+
+    // MQTT 5.0 UNSUBSCRIBE returns reason codes (0x00 for existing, 0x11 for non-existent)
+    sub_client
+        .send(&MqttPacket::Unsubscribe(UnsubscribePacket {
+            packet_id: 2,
+            properties: MqttProperties::default(),
+            filters: vec![
+                "telemetry/+/metrics".into(),
+                "nonexistent/filter".into(),
+            ],
+        }))
+        .await;
+    assert_eq!(
+        sub_client.recv().await,
+        MqttPacket::UnsubAck(UnsubAckPacket {
+            packet_id: 2,
+            properties: MqttProperties::default(),
+            reason_codes: vec![reason_v5::SUCCESS, reason_v5::NO_SUBSCRIPTION_EXISTED],
+        })
+    );
+
+    sub_client
+        .send(&MqttPacket::Disconnect(DisconnectPacket::default()))
+        .await;
+    pub_client
+        .send(&MqttPacket::Disconnect(DisconnectPacket::default()))
+        .await;
+
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn retained_messages_immediate_delivery_and_clear_on_empty_payload() {
+    let env = TestMqttEnv::start().await;
+    let v = ProtocolVersion::V311;
+
+    let (mut publisher, _) =
+        MqttTestClient::connect(env.addr, connect_pkt(v, "ret-pub", true)).await;
+
+    // Publish two retained messages
+    publisher
+        .send(&MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtLeastOnce,
+            retain: true,
+            topic: "home/living/temp".into(),
+            packet_id: Some(1),
+            properties: MqttProperties::default(),
+            payload: Bytes::from_static(b"23.4"),
+        }))
+        .await;
+    assert_eq!(
+        publisher.recv().await,
+        MqttPacket::PubAck(PubAckLike::success(1))
+    );
+
+    publisher
+        .send(&MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtMostOnce,
+            retain: true,
+            topic: "home/kitchen/status".into(),
+            packet_id: None,
+            properties: MqttProperties::default(),
+            payload: Bytes::from_static(b"ok"),
+        }))
+        .await;
+
+    // Ensure QoS 0 retained publish is processed before subscriber connects
+    publisher.send(&MqttPacket::PingReq).await;
+    assert_eq!(publisher.recv().await, MqttPacket::PingResp);
+
+    // Late subscriber connects and subscribes to home/+/temp -> immediately receives retained message!
+    let (mut sub1, _) = MqttTestClient::connect(env.addr, connect_pkt(v, "ret-sub1", true)).await;
+    sub1.send(&MqttPacket::Subscribe(SubscribePacket {
+        packet_id: 1,
+        properties: MqttProperties::default(),
+        filters: vec![SubscribeFilter::simple("home/+/temp", QoS::AtLeastOnce)],
+    }))
+    .await;
+    assert_eq!(
+        sub1.recv().await,
+        MqttPacket::SubAck(SubAckPacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            return_codes: vec![1],
+        })
+    );
+
+    let retained = match sub1.recv().await {
+        MqttPacket::Publish(p) => p,
+        other => panic!("expected retained PUBLISH, got {other:?}"),
+    };
+    assert!(retained.retain);
+    assert_eq!(retained.topic, "home/living/temp");
+    assert_eq!(retained.qos, QoS::AtLeastOnce);
+    assert_eq!(retained.payload, Bytes::from_static(b"23.4"));
+    sub1.send(&MqttPacket::PubAck(PubAckLike::success(
+        retained.packet_id.unwrap(),
+    )))
+    .await;
+
+    // Clear home/living/temp with an empty retained payload
+    publisher
+        .send(&MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtLeastOnce,
+            retain: true,
+            topic: "home/living/temp".into(),
+            packet_id: Some(2),
+            properties: MqttProperties::default(),
+            payload: Bytes::new(),
+        }))
+        .await;
+    assert_eq!(
+        publisher.recv().await,
+        MqttPacket::PubAck(PubAckLike::success(2))
+    );
+
+    // New subscriber to home/# must ONLY receive home/kitchen/status (NOT cleared home/living/temp)
+    let (mut sub2, _) = MqttTestClient::connect(env.addr, connect_pkt(v, "ret-sub2", true)).await;
+    sub2.send(&MqttPacket::Subscribe(SubscribePacket {
+        packet_id: 1,
+        properties: MqttProperties::default(),
+        filters: vec![SubscribeFilter::simple("home/#", QoS::AtLeastOnce)],
+    }))
+    .await;
+    let _ = sub2.recv().await; // SUBACK
+
+    let only_retained = match sub2.recv().await {
+        MqttPacket::Publish(p) => p,
+        other => panic!("expected kitchen retained PUBLISH, got {other:?}"),
+    };
+    assert!(only_retained.retain);
+    assert_eq!(only_retained.topic, "home/kitchen/status");
+    assert_eq!(only_retained.qos, QoS::AtMostOnce); // min(pub=0, sub=1) == 0
+    assert_eq!(only_retained.payload, Bytes::from_static(b"ok"));
+
+    assert!(
+        sub2.try_recv_within(Duration::from_millis(120))
+            .await
+            .is_none()
+    );
+
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn last_will_published_on_abnormal_drop_and_suppressed_on_graceful_disconnect() {
+    let env = TestMqttEnv::start().await;
+    let v = ProtocolVersion::V311;
+
+    let (mut observer, _) =
+        MqttTestClient::connect(env.addr, connect_pkt(v, "lwt-observer", true)).await;
+    observer
+        .send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple("devices/+/status", QoS::AtLeastOnce)],
+        }))
+        .await;
+    let _ = observer.recv().await; // SUBACK
+
+    // Client A connects with retained LWT and abruptly drops TCP without sending DISCONNECT!
+    let mut crash_conn = connect_pkt(v, "device-crash", true);
+    crash_conn.will = Some(LastWill {
+        topic: "devices/crash/status".into(),
+        payload: Bytes::from_static(b"offline-unexpected"),
+        qos: QoS::AtLeastOnce,
+        retain: true,
+        properties: MqttProperties::default(),
+    });
+    let (crash_client, ack) = MqttTestClient::connect(env.addr, crash_conn).await;
+    assert_eq!(ack.code, connack_v3::ACCEPTED);
+    drop(crash_client);
+
+    // Observer automatically receives the Will message!
+    let will_delivery = match observer.recv().await {
+        MqttPacket::Publish(p) => p,
+        other => panic!("expected LWT PUBLISH, got {other:?}"),
+    };
+    assert_eq!(will_delivery.topic, "devices/crash/status");
+    assert_eq!(will_delivery.payload, Bytes::from_static(b"offline-unexpected"));
+    assert_eq!(will_delivery.qos, QoS::AtLeastOnce);
+    observer
+        .send(&MqttPacket::PubAck(PubAckLike::success(
+            will_delivery.packet_id.unwrap(),
+        )))
+        .await;
+
+    // Verify will_retain=true stored the Will in the retained store for later subscribers!
+    let (mut late_sub, _) =
+        MqttTestClient::connect(env.addr, connect_pkt(v, "lwt-late", true)).await;
+    late_sub
+        .send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple(
+                "devices/crash/status",
+                QoS::AtLeastOnce,
+            )],
+        }))
+        .await;
+    let _ = late_sub.recv().await; // SUBACK
+    let retained_will = match late_sub.recv().await {
+        MqttPacket::Publish(p) => p,
+        other => panic!("expected retained Will PUBLISH, got {other:?}"),
+    };
+    assert!(retained_will.retain);
+    assert_eq!(retained_will.payload, Bytes::from_static(b"offline-unexpected"));
+
+    // Client B connects with LWT, sends graceful DISCONNECT -> Will MUST be suppressed!
+    let mut clean_conn = connect_pkt(v, "device-clean", true);
+    clean_conn.will = Some(LastWill {
+        topic: "devices/clean/status".into(),
+        payload: Bytes::from_static(b"must-not-publish"),
+        qos: QoS::AtLeastOnce,
+        retain: false,
+        properties: MqttProperties::default(),
+    });
+    let (mut clean_client, ack) = MqttTestClient::connect(env.addr, clean_conn).await;
+    assert_eq!(ack.code, connack_v3::ACCEPTED);
+    clean_client
+        .send(&MqttPacket::Disconnect(DisconnectPacket::default()))
+        .await;
+    drop(clean_client);
+
+    assert!(
+        observer
+            .try_recv_within(Duration::from_millis(150))
+            .await
+            .is_none()
+    );
+
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn cross_protocol_mqtt_and_amqp_interop_via_amq_topic() {
+    let env = TestMqttEnv::start().await;
+
+    // 1) Set up an AMQP consumer bound to `amq.topic` with routing key `orders.*`
+    let amqp_conn_id = env.broker.register_connection(ConnectionRegistration {
+        vhost: "/".into(),
+        user: "guest".into(),
+        peer_host: "127.0.0.1".into(),
+        peer_port: 56720,
+        client_properties: FieldTable::new(),
+        frame_max: 131_072,
+        heartbeat: 60,
+    });
+    let (amqp_tx, mut amqp_rx) = mpsc::unbounded_channel();
+    env.broker.open_channel(amqp_conn_id, 1, amqp_tx).unwrap();
+    env.broker
+        .declare_queue(
+            Some(amqp_conn_id),
+            Some("guest"),
+            "/",
+            "amqp-orders-q",
+            QueueDeclareOptions::default(),
+        )
+        .unwrap();
+    env.broker
+        .bind_queue(
+            Some(amqp_conn_id),
+            Some("guest"),
+            "/",
+            "amqp-orders-q",
+            MQTT_EXCHANGE,
+            "orders.*",
+            FieldTable::new(),
+        )
+        .unwrap();
+    env.broker
+        .basic_consume(
+            amqp_conn_id,
+            1,
+            ConsumeOptions {
+                queue: "amqp-orders-q".into(),
+                consumer_tag: "amqp-ctag".into(),
+                no_local: false,
+                no_ack: true,
+                exclusive: false,
+                arguments: FieldTable::new(),
+            },
+        )
+        .unwrap();
+
+    // 2) MQTT client publishes to `orders/created` -> AMQP consumer receives exact message!
+    let (mut mqtt_client, _) = MqttTestClient::connect(
+        env.addr,
+        connect_pkt(ProtocolVersion::V311, "xproto-mqtt", true),
+    )
+    .await;
+
+    mqtt_client
+        .send(&MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            topic: "orders/created".into(),
+            packet_id: Some(1),
+            properties: MqttProperties::default(),
+            payload: Bytes::from_static(b"order-1001"),
+        }))
+        .await;
+    assert_eq!(
+        mqtt_client.recv().await,
+        MqttPacket::PubAck(PubAckLike::success(1))
+    );
+
+    let (_ch, amqp_ev) = timeout(IO_TIMEOUT, amqp_rx.recv())
+        .await
+        .expect("AMQP consumer timed out")
+        .expect("AMQP channel closed");
+    match amqp_ev {
+        ChannelEvent::Deliver(msg) => {
+            assert_eq!(msg.exchange, MQTT_EXCHANGE);
+            assert_eq!(msg.routing_key, "orders.created");
+            assert_eq!(msg.body, Bytes::from_static(b"order-1001"));
+        }
+        other => panic!("expected AMQP Deliver, got {other:?}"),
+    }
+
+    // 3) Reverse direction: AMQP publishes to `amq.topic` with `notifications.billing.email`
+    //    -> MQTT client subscribed to `notifications/+/email` receives it!
+    mqtt_client
+        .send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 2,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple(
+                "notifications/+/email",
+                QoS::AtLeastOnce,
+            )],
+        }))
+        .await;
+    let _ = mqtt_client.recv().await; // SUBACK
+
+    env.broker
+        .basic_publish(
+            amqp_conn_id,
+            1,
+            PublishRequest {
+                exchange: MQTT_EXCHANGE.into(),
+                routing_key: "notifications.billing.email".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"invoice-ready"),
+            },
+        )
+        .await
+        .unwrap();
+
+    let delivered = match mqtt_client.recv().await {
+        MqttPacket::Publish(p) => p,
+        other => panic!("expected MQTT PUBLISH from AMQP, got {other:?}"),
+    };
+    assert_eq!(delivered.topic, "notifications/billing/email");
+    assert_eq!(delivered.qos, QoS::AtLeastOnce);
+    assert_eq!(delivered.payload, Bytes::from_static(b"invoice-ready"));
+
+    env.broker.close_connection(amqp_conn_id);
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn persistent_session_retains_offline_qos1_messages_and_delivers_on_reconnect() {
+    let env = TestMqttEnv::start().await;
+    let v = ProtocolVersion::V311;
+
+    // 1) Connect with clean_session = false and subscribe at QoS 1
+    let (mut durable, ack) =
+        MqttTestClient::connect(env.addr, connect_pkt(v, "durable-01", false)).await;
+    assert!(!ack.session_present);
+    assert_eq!(ack.code, connack_v3::ACCEPTED);
+
+    durable
+        .send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple("commands/#", QoS::AtLeastOnce)],
+        }))
+        .await;
+    let _ = durable.recv().await; // SUBACK
+
+    let qname = mqtt_queue_name("durable-01", 1);
+    let qstats = env.broker.get_queue_stats("/", &qname).unwrap();
+    assert!(qstats.meta.durable);
+    assert!(!qstats.meta.auto_delete);
+
+    // 2) Disconnect durable client gracefully
+    durable
+        .send(&MqttPacket::Disconnect(DisconnectPacket::default()))
+        .await;
+    drop(durable);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 3) Another client publishes two QoS 1 messages while durable-01 is offline
+    let (mut sender, _) = MqttTestClient::connect(env.addr, connect_pkt(v, "cmd-pub", true)).await;
+    for (pid, topic, payload) in [
+        (1u16, "commands/reboot", &b"now"[..]),
+        (2u16, "commands/sync", &b"full"[..]),
+    ] {
+        sender
+            .send(&MqttPacket::Publish(PublishPacket {
+                dup: false,
+                qos: QoS::AtLeastOnce,
+                retain: false,
+                topic: topic.into(),
+                packet_id: Some(pid),
+                properties: MqttProperties::default(),
+                payload: Bytes::copy_from_slice(payload),
+            }))
+            .await;
+        assert_eq!(
+            sender.recv().await,
+            MqttPacket::PubAck(PubAckLike::success(pid))
+        );
+    }
+
+    let offline_stats = env.broker.get_queue_stats("/", &qname).unwrap();
+    assert_eq!(offline_stats.messages_ready, 2);
+
+    // 4) Reconnect with clean_session = false -> session_present = true and receives both queued messages!
+    let (mut durable_reconn, ack2) =
+        MqttTestClient::connect(env.addr, connect_pkt(v, "durable-01", false)).await;
+    assert!(ack2.session_present);
+    assert_eq!(ack2.code, connack_v3::ACCEPTED);
+
+    let mut received = Vec::new();
+    for _ in 0..2 {
+        let p = match durable_reconn.recv().await {
+            MqttPacket::Publish(p) => p,
+            other => panic!("expected queued PUBLISH, got {other:?}"),
+        };
+        assert_eq!(p.qos, QoS::AtLeastOnce);
+        let pid = p.packet_id.unwrap();
+        received.push((p.topic, p.payload));
+        durable_reconn
+            .send(&MqttPacket::PubAck(PubAckLike::success(pid)))
+            .await;
+    }
+    assert_eq!(
+        received,
+        vec![
+            ("commands/reboot".into(), Bytes::from_static(b"now")),
+            ("commands/sync".into(), Bytes::from_static(b"full")),
+        ]
+    );
+
+    durable_reconn.send(&MqttPacket::PingReq).await;
+    assert_eq!(durable_reconn.recv().await, MqttPacket::PingResp);
+
+    let after_stats = env.broker.get_queue_stats("/", &qname).unwrap();
+    assert_eq!(after_stats.messages_ready, 0);
+    assert_eq!(after_stats.messages_unacknowledged, 0);
+
+    durable_reconn
+        .send(&MqttPacket::Disconnect(DisconnectPacket::default()))
+        .await;
+    drop(durable_reconn);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 5) Reconnect with clean_session = true -> discards persistent session & deletes queue
+    let (mut clean_reconn, ack3) =
+        MqttTestClient::connect(env.addr, connect_pkt(v, "durable-01", true)).await;
+    assert!(!ack3.session_present);
+    assert_eq!(ack3.code, connack_v3::ACCEPTED);
+    assert!(env.broker.get_queue_stats("/", &qname).is_none());
+    clean_reconn
+        .send(&MqttPacket::Disconnect(DisconnectPacket::default()))
+        .await;
+
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn vhost_username_auth_and_error_return_codes() {
+    let env = TestMqttEnv::start().await;
+
+    // Provision vhost "iot" and user "alice" authorized ONLY on "iot"
+    env.broker
+        .put_vhost(VHostMeta {
+            name: "iot".into(),
+            description: "IoT vhost".into(),
+            tags: Vec::new(),
+            default_queue_type: "classic".into(),
+            tracing: false,
+        })
+        .unwrap();
+    env.broker
+        .put_user("alice", Some("s3cr3t"), None, Vec::new())
+        .unwrap();
+    env.broker
+        .set_permission(PermissionMeta {
+            user: "alice".into(),
+            vhost: "iot".into(),
+            configure: ".*".into(),
+            write: ".*".into(),
+            read: ".*".into(),
+        })
+        .unwrap();
+
+    // 1) Wrong password -> BAD_USERNAME_OR_PASSWORD (v3.1.1: 0x04, v5.0: 0x86)
+    let mut bad_pass = connect_pkt(ProtocolVersion::V311, "auth-1", true);
+    bad_pass.username = Some("iot:alice".into());
+    bad_pass.password = Some(Bytes::from_static(b"wrong"));
+    let (_, ack) = MqttTestClient::connect(env.addr, bad_pass).await;
+    assert_eq!(ack.code, connack_v3::BAD_USERNAME_OR_PASSWORD);
+
+    let mut bad_pass_v5 = connect_pkt(ProtocolVersion::V5, "auth-2", true);
+    bad_pass_v5.username = Some("iot:alice".into());
+    bad_pass_v5.password = Some(Bytes::from_static(b"wrong"));
+    let (_, ack) = MqttTestClient::connect(env.addr, bad_pass_v5).await;
+    assert_eq!(ack.code, reason_v5::BAD_USER_NAME_OR_PASSWORD);
+
+    // 2) Valid user without vhost prefix (defaults to "/") -> NOT_AUTHORIZED (0x05 / 0x87)
+    let mut no_vhost_access = connect_pkt(ProtocolVersion::V311, "auth-3", true);
+    no_vhost_access.username = Some("alice".into());
+    no_vhost_access.password = Some(Bytes::from_static(b"s3cr3t"));
+    let (_, ack) = MqttTestClient::connect(env.addr, no_vhost_access).await;
+    assert_eq!(ack.code, connack_v3::NOT_AUTHORIZED);
+
+    // 3) Valid "iot:alice" -> ACCEPTED and isolated inside vhost "iot"
+    let mut ok_iot = connect_pkt(ProtocolVersion::V311, "iot-sub", true);
+    ok_iot.username = Some("iot:alice".into());
+    ok_iot.password = Some(Bytes::from_static(b"s3cr3t"));
+    let (mut iot_sub, ack) = MqttTestClient::connect(env.addr, ok_iot).await;
+    assert_eq!(ack.code, connack_v3::ACCEPTED);
+
+    iot_sub
+        .send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple("factory/line1", QoS::AtLeastOnce)],
+        }))
+        .await;
+    let _ = iot_sub.recv().await; // SUBACK
+
+    // Verify queue was created in vhost "iot" and NOT in "/"
+    let qname = mqtt_queue_name("iot-sub", 1);
+    assert!(env.broker.get_queue_stats("iot", &qname).is_some());
+    assert!(env.broker.get_queue_stats("/", &qname).is_none());
+
+    // 4) Unsupported protocol version (level 6) -> CONNACK 0x84
+    let mut raw = TcpStream::connect(env.addr).await.unwrap();
+    // CONNECT header: type=1, rem_len=12, "MQTT", level=6, flags=0x02, keep_alive=60, client_id=""
+    let bad_proto: &[u8] = &[
+        0x10, 0x0C, 0x00, 0x04, b'M', b'Q', b'T', b'T', 0x06, 0x02, 0x00, 0x3C, 0x00, 0x00,
+    ];
+    raw.write_all(bad_proto).await.unwrap();
+    raw.flush().await.unwrap();
+    let mut resp = [0u8; 5];
+    timeout(IO_TIMEOUT, raw.read_exact(&mut resp))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        resp,
+        [0x20, 0x03, 0x00, reason_v5::UNSUPPORTED_PROTOCOL_VERSION, 0x00]
+    );
+
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn keep_alive_watchdog_disconnects_idle_client_and_publishes_will() {
+    let env = TestMqttEnv::start().await;
+    let v = ProtocolVersion::V311;
+
+    let (mut observer, _) =
+        MqttTestClient::connect(env.addr, connect_pkt(v, "ka-observer", true)).await;
+    observer
+        .send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple("watchdog/status", QoS::AtLeastOnce)],
+        }))
+        .await;
+    let _ = observer.recv().await; // SUBACK
+
+    // Client connects with keep_alive = 1s (watchdog = 1.5s) and Will message, then goes silent.
+    let mut idle_conn = connect_pkt(v, "ka-idle", true);
+    idle_conn.keep_alive = 1;
+    idle_conn.will = Some(LastWill {
+        topic: "watchdog/status".into(),
+        payload: Bytes::from_static(b"keepalive-expired"),
+        qos: QoS::AtLeastOnce,
+        retain: false,
+        properties: MqttProperties::default(),
+    });
+    let (mut idle_client, ack) = MqttTestClient::connect(env.addr, idle_conn).await;
+    assert_eq!(ack.code, connack_v3::ACCEPTED);
+
+    // Observer should receive the Will message shortly after 1.5s!
+    let will_pkt = match observer.recv().await {
+        MqttPacket::Publish(p) => p,
+        other => panic!("expected watchdog Will PUBLISH, got {other:?}"),
+    };
+    assert_eq!(will_pkt.topic, "watchdog/status");
+    assert_eq!(will_pkt.payload, Bytes::from_static(b"keepalive-expired"));
+
+    // Idle client should observe clean EOF from the server closing the connection.
+    let eof_check = timeout(
+        Duration::from_secs(2),
+        read_packet_buffered(&mut idle_client.stream, &mut idle_client.buf, v),
+    )
+    .await
+    .expect("idle client did not observe disconnect in time")
+    .expect("read error");
+    assert!(eof_check.is_none());
+
+    env.shutdown().await;
+}

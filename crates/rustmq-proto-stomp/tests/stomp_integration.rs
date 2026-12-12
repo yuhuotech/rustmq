@@ -1,0 +1,1254 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use rustmq_common::ByteSize;
+use rustmq_config::RustMqConfig;
+use rustmq_core_rmq::{
+    BasicProperties, ConnectionRegistration, ExchangeDeclareOptions, FieldTable, FieldValue,
+    PublishRequest, QueueDeclareOptions, RabbitMqBroker,
+};
+use rustmq_proto_stomp::{
+    STOMP_SERVER_HEADER, StompCommand, StompFrame, StompPacket, StompVersion,
+    parse_frame_with_version, serialize_frame, start_stomp_server,
+};
+use rustmq_storage::StorageHub;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
+
+struct TestHarness {
+    addr: SocketAddr,
+    broker: Arc<RabbitMqBroker>,
+    _storage: Arc<StorageHub>,
+    _dir: TempDir,
+    shutdown_tx: watch::Sender<bool>,
+    server_task: tokio::task::JoinHandle<()>,
+}
+
+impl TestHarness {
+    async fn start() -> Self {
+        let dir = TempDir::new().expect("tempdir");
+        let mut cfg = RustMqConfig::default();
+        cfg.node.data_dir = dir.path().to_path_buf();
+        cfg.storage.segment_size = ByteSize(1024 * 1024);
+        cfg.storage.group_commit_max_batch_bytes = ByteSize(256 * 1024);
+        cfg.rocketmq.enabled = false;
+        cfg.rabbitmq.amqp_listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.rabbitmq.management_listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.rabbitmq.heartbeat_secs = 0;
+        cfg.observability.admin_listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.validate().unwrap();
+
+        let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+        let broker = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let broker_ref = Arc::clone(&broker);
+        let server_task = tokio::spawn(async move {
+            start_stomp_server(listener, broker_ref, shutdown_rx)
+                .await
+                .unwrap();
+        });
+
+        Self {
+            addr,
+            broker,
+            _storage: storage,
+            _dir: dir,
+            shutdown_tx,
+            server_task,
+        }
+    }
+
+    async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.server_task).await;
+        let _ = self.broker.shutdown().await;
+    }
+}
+
+struct StompTestClient {
+    stream: TcpStream,
+    buf: BytesMut,
+    version: StompVersion,
+}
+
+impl StompTestClient {
+    async fn connect_raw(addr: SocketAddr) -> Self {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        stream.set_nodelay(true).unwrap();
+        Self {
+            stream,
+            buf: BytesMut::with_capacity(4096),
+            version: StompVersion::V1_2,
+        }
+    }
+
+    async fn connect_v12(addr: SocketAddr) -> (Self, StompFrame) {
+        let mut client = Self::connect_raw(addr).await;
+        let connect = StompFrame::new(StompCommand::Connect)
+            .with_header("accept-version", "1.0,1.1,1.2")
+            .with_header("host", "/")
+            .with_header("login", "guest")
+            .with_header("passcode", "guest")
+            .with_header("heart-beat", "0,0");
+        client.send_frame(&connect).await;
+        let connected = client.read_frame().await;
+        assert_eq!(connected.command, StompCommand::Connected);
+        (client, connected)
+    }
+
+    async fn send_frame(&mut self, frame: &StompFrame) {
+        let wire = serialize_frame(frame, self.version);
+        self.stream.write_all(&wire).await.unwrap();
+        self.stream.flush().await.unwrap();
+    }
+
+    async fn send_raw(&mut self, bytes: &[u8]) {
+        self.stream.write_all(bytes).await.unwrap();
+        self.stream.flush().await.unwrap();
+    }
+
+    /// Read the next non-heartbeat STOMP frame (panics on timeout or EOF).
+    async fn read_frame(&mut self) -> StompFrame {
+        self.try_read_frame(Duration::from_secs(3))
+            .await
+            .expect("expected STOMP frame before timeout")
+    }
+
+    async fn try_read_frame(&mut self, timeout: Duration) -> Option<StompFrame> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match parse_frame_with_version(&mut self.buf, self.version).unwrap() {
+                Some(StompPacket::Heartbeat) => continue,
+                Some(StompPacket::Frame(frame)) => return Some(frame),
+                None => {}
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match tokio::time::timeout(remaining, self.stream.read_buf(&mut self.buf)).await {
+                Ok(Ok(0)) => return None,
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) | Err(_) => return None,
+            }
+        }
+    }
+
+    async fn try_read_packet(&mut self, timeout: Duration) -> Option<StompPacket> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(pkt) = parse_frame_with_version(&mut self.buf, self.version).unwrap() {
+                return Some(pkt);
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match tokio::time::timeout(remaining, self.stream.read_buf(&mut self.buf)).await {
+                Ok(Ok(0)) => return None,
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) | Err(_) => return None,
+            }
+        }
+    }
+
+    async fn wait_eof(&mut self, timeout: Duration) -> bool {
+        let mut tmp = [0u8; 64];
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            match tokio::time::timeout(remaining, self.stream.read(&mut tmp)).await {
+                Ok(Ok(0)) => return true,
+                Ok(Ok(_)) => continue,
+                Ok(Err(_)) => return true,
+                Err(_) => return false,
+            }
+        }
+    }
+}
+
+/// 1. Exhaustive STOMP 1.2 frame codec test: header escaping, binary payload with `\0` via
+///    `content-length`, NUL-terminated payload, `\r\n` EOLs, heartbeats, and fragmented reads.
+#[test]
+fn stomp_1_2_codec_escaping_binary_nul_and_heartbeats() {
+    let binary_payload = Bytes::from_static(b"\x00header\x00middle\xff\xfe\x00tail");
+    let frame = StompFrame::new(StompCommand::Message)
+        .with_header("subscription", "sub:1\\a")
+        .with_header("message-id", "m-1")
+        .with_header("destination", "/queue/bin")
+        .with_header("x-escaped", "colon:slash\\lf\ncr\rend")
+        .with_body(binary_payload.clone());
+
+    let encoded = serialize_frame(&frame, StompVersion::V1_2);
+    let encoded_text = String::from_utf8_lossy(&encoded);
+    assert!(encoded_text.contains(r"subscription:sub\c1\\a"));
+    assert!(encoded_text.contains(r"x-escaped:colon\cslash\\lf\ncr\rend"));
+    assert!(encoded_text.contains(&format!("content-length:{}", binary_payload.len())));
+
+    // Feed 1 byte at a time with leading heartbeats and CRLF line endings.
+    let mut stream = Vec::new();
+    stream.extend_from_slice(b"\n\r\n");
+    stream.extend_from_slice(&encoded);
+    stream.extend_from_slice(b"SEND\r\ndestination:/queue/txt\r\n\r\nplain text\x00\r\n");
+
+    let mut buf = BytesMut::new();
+    let mut packets = Vec::new();
+    for &b in &stream {
+        buf.extend_from_slice(&[b]);
+        while let Some(pkt) = parse_frame_with_version(&mut buf, StompVersion::V1_2).unwrap() {
+            packets.push(pkt);
+        }
+    }
+    assert!(buf.is_empty());
+    assert_eq!(packets.len(), 5);
+    assert_eq!(packets[0], StompPacket::Heartbeat);
+    assert_eq!(packets[1], StompPacket::Heartbeat);
+
+    let StompPacket::Frame(decoded_msg) = &packets[2] else {
+        panic!("expected MESSAGE frame");
+    };
+    assert_eq!(decoded_msg.command, StompCommand::Message);
+    assert_eq!(decoded_msg.header("subscription"), Some("sub:1\\a"));
+    assert_eq!(
+        decoded_msg.header("x-escaped"),
+        Some("colon:slash\\lf\ncr\rend")
+    );
+    assert_eq!(decoded_msg.body, binary_payload);
+
+    let StompPacket::Frame(decoded_send) = &packets[3] else {
+        panic!("expected SEND frame");
+    };
+    assert_eq!(decoded_send.command, StompCommand::Send);
+    assert_eq!(decoded_send.body.as_ref(), b"plain text");
+    assert_eq!(packets[4], StompPacket::Heartbeat);
+}
+
+/// 2. Full live TCP STOMP 1.2 session:
+///    CONNECT auth -> SUBSCRIBE (/queue/stomp.q with ack:client-individual) -> SEND with receipt:r1
+///    -> RECEIPT & MESSAGE -> ACK -> NACK (requeue) -> BEGIN/SEND/ABORT (discarded)
+///    -> BEGIN/SEND/COMMIT (delivered) -> /topic/news.* pub/sub -> DISCONNECT with receipt:bye.
+#[tokio::test]
+async fn live_tcp_stomp_1_2_full_lifecycle() {
+    let h = TestHarness::start().await;
+    let (mut client, connected) = StompTestClient::connect_v12(h.addr).await;
+
+    assert_eq!(connected.header("version"), Some("1.2"));
+    assert_eq!(connected.header("server"), Some(STOMP_SERVER_HEADER));
+    assert_eq!(connected.header("heart-beat"), Some("0,0"));
+    assert!(connected.header("session").is_some_and(|s| !s.is_empty()));
+
+    // SUBSCRIBE to /queue/stomp.q with ack:client-individual
+    client
+        .send_frame(
+            &StompFrame::new(StompCommand::Subscribe)
+                .with_header("id", "sub-q")
+                .with_header("destination", "/queue/stomp.q")
+                .with_header("ack", "client-individual")
+                .with_header("receipt", "r-sub"),
+        )
+        .await;
+    let sub_receipt = client.read_frame().await;
+    assert_eq!(sub_receipt.command, StompCommand::Receipt);
+    assert_eq!(sub_receipt.header("receipt-id"), Some("r-sub"));
+
+    // SEND with receipt:r1
+    client
+        .send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/queue/stomp.q")
+                .with_header("receipt", "r1")
+                .with_header("content-type", "text/plain")
+                .with_header("x-tag", "first:msg")
+                .with_body(Bytes::from_static(b"hello stomp 1.2")),
+        )
+        .await;
+
+    let f1 = client.read_frame().await;
+    let f2 = client.read_frame().await;
+    let (receipt1, msg1) = if f1.command == StompCommand::Receipt {
+        (f1, f2)
+    } else {
+        (f2, f1)
+    };
+    assert_eq!(receipt1.command, StompCommand::Receipt);
+    assert_eq!(receipt1.header("receipt-id"), Some("r1"));
+    assert_eq!(msg1.command, StompCommand::Message);
+    assert_eq!(msg1.header("subscription"), Some("sub-q"));
+    assert_eq!(msg1.header("destination"), Some("/queue/stomp.q"));
+    assert_eq!(msg1.header("content-type"), Some("text/plain"));
+    assert_eq!(msg1.header("x-tag"), Some("first:msg"));
+    assert_eq!(msg1.header("content-length"), Some("15"));
+    assert_eq!(msg1.header("redelivered"), Some("false"));
+    assert_eq!(msg1.body.as_ref(), b"hello stomp 1.2");
+    let ack1 = msg1.header("ack").expect("STOMP 1.2 ack token").to_owned();
+
+    // ACK msg1
+    client
+        .send_frame(
+            &StompFrame::new(StompCommand::Ack)
+                .with_header("id", ack1)
+                .with_header("receipt", "r-ack1"),
+        )
+        .await;
+    let ack_rcpt = client.read_frame().await;
+    assert_eq!(ack_rcpt.command, StompCommand::Receipt);
+    assert_eq!(ack_rcpt.header("receipt-id"), Some("r-ack1"));
+
+    // SEND msg2 -> NACK (default requeue=true) -> verify redelivered -> ACK
+    client
+        .send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/queue/stomp.q")
+                .with_body(Bytes::from_static(b"retry-me")),
+        )
+        .await;
+    let msg2 = client.read_frame().await;
+    assert_eq!(msg2.command, StompCommand::Message);
+    assert_eq!(msg2.body.as_ref(), b"retry-me");
+    assert_eq!(msg2.header("redelivered"), Some("false"));
+    let ack2 = msg2.header("ack").unwrap().to_owned();
+
+    client
+        .send_frame(&StompFrame::new(StompCommand::Nack).with_header("id", ack2))
+        .await;
+    let msg2_redelivered = client.read_frame().await;
+    assert_eq!(msg2_redelivered.command, StompCommand::Message);
+    assert_eq!(msg2_redelivered.body.as_ref(), b"retry-me");
+    assert_eq!(msg2_redelivered.header("redelivered"), Some("true"));
+    let ack2_redel = msg2_redelivered.header("ack").unwrap().to_owned();
+
+    client
+        .send_frame(
+            &StompFrame::new(StompCommand::Ack)
+                .with_header("id", ack2_redel)
+                .with_header("receipt", "r-ack2"),
+        )
+        .await;
+    assert_eq!(
+        client.read_frame().await.header("receipt-id"),
+        Some("r-ack2")
+    );
+
+    // SEND msg3 -> NACK with requeue:false -> must NOT redeliver!
+    client
+        .send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/queue/stomp.q")
+                .with_body(Bytes::from_static(b"drop-me")),
+        )
+        .await;
+    let msg3 = client.read_frame().await;
+    assert_eq!(msg3.body.as_ref(), b"drop-me");
+    let ack3 = msg3.header("ack").unwrap().to_owned();
+    client
+        .send_frame(
+            &StompFrame::new(StompCommand::Nack)
+                .with_header("id", ack3)
+                .with_header("requeue", "false")
+                .with_header("receipt", "r-nack-drop"),
+        )
+        .await;
+    assert_eq!(
+        client.read_frame().await.header("receipt-id"),
+        Some("r-nack-drop")
+    );
+    assert!(
+        client
+            .try_read_frame(Duration::from_millis(100))
+            .await
+            .is_none(),
+        "NACK with requeue:false must not redeliver"
+    );
+
+    // BEGIN -> SEND -> ABORT (must be discarded!)
+    client
+        .send_frame(
+            &StompFrame::new(StompCommand::Begin)
+                .with_header("transaction", "tx-abort")
+                .with_header("receipt", "r-begin-a"),
+        )
+        .await;
+    assert_eq!(
+        client.read_frame().await.header("receipt-id"),
+        Some("r-begin-a")
+    );
+
+    client
+        .send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/queue/stomp.q")
+                .with_header("transaction", "tx-abort")
+                .with_body(Bytes::from_static(b"discarded-tx")),
+        )
+        .await;
+
+    client
+        .send_frame(
+            &StompFrame::new(StompCommand::Abort)
+                .with_header("transaction", "tx-abort")
+                .with_header("receipt", "r-abort"),
+        )
+        .await;
+    assert_eq!(
+        client.read_frame().await.header("receipt-id"),
+        Some("r-abort")
+    );
+    assert!(
+        client
+            .try_read_frame(Duration::from_millis(120))
+            .await
+            .is_none(),
+        "aborted transaction message must NOT be delivered"
+    );
+
+    // BEGIN -> SEND -> COMMIT (must be delivered!)
+    client
+        .send_frame(
+            &StompFrame::new(StompCommand::Begin).with_header("transaction", "tx-commit"),
+        )
+        .await;
+    client
+        .send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/queue/stomp.q")
+                .with_header("transaction", "tx-commit")
+                .with_body(Bytes::from_static(b"committed-tx")),
+        )
+        .await;
+    // Nothing delivered before COMMIT.
+    assert!(
+        client
+            .try_read_frame(Duration::from_millis(80))
+            .await
+            .is_none(),
+        "uncommitted transaction message must wait for COMMIT"
+    );
+
+    client
+        .send_frame(
+            &StompFrame::new(StompCommand::Commit)
+                .with_header("transaction", "tx-commit")
+                .with_header("receipt", "r-commit"),
+        )
+        .await;
+
+    let c1 = client.read_frame().await;
+    let c2 = client.read_frame().await;
+    let (commit_rcpt, tx_msg) = if c1.command == StompCommand::Receipt {
+        (c1, c2)
+    } else {
+        (c2, c1)
+    };
+    assert_eq!(commit_rcpt.header("receipt-id"), Some("r-commit"));
+    assert_eq!(tx_msg.command, StompCommand::Message);
+    assert_eq!(tx_msg.body.as_ref(), b"committed-tx");
+    let tx_ack = tx_msg.header("ack").unwrap().to_owned();
+    client
+        .send_frame(
+            &StompFrame::new(StompCommand::Ack)
+                .with_header("id", tx_ack)
+                .with_header("receipt", "r-ack-tx"),
+        )
+        .await;
+    assert_eq!(
+        client.read_frame().await.header("receipt-id"),
+        Some("r-ack-tx")
+    );
+
+    // /topic/news.* pub/sub
+    client
+        .send_frame(
+            &StompFrame::new(StompCommand::Subscribe)
+                .with_header("id", "sub-news")
+                .with_header("destination", "/topic/news.*")
+                .with_header("ack", "auto")
+                .with_header("receipt", "r-sub-news"),
+        )
+        .await;
+    assert_eq!(
+        client.read_frame().await.header("receipt-id"),
+        Some("r-sub-news")
+    );
+
+    // Non-matching topic should not be delivered.
+    client
+        .send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/topic/weather.rain")
+                .with_body(Bytes::from_static(b"umbrella")),
+        )
+        .await;
+    // Matching topic should be delivered.
+    client
+        .send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/topic/news.tech")
+                .with_body(Bytes::from_static(b"rustmq rocks")),
+        )
+        .await;
+
+    let news_msg = client.read_frame().await;
+    assert_eq!(news_msg.command, StompCommand::Message);
+    assert_eq!(news_msg.header("subscription"), Some("sub-news"));
+    assert_eq!(news_msg.header("destination"), Some("/topic/news.tech"));
+    assert_eq!(news_msg.body.as_ref(), b"rustmq rocks");
+
+    // DISCONNECT with receipt:bye
+    client
+        .send_frame(&StompFrame::new(StompCommand::Disconnect).with_header("receipt", "bye"))
+        .await;
+    let bye_rcpt = client.read_frame().await;
+    assert_eq!(bye_rcpt.command, StompCommand::Receipt);
+    assert_eq!(bye_rcpt.header("receipt-id"), Some("bye"));
+    assert!(client.wait_eof(Duration::from_secs(2)).await);
+
+    h.shutdown().await;
+}
+
+/// 3. Cross-protocol proof: STOMP client sends binary payload + AMQP properties + custom headers
+///    to `/queue/cross.stomp`, and AMQP `basic_get` reads the exact payload and headers.
+///    Also verifies the reverse direction (AMQP `basic_publish` -> STOMP `MESSAGE`).
+#[tokio::test]
+async fn cross_protocol_stomp_to_amqp_and_back() {
+    let h = TestHarness::start().await;
+    let (mut stomp, _) = StompTestClient::connect_v12(h.addr).await;
+
+    let binary_payload = Bytes::from_static(b"bin\x00payload\x01\x02\x00end");
+    stomp
+        .send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/queue/cross.stomp")
+                .with_header("content-type", "application/octet-stream")
+                .with_header("correlation-id", "corr-777")
+                .with_header("reply-to", "/queue/replies")
+                .with_header("persistent", "true")
+                .with_header("priority", "6")
+                .with_header("expiration", "60000")
+                .with_header("x-tenant", "acme")
+                .with_header("x-colon", "a:b\\c")
+                .with_header("receipt", "cross-r1")
+                .with_body(binary_payload.clone()),
+        )
+        .await;
+    let rcpt = stomp.read_frame().await;
+    assert_eq!(rcpt.command, StompCommand::Receipt);
+    assert_eq!(rcpt.header("receipt-id"), Some("cross-r1"));
+
+    // Open an AMQP connection + channel directly on the shared RabbitMqBroker and call basic_get.
+    let amqp_conn = h.broker.register_connection(ConnectionRegistration {
+        vhost: "/".into(),
+        user: "guest".into(),
+        peer_host: "127.0.0.1".into(),
+        peer_port: 5672,
+        client_properties: FieldTable::new(),
+        frame_max: 131_072,
+        heartbeat: 0,
+    });
+    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+    h.broker.open_channel(amqp_conn, 1, ev_tx).unwrap();
+
+    let got = h
+        .broker
+        .basic_get(amqp_conn, 1, "cross.stomp", true)
+        .await
+        .unwrap()
+        .expect("AMQP basic_get should read STOMP message");
+
+    assert_eq!(got.body, binary_payload);
+    assert_eq!(got.exchange, "");
+    assert_eq!(got.routing_key, "cross.stomp");
+    assert_eq!(
+        got.properties.content_type.as_deref(),
+        Some("application/octet-stream")
+    );
+    assert_eq!(got.properties.correlation_id.as_deref(), Some("corr-777"));
+    assert_eq!(got.properties.reply_to.as_deref(), Some("/queue/replies"));
+    assert_eq!(got.properties.delivery_mode, Some(2));
+    assert_eq!(got.properties.priority, Some(6));
+    assert_eq!(got.properties.expiration.as_deref(), Some("60000"));
+    let hdrs = got.properties.headers.expect("custom AMQP headers");
+    assert_eq!(
+        hdrs.get("x-tenant"),
+        Some(&FieldValue::LongString("acme".into()))
+    );
+    assert_eq!(
+        hdrs.get("x-colon"),
+        Some(&FieldValue::LongString("a:b\\c".into()))
+    );
+
+    // Reverse direction: AMQP publishes -> STOMP subscriber receives.
+    stomp
+        .send_frame(
+            &StompFrame::new(StompCommand::Subscribe)
+                .with_header("id", "sub-from-amqp")
+                .with_header("destination", "/queue/cross.amqp")
+                .with_header("ack", "auto")
+                .with_header("receipt", "sub-amqp-r"),
+        )
+        .await;
+    assert_eq!(
+        stomp.read_frame().await.header("receipt-id"),
+        Some("sub-amqp-r")
+    );
+
+    let mut amqp_headers = FieldTable::new();
+    amqp_headers.insert("x-num".into(), FieldValue::LongInt(42));
+    amqp_headers.insert("x-flag".into(), FieldValue::Bool(true));
+    amqp_headers.insert("x-origin".into(), FieldValue::LongString("amqp:0-9-1".into()));
+
+    h.broker
+        .basic_publish(
+            amqp_conn,
+            1,
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "cross.amqp".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties {
+                    content_type: Some("application/json".into()),
+                    correlation_id: Some("amqp-corr".into()),
+                    delivery_mode: Some(2),
+                    priority: Some(3),
+                    headers: Some(amqp_headers),
+                    ..Default::default()
+                },
+                body: Bytes::from_static(b"{\"from\":\"amqp\"}"),
+            },
+        )
+        .await
+        .unwrap();
+
+    let delivered = stomp.read_frame().await;
+    assert_eq!(delivered.command, StompCommand::Message);
+    assert_eq!(delivered.header("destination"), Some("/queue/cross.amqp"));
+    assert_eq!(delivered.header("content-type"), Some("application/json"));
+    assert_eq!(delivered.header("correlation-id"), Some("amqp-corr"));
+    assert_eq!(delivered.header("persistent"), Some("true"));
+    assert_eq!(delivered.header("priority"), Some("3"));
+    assert_eq!(delivered.header("x-num"), Some("42"));
+    assert_eq!(delivered.header("x-flag"), Some("true"));
+    assert_eq!(delivered.header("x-origin"), Some("amqp:0-9-1"));
+    assert_eq!(delivered.body.as_ref(), b"{\"from\":\"amqp\"}");
+
+    h.broker.close_connection(amqp_conn);
+    h.shutdown().await;
+}
+
+/// 4. RabbitMQ destination mapping: `/amq/queue/{name}`, `/exchange/{ex}/{rk}`,
+///    `/exchange/{ex}`, and `/temp-queue/{name}` request-reply.
+#[tokio::test]
+async fn destinations_amq_queue_exchange_and_temp_queue_rpc() {
+    let h = TestHarness::start().await;
+
+    // `/amq/queue/missing` MUST fail with ERROR on both SUBSCRIBE and SEND without auto-declaring.
+    {
+        let (mut bad, _) = StompTestClient::connect_v12(h.addr).await;
+        bad.send_frame(
+            &StompFrame::new(StompCommand::Subscribe)
+                .with_header("id", "s1")
+                .with_header("destination", "/amq/queue/does.not.exist")
+                .with_header("receipt", "err-r1"),
+        )
+        .await;
+        let err = bad.read_frame().await;
+        assert_eq!(err.command, StompCommand::Error);
+        assert_eq!(err.header("receipt-id"), Some("err-r1"));
+        assert!(bad.wait_eof(Duration::from_secs(2)).await);
+        assert!(h.broker.get_queue_stats("/", "does.not.exist").is_none());
+
+        let (mut bad_send, _) = StompTestClient::connect_v12(h.addr).await;
+        bad_send
+            .send_frame(
+                &StompFrame::new(StompCommand::Send)
+                    .with_header("destination", "/amq/queue/does.not.exist")
+                    .with_header("receipt", "err-r2")
+                    .with_body(Bytes::from_static(b"nope")),
+            )
+            .await;
+        let err = bad_send.read_frame().await;
+        assert_eq!(err.command, StompCommand::Error);
+        assert_eq!(err.header("receipt-id"), Some("err-r2"));
+        assert!(bad_send.wait_eof(Duration::from_secs(2)).await);
+        assert!(h.broker.get_queue_stats("/", "does.not.exist").is_none());
+    }
+
+    // Pre-declare queue and custom exchanges via broker.
+    h.broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "existing.amq.q",
+            QueueDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    h.broker
+        .declare_exchange(
+            Some("guest"),
+            "/",
+            "custom.direct",
+            ExchangeDeclareOptions {
+                exchange_type: "direct".into(),
+                durable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    h.broker
+        .declare_exchange(
+            Some("guest"),
+            "/",
+            "custom.fanout",
+            ExchangeDeclareOptions {
+                exchange_type: "fanout".into(),
+                durable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let (mut c1, _) = StompTestClient::connect_v12(h.addr).await;
+    let (mut c2, _) = StompTestClient::connect_v12(h.addr).await;
+
+    // `/amq/queue/existing.amq.q`
+    c1.send_frame(
+        &StompFrame::new(StompCommand::Subscribe)
+            .with_header("id", "amq-q")
+            .with_header("destination", "/amq/queue/existing.amq.q")
+            .with_header("receipt", "r-amq"),
+    )
+    .await;
+    assert_eq!(c1.read_frame().await.header("receipt-id"), Some("r-amq"));
+
+    c2.send_frame(
+        &StompFrame::new(StompCommand::Send)
+            .with_header("destination", "/amq/queue/existing.amq.q")
+            .with_body(Bytes::from_static(b"via-amq-queue")),
+    )
+    .await;
+    let m_amq = c1.read_frame().await;
+    assert_eq!(m_amq.body.as_ref(), b"via-amq-queue");
+
+    // `/exchange/custom.direct/rk.one` and `/exchange/custom.fanout`
+    c1.send_frame(
+        &StompFrame::new(StompCommand::Subscribe)
+            .with_header("id", "ex-dir")
+            .with_header("destination", "/exchange/custom.direct/rk.one")
+            .with_header("receipt", "r-dir"),
+    )
+    .await;
+    assert_eq!(c1.read_frame().await.header("receipt-id"), Some("r-dir"));
+
+    c1.send_frame(
+        &StompFrame::new(StompCommand::Subscribe)
+            .with_header("id", "ex-fan")
+            .with_header("destination", "/exchange/custom.fanout")
+            .with_header("receipt", "r-fan"),
+    )
+    .await;
+    assert_eq!(c1.read_frame().await.header("receipt-id"), Some("r-fan"));
+
+    c2.send_frame(
+        &StompFrame::new(StompCommand::Send)
+            .with_header("destination", "/exchange/custom.direct/rk.one")
+            .with_body(Bytes::from_static(b"direct-hit")),
+    )
+    .await;
+    let m_dir = c1.read_frame().await;
+    assert_eq!(m_dir.header("destination"), Some("/exchange/custom.direct/rk.one"));
+    assert_eq!(m_dir.body.as_ref(), b"direct-hit");
+
+    c2.send_frame(
+        &StompFrame::new(StompCommand::Send)
+            .with_header("destination", "/exchange/custom.fanout")
+            .with_body(Bytes::from_static(b"fanout-hit")),
+    )
+    .await;
+    let m_fan = c1.read_frame().await;
+    assert_eq!(m_fan.header("destination"), Some("/exchange/custom.fanout"));
+    assert_eq!(m_fan.body.as_ref(), b"fanout-hit");
+
+    // `/temp-queue/rpc` request-reply between c1 (requester) and c2 (responder).
+    c2.send_frame(
+        &StompFrame::new(StompCommand::Subscribe)
+            .with_header("id", "rpc-srv")
+            .with_header("destination", "/queue/rpc.service")
+            .with_header("receipt", "r-rpc"),
+    )
+    .await;
+    assert_eq!(c2.read_frame().await.header("receipt-id"), Some("r-rpc"));
+
+    c1.send_frame(
+        &StompFrame::new(StompCommand::Send)
+            .with_header("destination", "/queue/rpc.service")
+            .with_header("reply-to", "/temp-queue/my-replies")
+            .with_header("correlation-id", "rpc-99")
+            .with_body(Bytes::from_static(b"ping")),
+    )
+    .await;
+
+    let req = c2.read_frame().await;
+    assert_eq!(req.body.as_ref(), b"ping");
+    assert_eq!(req.header("correlation-id"), Some("rpc-99"));
+    let reply_dest = req
+        .header("reply-to")
+        .expect("responder should receive reply-to")
+        .to_owned();
+    assert!(reply_dest.starts_with("/reply-queue/"));
+    let temp_actual_queue = reply_dest.strip_prefix("/reply-queue/").unwrap().to_owned();
+
+    // Responder replies to the received `reply-to` destination.
+    c2.send_frame(
+        &StompFrame::new(StompCommand::Send)
+            .with_header("destination", reply_dest)
+            .with_header("correlation-id", "rpc-99")
+            .with_body(Bytes::from_static(b"pong")),
+    )
+    .await;
+
+    let resp = c1.read_frame().await;
+    assert_eq!(resp.command, StompCommand::Message);
+    assert_eq!(resp.header("destination"), Some("/temp-queue/my-replies"));
+    assert_eq!(resp.header("correlation-id"), Some("rpc-99"));
+    assert_eq!(resp.body.as_ref(), b"pong");
+
+    // Disconnect requester c1 -> exclusive temp queue must be automatically deleted.
+    c1.send_frame(&StompFrame::new(StompCommand::Disconnect).with_header("receipt", "c1-bye"))
+        .await;
+    assert_eq!(c1.read_frame().await.header("receipt-id"), Some("c1-bye"));
+    assert!(h.broker.get_queue_stats("/", &temp_actual_queue).is_none());
+
+    h.shutdown().await;
+}
+
+/// 5. QoS `prefetch-count`, cumulative `ack:client`, `UNSUBSCRIBE`, transactional `ACK`, and
+///    `DISCONNECT` requeueing of unacked messages.
+#[tokio::test]
+async fn qos_prefetch_cumulative_ack_tx_ack_unsubscribe_and_disconnect_requeue() {
+    let h = TestHarness::start().await;
+
+    // Seed 3 messages into `/queue/qos.q` before subscribing.
+    let (mut pub_client, _) = StompTestClient::connect_v12(h.addr).await;
+    for i in 1..=3 {
+        pub_client
+            .send_frame(
+                &StompFrame::new(StompCommand::Send)
+                    .with_header("destination", "/queue/qos.q")
+                    .with_header("receipt", format!("p-{i}"))
+                    .with_body(Bytes::from(format!("msg-{i}"))),
+            )
+            .await;
+        assert_eq!(
+            pub_client.read_frame().await.header("receipt-id"),
+            Some(format!("p-{i}").as_str())
+        );
+    }
+
+    // Subscribe with `prefetch-count:1` and `ack:client-individual`.
+    let (mut qos_client, _) = StompTestClient::connect_v12(h.addr).await;
+    qos_client
+        .send_frame(
+            &StompFrame::new(StompCommand::Subscribe)
+                .with_header("id", "q-1")
+                .with_header("destination", "/queue/qos.q")
+                .with_header("ack", "client-individual")
+                .with_header("prefetch-count", "1")
+                .with_header("receipt", "sub-qos"),
+        )
+        .await;
+
+    let first = qos_client.read_frame().await;
+    let second = qos_client.read_frame().await;
+    let (_rcpt, m1) = if first.command == StompCommand::Receipt {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(m1.body.as_ref(), b"msg-1");
+    // With prefetch-count:1, msg-2 MUST NOT arrive until msg-1 is acked!
+    assert!(
+        qos_client
+            .try_read_frame(Duration::from_millis(120))
+            .await
+            .is_none(),
+        "prefetch-count:1 must hold back second message until first is acked"
+    );
+
+    // Transactional ACK + ABORT on msg-1 must keep msg-1 unacked (msg-2 still held back!).
+    let m1_ack = m1.header("ack").unwrap().to_owned();
+    qos_client
+        .send_frame(&StompFrame::new(StompCommand::Begin).with_header("transaction", "tx-a"))
+        .await;
+    qos_client
+        .send_frame(
+            &StompFrame::new(StompCommand::Ack)
+                .with_header("id", m1_ack.clone())
+                .with_header("transaction", "tx-a"),
+        )
+        .await;
+    qos_client
+        .send_frame(
+            &StompFrame::new(StompCommand::Abort)
+                .with_header("transaction", "tx-a")
+                .with_header("receipt", "ab-a"),
+        )
+        .await;
+    assert_eq!(
+        qos_client.read_frame().await.header("receipt-id"),
+        Some("ab-a")
+    );
+    assert!(
+        qos_client
+            .try_read_frame(Duration::from_millis(100))
+            .await
+            .is_none()
+    );
+
+    // Now transactional ACK + COMMIT on msg-1 -> unlocks msg-2 immediately!
+    qos_client
+        .send_frame(&StompFrame::new(StompCommand::Begin).with_header("transaction", "tx-c"))
+        .await;
+    qos_client
+        .send_frame(
+            &StompFrame::new(StompCommand::Ack)
+                .with_header("id", m1_ack)
+                .with_header("transaction", "tx-c"),
+        )
+        .await;
+    qos_client
+        .send_frame(&StompFrame::new(StompCommand::Commit).with_header("transaction", "tx-c"))
+        .await;
+
+    let m2 = qos_client.read_frame().await;
+    assert_eq!(m2.body.as_ref(), b"msg-2");
+
+    // UNSUBSCRIBE while msg-2 is acked -> msg-3 must NOT be delivered to qos_client.
+    let m2_ack = m2.header("ack").unwrap().to_owned();
+    qos_client
+        .send_frame(
+            &StompFrame::new(StompCommand::Unsubscribe)
+                .with_header("id", "q-1")
+                .with_header("receipt", "unsub-1"),
+        )
+        .await;
+    assert_eq!(
+        qos_client.read_frame().await.header("receipt-id"),
+        Some("unsub-1")
+    );
+    qos_client
+        .send_frame(
+            &StompFrame::new(StompCommand::Ack)
+                .with_header("id", m2_ack)
+                .with_header("receipt", "ack-after-unsub"),
+        )
+        .await;
+    assert_eq!(
+        qos_client.read_frame().await.header("receipt-id"),
+        Some("ack-after-unsub")
+    );
+    assert!(
+        qos_client
+            .try_read_frame(Duration::from_millis(100))
+            .await
+            .is_none(),
+        "no more deliveries after UNSUBSCRIBE"
+    );
+    assert_eq!(
+        h.broker.get_queue_stats("/", "qos.q").unwrap().messages_ready,
+        1
+    );
+
+    // Now test cumulative `ack:client` + DISCONNECT requeueing of unacked messages.
+    for i in 1..=3 {
+        pub_client
+            .send_frame(
+                &StompFrame::new(StompCommand::Send)
+                    .with_header("destination", "/queue/cumul.q")
+                    .with_header("receipt", format!("c-{i}"))
+                    .with_body(Bytes::from(format!("cmsg-{i}"))),
+            )
+            .await;
+        assert_eq!(
+            pub_client.read_frame().await.header("receipt-id"),
+            Some(format!("c-{i}").as_str())
+        );
+    }
+
+    let (mut cumul_client, _) = StompTestClient::connect_v12(h.addr).await;
+    cumul_client
+        .send_frame(
+            &StompFrame::new(StompCommand::Subscribe)
+                .with_header("id", "cum-1")
+                .with_header("destination", "/queue/cumul.q")
+                .with_header("ack", "client"),
+        )
+        .await;
+    let cm1 = cumul_client.read_frame().await;
+    let cm2 = cumul_client.read_frame().await;
+    let cm3 = cumul_client.read_frame().await;
+    assert_eq!(cm1.body.as_ref(), b"cmsg-1");
+    assert_eq!(cm2.body.as_ref(), b"cmsg-2");
+    assert_eq!(cm3.body.as_ref(), b"cmsg-3");
+
+    // Cumulative ACK on cm2 must ack BOTH cm1 and cm2, leaving ONLY cm3 unacked!
+    let cm2_ack = cm2.header("ack").unwrap().to_owned();
+    cumul_client
+        .send_frame(
+            &StompFrame::new(StompCommand::Ack)
+                .with_header("id", cm2_ack)
+                .with_header("receipt", "cum-ack"),
+        )
+        .await;
+    assert_eq!(
+        cumul_client.read_frame().await.header("receipt-id"),
+        Some("cum-ack")
+    );
+
+    // DISCONNECT without acking cm3 -> broker must requeue ONLY cm3 with redelivered=true.
+    cumul_client
+        .send_frame(&StompFrame::new(StompCommand::Disconnect).with_header("receipt", "cum-bye"))
+        .await;
+    assert_eq!(
+        cumul_client.read_frame().await.header("receipt-id"),
+        Some("cum-bye")
+    );
+
+    let stats = h.broker.get_queue_stats("/", "cumul.q").unwrap();
+    assert_eq!(stats.messages_ready, 1);
+    assert_eq!(stats.messages_unacknowledged, 0);
+
+    // Reconnect and confirm ONLY cmsg-3 is redelivered with redelivered:true.
+    let (mut check_client, _) = StompTestClient::connect_v12(h.addr).await;
+    check_client
+        .send_frame(
+            &StompFrame::new(StompCommand::Subscribe)
+                .with_header("id", "chk")
+                .with_header("destination", "/queue/cumul.q")
+                .with_header("ack", "auto"),
+        )
+        .await;
+    let redel = check_client.read_frame().await;
+    assert_eq!(redel.body.as_ref(), b"cmsg-3");
+    assert_eq!(redel.header("redelivered"), Some("true"));
+
+    h.shutdown().await;
+}
+
+/// 6. STOMP 1.0 & 1.1 compatibility (`STOMP` command, `message-id` + `subscription` ACK)
+///    and authentication / vhost / version negotiation rejections.
+#[tokio::test]
+async fn stomp_1_0_and_1_1_ack_and_auth_rejections() {
+    let h = TestHarness::start().await;
+
+    // Bad credentials -> ERROR
+    {
+        let mut c = StompTestClient::connect_raw(h.addr).await;
+        c.send_frame(
+            &StompFrame::new(StompCommand::Connect)
+                .with_header("accept-version", "1.2")
+                .with_header("login", "guest")
+                .with_header("passcode", "wrong"),
+        )
+        .await;
+        let err = c.read_frame().await;
+        assert_eq!(err.command, StompCommand::Error);
+        assert!(c.wait_eof(Duration::from_secs(2)).await);
+    }
+
+    // Nonexistent vhost -> ERROR
+    {
+        let mut c = StompTestClient::connect_raw(h.addr).await;
+        c.send_frame(
+            &StompFrame::new(StompCommand::Connect)
+                .with_header("accept-version", "1.2")
+                .with_header("host", "/missing-vhost")
+                .with_header("login", "guest")
+                .with_header("passcode", "guest"),
+        )
+        .await;
+        let err = c.read_frame().await;
+        assert_eq!(err.command, StompCommand::Error);
+        assert!(c.wait_eof(Duration::from_secs(2)).await);
+    }
+
+    // Unsupported version -> ERROR with `version:1.2,1.1,1.0`
+    {
+        let mut c = StompTestClient::connect_raw(h.addr).await;
+        c.send_frame(
+            &StompFrame::new(StompCommand::Connect)
+                .with_header("accept-version", "9.9")
+                .with_header("login", "guest")
+                .with_header("passcode", "guest"),
+        )
+        .await;
+        let err = c.read_frame().await;
+        assert_eq!(err.command, StompCommand::Error);
+        assert_eq!(err.header("version"), Some("1.2,1.1,1.0"));
+        assert!(c.wait_eof(Duration::from_secs(2)).await);
+    }
+
+    // STOMP 1.1 session using `STOMP` frame and `ACK` with `message-id` + `subscription`.
+    {
+        let mut c11 = StompTestClient::connect_raw(h.addr).await;
+        c11.version = StompVersion::V1_1;
+        c11.send_frame(
+            &StompFrame::new(StompCommand::Stomp)
+                .with_header("accept-version", "1.1")
+                .with_header("host", "/")
+                .with_header("login", "guest")
+                .with_header("passcode", "guest"),
+        )
+        .await;
+        let connected = c11.read_frame().await;
+        assert_eq!(connected.command, StompCommand::Connected);
+        assert_eq!(connected.header("version"), Some("1.1"));
+
+        c11.send_frame(
+            &StompFrame::new(StompCommand::Subscribe)
+                .with_header("id", "sub-11")
+                .with_header("destination", "/queue/v11.q")
+                .with_header("ack", "client-individual"),
+        )
+        .await;
+        c11.send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/queue/v11.q")
+                .with_body(Bytes::from_static(b"stomp-1.1-msg")),
+        )
+        .await;
+        let msg = c11.read_frame().await;
+        assert_eq!(msg.body.as_ref(), b"stomp-1.1-msg");
+        let mid = msg.header("message-id").unwrap().to_owned();
+
+        // STOMP 1.1 ACK uses `message-id` + `subscription` (no `id` header).
+        c11.send_frame(
+            &StompFrame::new(StompCommand::Ack)
+                .with_header("message-id", mid)
+                .with_header("subscription", "sub-11")
+                .with_header("receipt", "ack-11"),
+        )
+        .await;
+        assert_eq!(c11.read_frame().await.header("receipt-id"), Some("ack-11"));
+    }
+
+    // STOMP 1.0 session (no `accept-version` header) and `ACK` with only `message-id`.
+    {
+        let mut c10 = StompTestClient::connect_raw(h.addr).await;
+        c10.version = StompVersion::V1_0;
+        c10.send_frame(
+            &StompFrame::new(StompCommand::Connect)
+                .with_header("login", "guest")
+                .with_header("passcode", "guest"),
+        )
+        .await;
+        let connected = c10.read_frame().await;
+        assert_eq!(connected.command, StompCommand::Connected);
+        assert_eq!(connected.header("version"), Some("1.0"));
+
+        c10.send_frame(
+            &StompFrame::new(StompCommand::Subscribe)
+                .with_header("destination", "/queue/v10.q")
+                .with_header("ack", "client"),
+        )
+        .await;
+        c10.send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/queue/v10.q")
+                .with_body(Bytes::from_static(b"stomp-1.0-msg")),
+        )
+        .await;
+        let msg = c10.read_frame().await;
+        assert_eq!(msg.body.as_ref(), b"stomp-1.0-msg");
+        let mid = msg.header("message-id").unwrap().to_owned();
+
+        c10.send_frame(
+            &StompFrame::new(StompCommand::Ack)
+                .with_header("message-id", mid)
+                .with_header("receipt", "ack-10"),
+        )
+        .await;
+        assert_eq!(c10.read_frame().await.header("receipt-id"), Some("ack-10"));
+    }
+
+    h.shutdown().await;
+}
+
+/// 7. Heartbeats: verifies server emits `\n` at negotiated interval and disconnects silent peers
+///    that fail to send heartbeats within the negotiated grace interval.
+#[tokio::test]
+async fn heartbeats_server_emits_and_disconnects_dead_peer() {
+    let h = TestHarness::start().await;
+
+    // A) Server -> Client heartbeats (`heart-beat:0,60`).
+    {
+        let mut c = StompTestClient::connect_raw(h.addr).await;
+        c.send_frame(
+            &StompFrame::new(StompCommand::Connect)
+                .with_header("accept-version", "1.2")
+                .with_header("host", "/")
+                .with_header("login", "guest")
+                .with_header("passcode", "guest")
+                .with_header("heart-beat", "0,60"),
+        )
+        .await;
+        let connected = c.read_frame().await;
+        assert_eq!(connected.command, StompCommand::Connected);
+        assert_eq!(connected.header("heart-beat"), Some("60,0"));
+
+        let hb1 = c.try_read_packet(Duration::from_millis(500)).await;
+        assert_eq!(hb1, Some(StompPacket::Heartbeat));
+        let hb2 = c.try_read_packet(Duration::from_millis(500)).await;
+        assert_eq!(hb2, Some(StompPacket::Heartbeat));
+    }
+
+    // B) Client -> Server heartbeat timeout (`heart-beat:60,0`): silent peer gets disconnected.
+    {
+        let mut c = StompTestClient::connect_raw(h.addr).await;
+        c.send_frame(
+            &StompFrame::new(StompCommand::Connect)
+                .with_header("accept-version", "1.2")
+                .with_header("host", "/")
+                .with_header("login", "guest")
+                .with_header("passcode", "guest")
+                .with_header("heart-beat", "60,0"),
+        )
+        .await;
+        let connected = c.read_frame().await;
+        assert_eq!(connected.command, StompCommand::Connected);
+        assert_eq!(connected.header("heart-beat"), Some("0,60"));
+
+        // Send one heartbeat to verify liveness keeps the session open, then go silent.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        c.send_raw(b"\n").await;
+
+        // Now stay silent past grace window (~160ms) and verify server sends ERROR + closes.
+        let timeout_frame = c.try_read_frame(Duration::from_secs(2)).await;
+        assert!(
+            matches!(
+                timeout_frame,
+                Some(StompFrame {
+                    command: StompCommand::Error,
+                    ..
+                })
+            ),
+            "expected ERROR on heartbeat timeout, got {timeout_frame:?}"
+        );
+        assert!(c.wait_eof(Duration::from_secs(2)).await);
+    }
+
+    h.shutdown().await;
+}

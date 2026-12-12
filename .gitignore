@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+/data
+*.log
+/tests/compat/java/target
+/tests/compat/python/.venv
+/tests/compat/python/__pycache__
+/tests/compat/node/node_modules
+/tests/compat/.tmp

@@ -1,0 +1,869 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use parking_lot::Mutex;
+use rustmq_common::ByteSize;
+use rustmq_config::RustMqConfig;
+use rustmq_core_rmq::{
+    BasicProperties, ChannelEvent, ConnectionRegistration, ConsumeOptions, ExchangeDeclareOptions,
+    FieldTable, FieldValue, PermissionMeta, PolicyMeta, PublishRequest, QueueDeclareOptions,
+    RabbitMqBroker, RmqCommand, VHostMeta, reply_code,
+};
+use rustmq_storage::StorageHub;
+use tempfile::tempdir;
+use tokio::sync::mpsc;
+
+fn test_config(dir: &Path) -> RustMqConfig {
+    let mut cfg = RustMqConfig::default();
+    cfg.node.data_dir = dir.to_path_buf();
+    cfg.storage.segment_size = ByteSize(1024 * 1024);
+    cfg.storage.group_commit_max_batch_bytes = ByteSize(256 * 1024);
+    cfg.rocketmq.enabled = false;
+    cfg.rabbitmq.amqp_listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.rabbitmq.management_listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.observability.admin_listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.validate().unwrap();
+    cfg
+}
+
+fn open_test_broker(dir: &Path) -> (Arc<StorageHub>, Arc<RabbitMqBroker>) {
+    let cfg = test_config(dir);
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+    (storage, broker)
+}
+
+fn register_and_open_channel(
+    broker: &RabbitMqBroker,
+    vhost: &str,
+    user: &str,
+) -> (u64, u16, mpsc::UnboundedReceiver<(u16, ChannelEvent)>) {
+    let conn_id = broker.register_connection(ConnectionRegistration {
+        vhost: vhost.into(),
+        user: user.into(),
+        peer_host: "127.0.0.1".into(),
+        peer_port: 50000,
+        client_properties: FieldTable::new(),
+        frame_max: 131_072,
+        heartbeat: 60,
+    });
+    let (tx, rx) = mpsc::unbounded_channel();
+    broker.open_channel(conn_id, 1, tx).unwrap();
+    (conn_id, 1, rx)
+}
+
+#[tokio::test]
+async fn crash_restart_recovers_metadata_and_persistent_messages() {
+    let dir = tempdir().unwrap();
+
+    // Phase 1: create vhost, user, permissions, policy, durable exchange/queue/binding,
+    // publish persistent & transient messages, then cleanly shutdown broker & storage.
+    {
+        let (storage, broker) = open_test_broker(dir.path());
+
+        broker
+            .put_vhost(VHostMeta {
+                name: "prod".into(),
+                description: "Production vhost".into(),
+                tags: vec!["tier1".into()],
+                default_queue_type: "classic".into(),
+                tracing: false,
+            })
+            .unwrap();
+        broker
+            .put_user("alice", Some("s3cr3t"), None, vec!["administrator".into()])
+            .unwrap();
+        broker
+            .set_permission(PermissionMeta {
+                user: "alice".into(),
+                vhost: "prod".into(),
+                configure: ".*".into(),
+                write: ".*".into(),
+                read: ".*".into(),
+            })
+            .unwrap();
+        let mut pol_def = BTreeMap::new();
+        pol_def.insert("max-length".into(), serde_json::json!(1000));
+        broker
+            .put_policy(PolicyMeta {
+                vhost: "prod".into(),
+                name: "cap-1000".into(),
+                pattern: "^orders\\..*".into(),
+                apply_to: "queues".into(),
+                priority: 10,
+                definition: pol_def,
+            })
+            .unwrap();
+
+        broker
+            .declare_exchange(
+                Some("alice"),
+                "prod",
+                "orders.ex",
+                ExchangeDeclareOptions {
+                    exchange_type: "topic".into(),
+                    durable: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        broker
+            .declare_queue(
+                None,
+                Some("alice"),
+                "prod",
+                "orders.created",
+                QueueDeclareOptions {
+                    durable: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        broker
+            .bind_queue(
+                None,
+                Some("alice"),
+                "prod",
+                "orders.created",
+                "orders.ex",
+                "order.*",
+                FieldTable::new(),
+            )
+            .unwrap();
+
+        // Publish 2 persistent messages and 1 transient message.
+        for i in 1..=2u32 {
+            let mut hdrs = FieldTable::new();
+            hdrs.insert("seq".into(), FieldValue::LongInt(i as i32));
+            let props = BasicProperties {
+                delivery_mode: Some(2),
+                content_type: Some("application/json".into()),
+                message_id: Some(format!("msg-{i}")),
+                headers: Some(hdrs),
+                ..Default::default()
+            };
+            let outcome = broker
+                .management_publish(
+                    "alice",
+                    "prod",
+                    PublishRequest {
+                        exchange: "orders.ex".into(),
+                        routing_key: "order.new".into(),
+                        mandatory: true,
+                        immediate: false,
+                        properties: props,
+                        body: Bytes::from(format!("persistent-payload-{i}")),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(outcome.routed);
+        }
+
+        // Transient message (delivery_mode = 1) should NOT survive restart.
+        broker
+            .management_publish(
+                "alice",
+                "prod",
+                PublishRequest {
+                    exchange: "orders.ex".into(),
+                    routing_key: "order.new".into(),
+                    mandatory: false,
+                    immediate: false,
+                    properties: BasicProperties {
+                        delivery_mode: Some(1),
+                        ..Default::default()
+                    },
+                    body: Bytes::from_static(b"ephemeral-only"),
+                },
+            )
+            .await
+            .unwrap();
+
+        broker.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
+    }
+
+    // Phase 2: reopen from exact same data_dir and verify recovery!
+    {
+        let (storage, broker) = open_test_broker(dir.path());
+
+        assert!(broker.get_vhost("prod").is_some());
+        assert!(broker.authenticate("alice", "s3cr3t").is_some());
+        assert!(broker.authenticate("alice", "badpass").is_none());
+        assert!(broker.get_permission("prod", "alice").is_some());
+        assert!(broker.get_policy("prod", "cap-1000").is_some());
+        assert!(broker.get_exchange("prod", "orders.ex").is_some());
+
+        let q = broker.get_queue_stats("prod", "orders.created").unwrap();
+        assert_eq!(q.messages_ready, 2);
+
+        let (conn_id, ch_id, _rx) = register_and_open_channel(&broker, "prod", "alice");
+        let m1 = broker
+            .basic_get(conn_id, ch_id, "orders.created", false)
+            .await
+            .unwrap()
+            .expect("first persistent message");
+        assert_eq!(m1.body, Bytes::from_static(b"persistent-payload-1"));
+        assert_eq!(m1.properties.message_id.as_deref(), Some("msg-1"));
+        assert_eq!(
+            m1.properties
+                .headers
+                .as_ref()
+                .and_then(|h| h.get("seq"))
+                .and_then(FieldValue::as_i64),
+            Some(1)
+        );
+        broker.basic_ack(conn_id, ch_id, m1.delivery_tag, false).unwrap();
+
+        let m2 = broker
+            .basic_get(conn_id, ch_id, "orders.created", false)
+            .await
+            .unwrap()
+            .expect("second persistent message");
+        assert_eq!(m2.body, Bytes::from_static(b"persistent-payload-2"));
+        broker.basic_ack(conn_id, ch_id, m2.delivery_tag, false).unwrap();
+
+        assert!(
+            broker
+                .basic_get(conn_id, ch_id, "orders.created", false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        broker.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
+    }
+
+    // Phase 3: reopen a third time — acked messages must stay deleted!
+    {
+        let (storage, broker) = open_test_broker(dir.path());
+        let q = broker.get_queue_stats("prod", "orders.created").unwrap();
+        assert_eq!(q.messages_ready, 0);
+        broker.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn priority_queue_ttl_dlx_and_loop_prevention() {
+    let dir = tempdir().unwrap();
+    let (storage, broker) = open_test_broker(dir.path());
+
+    // Priority queue with max priority 10.
+    let mut pq_args = FieldTable::new();
+    pq_args.insert("x-max-priority".into(), FieldValue::ShortShortUint(10));
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "prio-q",
+            QueueDeclareOptions {
+                durable: false,
+                arguments: pq_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    for (prio, body) in [(1u8, "low"), (9, "high"), (5, "mid"), (9, "high-2")] {
+        broker
+            .management_publish(
+                "guest",
+                "/",
+                PublishRequest {
+                    exchange: String::new(),
+                    routing_key: "prio-q".into(),
+                    mandatory: false,
+                    immediate: false,
+                    properties: BasicProperties {
+                        priority: Some(prio),
+                        ..Default::default()
+                    },
+                    body: Bytes::from(body),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let got = broker
+        .management_get_messages("guest", "/", "prio-q", 4, false, false)
+        .await
+        .unwrap();
+    let bodies: Vec<&str> = got
+        .iter()
+        .map(|m| std::str::from_utf8(&m.body).unwrap())
+        .collect();
+    assert_eq!(bodies, vec!["high", "high-2", "mid", "low"]);
+
+    // DLX setup for TTL expiration + reject + loop prevention.
+    broker
+        .declare_exchange(
+            Some("guest"),
+            "/",
+            "dlx",
+            ExchangeDeclareOptions {
+                exchange_type: "direct".into(),
+                durable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker
+        .declare_queue(None, Some("guest"), "/", "dlq", QueueDeclareOptions::default())
+        .unwrap();
+    broker
+        .bind_queue(None, Some("guest"), "/", "dlq", "dlx", "dead", FieldTable::new())
+        .unwrap();
+
+    let mut work_args = FieldTable::new();
+    work_args.insert("x-message-ttl".into(), FieldValue::LongInt(80));
+    work_args.insert(
+        "x-dead-letter-exchange".into(),
+        FieldValue::LongString("dlx".into()),
+    );
+    work_args.insert(
+        "x-dead-letter-routing-key".into(),
+        FieldValue::LongString("dead".into()),
+    );
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "ttl-work",
+            QueueDeclareOptions {
+                arguments: work_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "ttl-work".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties {
+                    expiration: Some("60".into()),
+                    ..Default::default()
+                },
+                body: Bytes::from_static(b"expiring-job"),
+            },
+        )
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    broker.run_maintenance_tick().await;
+
+    let dlq_msgs = broker
+        .management_get_messages("guest", "/", "dlq", 5, false, false)
+        .await
+        .unwrap();
+    assert_eq!(dlq_msgs.len(), 1);
+    assert_eq!(dlq_msgs[0].body, Bytes::from_static(b"expiring-job"));
+    assert_eq!(dlq_msgs[0].routing_key, "dead");
+    assert!(dlq_msgs[0].properties.expiration.is_none());
+    let headers = dlq_msgs[0].properties.headers.as_ref().unwrap();
+    assert_eq!(
+        headers.get("x-first-death-reason").and_then(FieldValue::as_str),
+        Some("expired")
+    );
+    let deaths = headers.get("x-death").and_then(FieldValue::as_array).unwrap();
+    assert_eq!(deaths.len(), 1);
+    let first_death = deaths[0].as_table().unwrap();
+    assert_eq!(
+        first_death.get("original-expiration").and_then(FieldValue::as_str),
+        Some("60")
+    );
+
+    // Self-looping automatic expiration DLX must terminate (drop on cycle) rather than looping.
+    let mut loop_args = FieldTable::new();
+    loop_args.insert("x-message-ttl".into(), FieldValue::LongInt(30));
+    loop_args.insert(
+        "x-dead-letter-exchange".into(),
+        FieldValue::LongString(String::new()),
+    );
+    loop_args.insert(
+        "x-dead-letter-routing-key".into(),
+        FieldValue::LongString("self-loop".into()),
+    );
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "self-loop",
+            QueueDeclareOptions {
+                arguments: loop_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "self-loop".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"loop-msg"),
+            },
+        )
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    broker.run_maintenance_tick().await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    broker.run_maintenance_tick().await;
+
+    let stats = broker.get_queue_stats("/", "self-loop").unwrap();
+    assert_eq!(stats.messages_ready, 0, "automatic DLX cycle must drop message");
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn overflow_behaviors_and_x_expires_and_delayed_exchange() {
+    let dir = tempdir().unwrap();
+    let (storage, broker) = open_test_broker(dir.path());
+
+    // 1. x-overflow = reject-publish returns ConfirmNack!
+    let mut reject_args = FieldTable::new();
+    reject_args.insert("x-max-length".into(), FieldValue::LongInt(1));
+    reject_args.insert(
+        "x-overflow".into(),
+        FieldValue::LongString("reject-publish".into()),
+    );
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "bounded-q",
+            QueueDeclareOptions {
+                arguments: reject_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let (conn_id, ch_id, mut rx) = register_and_open_channel(&broker, "/", "guest");
+    broker.confirm_select(conn_id, ch_id).unwrap();
+
+    broker
+        .basic_publish(
+            conn_id,
+            ch_id,
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "bounded-q".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"one"),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some((1, ChannelEvent::ConfirmAck { delivery_tag: 1, .. }))
+    ));
+
+    broker
+        .basic_publish(
+            conn_id,
+            ch_id,
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "bounded-q".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"two"),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some((1, ChannelEvent::ConfirmNack { delivery_tag: 2, .. }))
+    ));
+
+    // 2. x-delayed-message exchange delays routing until x-delay elapses.
+    let mut del_args = FieldTable::new();
+    del_args.insert(
+        "x-delayed-type".into(),
+        FieldValue::LongString("direct".into()),
+    );
+    broker
+        .declare_exchange(
+            Some("guest"),
+            "/",
+            "delay-ex",
+            ExchangeDeclareOptions {
+                exchange_type: "x-delayed-message".into(),
+                durable: true,
+                arguments: del_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker
+        .declare_queue(None, Some("guest"), "/", "delay-q", QueueDeclareOptions::default())
+        .unwrap();
+    broker
+        .bind_queue(None, Some("guest"), "/", "delay-q", "delay-ex", "rk", FieldTable::new())
+        .unwrap();
+
+    let mut msg_hdrs = FieldTable::new();
+    msg_hdrs.insert("x-delay".into(), FieldValue::LongInt(110));
+    broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: "delay-ex".into(),
+                routing_key: "rk".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties {
+                    delivery_mode: Some(2),
+                    headers: Some(msg_hdrs),
+                    ..Default::default()
+                },
+                body: Bytes::from_static(b"delayed-hello"),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Immediately: queue must still be empty.
+    assert_eq!(broker.get_queue_stats("/", "delay-q").unwrap().messages_ready, 0);
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    broker.run_maintenance_tick().await;
+    let delayed_got = broker
+        .management_get_messages("guest", "/", "delay-q", 1, false, false)
+        .await
+        .unwrap();
+    assert_eq!(delayed_got.len(), 1);
+    assert_eq!(delayed_got[0].body, Bytes::from_static(b"delayed-hello"));
+
+    // 3. x-expires auto-deletes unused queue after expiry.
+    let mut exp_q_args = FieldTable::new();
+    exp_q_args.insert("x-expires".into(), FieldValue::LongInt(80));
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "ephemeral-q",
+            QueueDeclareOptions {
+                arguments: exp_q_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(broker.get_queue_stats("/", "ephemeral-q").is_some());
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    broker.run_maintenance_tick().await;
+    assert!(broker.get_queue_stats("/", "ephemeral-q").is_none());
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn e2e_cycle_detection_alternate_exchange_cc_bcc_and_replication() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let (storage_a, broker_a) = open_test_broker(dir_a.path());
+    let (storage_b, broker_b) = open_test_broker(dir_b.path());
+
+    let captured: Arc<Mutex<Vec<RmqCommand>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured);
+    broker_a.set_replication_hook(Some(Arc::new(move |cmd| {
+        cap_clone.lock().push(cmd);
+        Ok(())
+    })));
+
+    // Declare alternate exchange + fallback queue.
+    broker_a
+        .declare_exchange(
+            Some("guest"),
+            "/",
+            "ae-ex",
+            ExchangeDeclareOptions {
+                exchange_type: "fanout".into(),
+                durable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker_a
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "ae-q",
+            QueueDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker_a
+        .bind_queue(None, Some("guest"), "/", "ae-q", "ae-ex", "", FieldTable::new())
+        .unwrap();
+
+    // E2E cycle: ex_a -> ex_b -> ex_a, with ex_a having alternate-exchange = ae-ex.
+    let mut ex_a_args = FieldTable::new();
+    ex_a_args.insert(
+        "alternate-exchange".into(),
+        FieldValue::LongString("ae-ex".into()),
+    );
+    broker_a
+        .declare_exchange(
+            Some("guest"),
+            "/",
+            "ex_a",
+            ExchangeDeclareOptions {
+                exchange_type: "direct".into(),
+                durable: true,
+                arguments: ex_a_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker_a
+        .declare_exchange(
+            Some("guest"),
+            "/",
+            "ex_b",
+            ExchangeDeclareOptions {
+                exchange_type: "direct".into(),
+                durable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker_a
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "target_q",
+            QueueDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker_a
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "bcc_q",
+            QueueDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    broker_a
+        .bind_exchange(Some("guest"), "/", "ex_b", "ex_a", "go", FieldTable::new())
+        .unwrap();
+    broker_a
+        .bind_exchange(Some("guest"), "/", "ex_a", "ex_b", "go", FieldTable::new())
+        .unwrap();
+    broker_a
+        .bind_queue(None, Some("guest"), "/", "target_q", "ex_b", "go", FieldTable::new())
+        .unwrap();
+    broker_a
+        .bind_queue(None, Some("guest"), "/", "bcc_q", "ex_a", "secret", FieldTable::new())
+        .unwrap();
+
+    // Publish with routing_key "go" and BCC ["secret"] -> hits cycle cleanly, reaches both queues once, strips BCC!
+    let mut hdrs = FieldTable::new();
+    hdrs.insert(
+        "CC".into(),
+        FieldValue::FieldArray(vec![FieldValue::LongString("go".into())]),
+    );
+    hdrs.insert(
+        "BCC".into(),
+        FieldValue::FieldArray(vec![FieldValue::LongString("secret".into())]),
+    );
+    broker_a
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: "ex_a".into(),
+                routing_key: "go".into(),
+                mandatory: true,
+                immediate: false,
+                properties: BasicProperties {
+                    headers: Some(hdrs),
+                    ..Default::default()
+                },
+                body: Bytes::from_static(b"e2e-payload"),
+            },
+        )
+        .await
+        .unwrap();
+
+    let m_target = broker_a
+        .management_get_messages("guest", "/", "target_q", 5, false, false)
+        .await
+        .unwrap();
+    assert_eq!(m_target.len(), 1);
+    let delivered_hdrs = m_target[0].properties.headers.as_ref().unwrap();
+    assert!(delivered_hdrs.contains_key("CC"));
+    assert!(!delivered_hdrs.contains_key("BCC"), "BCC must be stripped before delivery");
+
+    let m_bcc = broker_a
+        .management_get_messages("guest", "/", "bcc_q", 5, false, false)
+        .await
+        .unwrap();
+    assert_eq!(m_bcc.len(), 1);
+
+    // Unroutable key on ex_a falls back to alternate-exchange ae-ex -> ae-q.
+    broker_a
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: "ex_a".into(),
+                routing_key: "unmatched".into(),
+                mandatory: true,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"fallback-payload"),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(broker_a.get_queue_stats("/", "ae-q").unwrap().messages_ready, 1);
+
+    // Verify re-declare with mismatched durable raises PRECONDITION_FAILED 406.
+    let err = broker_a
+        .declare_exchange(
+            Some("guest"),
+            "/",
+            "ex_a",
+            ExchangeDeclareOptions {
+                exchange_type: "direct".into(),
+                durable: false,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, reply_code::PRECONDITION_FAILED);
+
+    // Replay all captured RmqCommands onto Broker B and verify state replication!
+    let cmds = captured.lock().clone();
+    assert!(!cmds.is_empty());
+    for cmd in cmds {
+        broker_b.apply_replicated_command(cmd).await.unwrap();
+    }
+    assert!(broker_b.get_exchange("/", "ex_a").is_some());
+    assert!(broker_b.get_queue_stats("/", "ae-q").is_some());
+    assert_eq!(broker_b.get_queue_stats("/", "ae-q").unwrap().messages_ready, 1);
+
+    // Verify competing consumers fair round-robin + QoS prefetch + disconnect requeue.
+    broker_a
+        .declare_queue(None, Some("guest"), "/", "rr-q", QueueDeclareOptions::default())
+        .unwrap();
+    let (c1, ch1, mut rx1) = register_and_open_channel(&broker_a, "/", "guest");
+    let (c2, ch2, mut rx2) = register_and_open_channel(&broker_a, "/", "guest");
+    broker_a.set_qos(c1, ch1, 0, 1, false).unwrap();
+    broker_a.set_qos(c2, ch2, 0, 1, false).unwrap();
+    broker_a
+        .basic_consume(
+            c1,
+            ch1,
+            ConsumeOptions {
+                queue: "rr-q".into(),
+                consumer_tag: "ct1".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker_a
+        .basic_consume(
+            c2,
+            ch2,
+            ConsumeOptions {
+                queue: "rr-q".into(),
+                consumer_tag: "ct2".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    for i in 1..=3 {
+        broker_a
+            .management_publish(
+                "guest",
+                "/",
+                PublishRequest {
+                    exchange: String::new(),
+                    routing_key: "rr-q".into(),
+                    mandatory: false,
+                    immediate: false,
+                    properties: BasicProperties::default(),
+                    body: Bytes::from(format!("m{i}")),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    // Both consumers hold 1 message (prefetch=1), 3rd remains ready in queue.
+    let ev1 = rx1.recv().await.unwrap();
+    let ev2 = rx2.recv().await.unwrap();
+    assert!(matches!(ev1, (1, ChannelEvent::Deliver(ref d)) if d.body == Bytes::from_static(b"m1")));
+    assert!(matches!(ev2, (1, ChannelEvent::Deliver(ref d)) if d.body == Bytes::from_static(b"m2")));
+    assert_eq!(broker_a.get_queue_stats("/", "rr-q").unwrap().messages_ready, 1);
+
+    // Disconnect c1 without acking -> m1 is requeued to head with redelivered=true.
+    broker_a.close_connection(c1);
+    // Ack m2 on c2 -> c2 immediately receives requeued m1 with redelivered=true!
+    let dtag2 = match ev2 {
+        (_, ChannelEvent::Deliver(d)) => d.delivery_tag,
+        _ => unreachable!(),
+    };
+    broker_a.basic_ack(c2, ch2, dtag2, false).unwrap();
+    let redelivered = rx2.recv().await.unwrap();
+    match redelivered {
+        (_, ChannelEvent::Deliver(d)) => {
+            assert_eq!(d.body, Bytes::from_static(b"m1"));
+            assert!(d.redelivered, "requeued message after disconnect must have redelivered=true");
+        }
+        other => panic!("expected redelivered message, got {other:?}"),
+    }
+
+    broker_a.shutdown().await.unwrap();
+    broker_b.shutdown().await.unwrap();
+    storage_a.shutdown().await.unwrap();
+    storage_b.shutdown().await.unwrap();
+}

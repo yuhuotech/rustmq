@@ -1,0 +1,100 @@
+# RustMQ 统一配置文件模板
+# 单机与集群共用同一个 rustmq 二进制文件，仅需调整 [cluster] 配置段即可切换模式。
+
+[node]
+node_id = 1
+data_dir = "./data/rustmq"
+log_level = "info"
+# 内存上限（支持 KiB/MiB/GiB/KB/MB/GB 或纯字节数），高水位触发流控背压
+max_memory_bytes = "4GiB"
+
+[cluster]
+# "standalone"（单机零共识开销） | "cluster"（3/5 节点 Multi-Raft 高可用集群）
+mode = "standalone"
+raft_listen_addr = "0.0.0.0:19000"
+advertise_addr = "127.0.0.1"
+default_replication_factor = 1
+data_shard_count = 16
+# 集群模式下填写全部初始对等节点（运行期也支持通过 Admin API 动态增删节点）：
+# peers = [
+#   { id = 1, addr = "10.0.0.11:19000" },
+#   { id = 2, addr = "10.0.0.12:19000" },
+#   { id = 3, addr = "10.0.0.13:19000" },
+# ]
+peers = []
+
+[storage]
+# 单个分段日志文件大小（推荐生产 1GiB，开发测试可设为 64MiB）
+segment_size = "1GiB"
+# 刷盘策略："group_commit"（攒批 fsync，兼顾不丢消息与高吞吐）| "sync" | "async"
+flush_policy = "group_commit"
+# 0 表示立即刷盘并自动合并在途请求（低延迟）；>0 表示最多等待指定毫秒以增大单次批次
+group_commit_interval_ms = 0
+group_commit_max_batch_bytes = "4MiB"
+# 磁盘使用率保护水位 (0.0, 1.0)
+disk_usage_watermark = 0.85
+# 后台过期分段日志清理与压缩检查周期（秒）
+retention_check_interval_secs = 60
+
+[tls]
+# 开启后为 AMQPS (5671)、RocketMQ TLS 及 Multi-Raft 内部通信提供纯 Rust TLS/mTLS 加密
+enabled = false
+# cert_path = "/etc/rustmq/server.crt"
+# key_path = "/etc/rustmq/server.key"
+# client_ca_path = "/etc/rustmq/ca.crt"
+raft_tls_enabled = false
+rocketmq_tls_enabled = false
+
+[rabbitmq]
+enabled = true
+# 5672 端口原生自动识别 AMQP 0-9-1 与 ISO AMQP 1.0（RabbitMQ 4.0 模式）
+amqp_listen_addr = "0.0.0.0:5672"
+# amqps_listen_addr = "0.0.0.0:5671"
+amqp10_enabled = true
+management_listen_addr = "0.0.0.0:15672"
+# RabbitMQ Stream 二进制协议（5552）
+stream_enabled = true
+stream_listen_addr = "0.0.0.0:5552"
+# MQTT 3.1.1 / 5.0 协议适配（1883）
+mqtt_enabled = true
+mqtt_listen_addr = "0.0.0.0:1883"
+# STOMP 1.0 / 1.1 / 1.2 协议适配（61613）
+stomp_enabled = true
+stomp_listen_addr = "0.0.0.0:61613"
+default_user = "guest"
+default_pass = "guest"
+default_vhost = "/"
+heartbeat_secs = 60
+# AMQP 0-9-1 规范要求最小为 4096 字节
+frame_max = 131072
+enable_delayed_exchange = true
+enable_consistent_hash_exchange = true
+enable_random_exchange = true
+shovels = []
+federation_upstreams = []
+
+[rabbitmq.jwt_auth]
+enabled = false
+hs256_secret = ""
+resource_server_id = "rustmq"
+
+[rocketmq]
+enabled = true
+namesrv_listen_addr = "0.0.0.0:9876"
+broker_listen_addr = "0.0.0.0:10911"
+vip_listen_addr = "0.0.0.0:10909"
+grpc_proxy_listen_addr = "0.0.0.0:8081"
+cluster_name = "DefaultCluster"
+auto_create_topic = true
+auto_create_subscription_group = true
+message_retention_hours = 72
+delay_levels = "1s 5s 10s 30s 1m 2m 3m 4m 5m 6m 7m 8m 9m 10m 20m 30m 1h 2h"
+acl_enabled = false
+acl_accounts = []
+enable_lmq = true
+namespace_isolation = true
+
+[observability]
+admin_listen_addr = "0.0.0.0:9090"
+prometheus_enabled = true
+embed_web_ui = true

@@ -1,0 +1,25 @@
+[package]
+name = "rustmq-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+bytes.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+redb.workspace = true
+rustmq-common.workspace = true
+rustmq-config.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

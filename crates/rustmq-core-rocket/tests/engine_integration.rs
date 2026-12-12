@@ -1,0 +1,1158 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use parking_lot::Mutex;
+use rustmq_common::{ByteSize, RustMqError, now_millis};
+use rustmq_config::{FlushPolicy, RustMqConfig};
+use rustmq_core_rocket::constants::{
+    PROPERTY_DELAY_TIME_LEVEL, PROPERTY_INNER_MULTI_DISPATCH, PROPERTY_KEYS, PROPERTY_SHARDING_KEY,
+    PROPERTY_TAGS, PROPERTY_TIMER_DELIVER_MS, PULL_SYS_FLAG_SUSPEND,
+    SYS_FLAG_TRANSACTION_PREPARED_TYPE, dlq_topic, retry_topic,
+};
+use rustmq_core_rocket::{
+    ACL_ACCESS_KEY, ACL_SIGNATURE, AclCredential, BrokerError, BrokerStorageOptions,
+    EndTransactionRequest, PopMessageRequest, PullMessageRequest, PullStatus, PutMessageRequest,
+    RocketMqBroker, RocketReplicatedCommand, SendMsgBackRequest, SubscriptionFilter,
+    SubscriptionGroupConfig, TopicConfig, TransactionCommitState, compute_signature,
+};
+use rustmq_storage::{HashIndexConfig, KvNamespace, KvStore, StorageHub};
+use tempfile::tempdir;
+
+fn make_test_config(data_dir: &std::path::Path) -> RustMqConfig {
+    let mut cfg = RustMqConfig::default();
+    cfg.node.data_dir = data_dir.to_path_buf();
+    cfg.storage.segment_size = ByteSize(1024 * 1024);
+    cfg.storage.group_commit_max_batch_bytes = ByteSize(256 * 1024);
+    cfg.storage.flush_policy = FlushPolicy::Sync;
+    cfg.rabbitmq.enabled = false;
+    cfg.rocketmq.enabled = true;
+    cfg.rocketmq.delay_levels =
+        "60ms 120ms 180ms 240ms 300ms 400ms 500ms 600ms 700ms 800ms 900ms 1s 2s 3s 4s 5s 6s 7s"
+            .to_string();
+    cfg.validate().unwrap();
+    cfg
+}
+
+fn born_addr() -> SocketAddr {
+    "127.0.0.1:45000".parse().unwrap()
+}
+
+#[tokio::test]
+async fn durability_restart_and_consumequeue_rebuild_and_namespace_isolation() {
+    let dir = tempdir().unwrap();
+    let cfg = make_test_config(dir.path());
+
+    // 1. Open, write topics, sub groups, offsets, messages, and verify RabbitMQ namespace untouched.
+    let (msg_id_0, uniq_key_0) = {
+        let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+        let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+        broker
+            .upsert_topic(TopicConfig::new("orders", 4, 4))
+            .unwrap();
+        let mut sg = SubscriptionGroupConfig::default_for_group("cg-orders");
+        sg.retry_max_times = 3;
+        broker.upsert_subscription_group(sg).unwrap();
+
+        let mut props = BTreeMap::new();
+        props.insert(PROPERTY_TAGS.into(), "Paid".into());
+        props.insert(PROPERTY_KEYS.into(), "order-1001".into());
+        props.insert("amount".into(), "250".into());
+
+        let res = broker
+            .put_message(PutMessageRequest {
+                producer_group: "pg-orders".into(),
+                topic: "orders".into(),
+                default_topic: None,
+                default_topic_queue_nums: None,
+                queue_id: Some(1),
+                sys_flag: 0,
+                flag: 0,
+                born_timestamp: now_millis() as i64,
+                born_host: born_addr(),
+                reconsume_times: 0,
+                body: Bytes::from_static(b"order-payload-1001"),
+                properties: props,
+            })
+            .await
+            .unwrap();
+
+        broker
+            .update_consumer_offset("cg-orders", "orders", 1, 1)
+            .unwrap();
+
+        // Confirm RocketMQ strictly never touches RabbitMQ namespaces.
+        assert!(
+            storage
+                .meta_kv()
+                .scan_prefix(KvNamespace::RabbitMqMeta, b"")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            storage
+                .meta_kv()
+                .scan_prefix(KvNamespace::RabbitMqQueueState, b"")
+                .unwrap()
+                .is_empty()
+        );
+
+        broker.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
+        (res.offset_msg_id, res.msg_id)
+    };
+
+    // 2. Wipe consumequeue directory to prove full CommitLog -> ConsumeQueue & Key rebuild on restart!
+    fs::remove_dir_all(cfg.rocketmq_data_dir().join("consumequeue")).unwrap();
+
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    assert_eq!(broker.get_topic("orders").unwrap().read_queue_nums, 4);
+    assert_eq!(
+        broker
+            .get_subscription_group("cg-orders")
+            .unwrap()
+            .retry_max_times,
+        3
+    );
+    assert_eq!(
+        broker.query_consumer_offset("cg-orders", "orders", 1),
+        Some(1)
+    );
+    assert_eq!(broker.get_max_offset("orders", 1), 1);
+
+    // Pull rebuilt message via SQL92 filter
+    let pull = broker
+        .pull_message(PullMessageRequest {
+            consumer_group: "cg-orders".into(),
+            topic: "orders".into(),
+            queue_id: 1,
+            queue_offset: 0,
+            max_msg_nums: 10,
+            sys_flag: 0,
+            commit_offset: -1,
+            suspend_timeout_ms: 0,
+            filter: SubscriptionFilter::Sql92("amount >= 200 AND TAGS = 'Paid'".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(pull.status, PullStatus::Found);
+    assert_eq!(pull.messages.len(), 1);
+    assert_eq!(pull.messages[0].body, Bytes::from_static(b"order-payload-1001"));
+
+    // Verify VIEW_MESSAGE_BY_ID and QUERY_MESSAGE survived rebuild
+    let by_offset_id = broker.view_message_by_id(Some("orders"), &msg_id_0).unwrap();
+    assert_eq!(by_offset_id.body, Bytes::from_static(b"order-payload-1001"));
+    let by_uniq = broker.view_message_by_id(Some("orders"), &uniq_key_0).unwrap();
+    assert_eq!(by_uniq.body, Bytes::from_static(b"order-payload-1001"));
+    let by_key = broker
+        .query_messages_by_key("orders", "order-1001", 10, 0, 0)
+        .unwrap();
+    assert_eq!(by_key.len(), 1);
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn delay_levels_and_5x_timer_wheel_and_retry_dlq_flow() {
+    let dir = tempdir().unwrap();
+    let cfg = make_test_config(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    // 4.x level 1 delay (60ms in test config)
+    let mut props_4x = BTreeMap::new();
+    props_4x.insert(PROPERTY_DELAY_TIME_LEVEL.into(), "1".into());
+    broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-delay".into(),
+            topic: "delay-topic".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"delayed-4x"),
+            properties: props_4x,
+        })
+        .await
+        .unwrap();
+
+    // 5.x arbitrary millisecond timer (100ms)
+    let mut props_5x = BTreeMap::new();
+    props_5x.insert(
+        PROPERTY_TIMER_DELIVER_MS.into(),
+        (now_millis() + 100).to_string(),
+    );
+    broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-delay".into(),
+            topic: "delay-topic".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"delayed-5x"),
+            properties: props_5x,
+        })
+        .await
+        .unwrap();
+
+    // Immediately invisible on real target topic
+    assert_eq!(broker.get_max_offset("delay-topic", 0), 0);
+
+    // Long-poll waits for 4.x delayed message delivery
+    let pull1 = broker
+        .pull_message(PullMessageRequest {
+            consumer_group: "cg-delay".into(),
+            topic: "delay-topic".into(),
+            queue_id: 0,
+            queue_offset: 0,
+            max_msg_nums: 10,
+            sys_flag: PULL_SYS_FLAG_SUSPEND,
+            commit_offset: -1,
+            suspend_timeout_ms: 2_000,
+            filter: SubscriptionFilter::Tag("*".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(pull1.status, PullStatus::Found);
+    assert_eq!(pull1.messages[0].body, Bytes::from_static(b"delayed-4x"));
+
+    // Wait for 5.x timer message
+    let mut received = pull1.messages;
+    if received.len() < 2 {
+        let pull2 = broker
+            .pull_message(PullMessageRequest {
+                consumer_group: "cg-delay".into(),
+                topic: "delay-topic".into(),
+                queue_id: 0,
+                queue_offset: pull1.next_begin_offset,
+                max_msg_nums: 10,
+                sys_flag: PULL_SYS_FLAG_SUSPEND,
+                commit_offset: -1,
+                suspend_timeout_ms: 2_000,
+                filter: SubscriptionFilter::Tag("*".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(pull2.status, PullStatus::Found);
+        received.extend(pull2.messages);
+    }
+    assert_eq!(received.len(), 2);
+    assert_eq!(received[1].body, Bytes::from_static(b"delayed-5x"));
+
+    // SendMsgBack -> %RETRY% -> %DLQ%
+    let mut sg = SubscriptionGroupConfig::default_for_group("cg-retry");
+    sg.retry_max_times = 1;
+    broker.upsert_subscription_group(sg).unwrap();
+
+    broker
+        .send_msg_back(SendMsgBackRequest {
+            commit_log_offset: received[0].physical_offset,
+            group: "cg-retry".into(),
+            delay_level: 1, // 60ms
+            origin_msg_id: Some(received[0].msg_id()),
+            origin_topic: Some("delay-topic".into()),
+            max_reconsume_times: Some(1),
+        })
+        .await
+        .unwrap();
+
+    let retry_t = retry_topic("cg-retry");
+    let retry_pull = broker
+        .pull_message(PullMessageRequest {
+            consumer_group: "cg-retry".into(),
+            topic: retry_t,
+            queue_id: 0,
+            queue_offset: 0,
+            max_msg_nums: 10,
+            sys_flag: PULL_SYS_FLAG_SUSPEND,
+            commit_offset: -1,
+            suspend_timeout_ms: 2_000,
+            filter: SubscriptionFilter::Tag("*".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(retry_pull.status, PullStatus::Found);
+    assert_eq!(retry_pull.messages[0].reconsume_times, 1);
+
+    // Next send_msg_back hits reconsumeTimes (1) >= maxReconsumeTimes (1) -> straight to %DLQ%
+    broker
+        .send_msg_back(SendMsgBackRequest {
+            commit_log_offset: retry_pull.messages[0].physical_offset,
+            group: "cg-retry".into(),
+            delay_level: 0,
+            origin_msg_id: None,
+            origin_topic: None,
+            max_reconsume_times: Some(1),
+        })
+        .await
+        .unwrap();
+
+    let dlq_t = dlq_topic("cg-retry");
+    let dlq_pull = broker
+        .pull_message(PullMessageRequest {
+            consumer_group: "cg-retry".into(),
+            topic: dlq_t,
+            queue_id: 0,
+            queue_offset: 0,
+            max_msg_nums: 10,
+            sys_flag: 0,
+            commit_offset: -1,
+            suspend_timeout_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(dlq_pull.status, PullStatus::Found);
+    assert_eq!(dlq_pull.messages[0].body, Bytes::from_static(b"delayed-4x"));
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn acl_and_backpressure_and_pop_revive_and_tx_rollback() {
+    let dir = tempdir().unwrap();
+    let mut cfg = make_test_config(dir.path());
+    cfg.rocketmq.acl_enabled = true;
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    broker
+        .upsert_acl_credential(AclCredential {
+            access_key: "ak-prod".into(),
+            secret_key: "sk-secret".into(),
+            admin: true,
+            default_topic_perm: "PUB|SUB".into(),
+            default_group_perm: "PUB|SUB".into(),
+            topic_perms: Default::default(),
+            group_perms: Default::default(),
+        })
+        .unwrap();
+
+    // ACL failure without signature & success with valid HMAC-SHA1
+    let mut ext = BTreeMap::new();
+    ext.insert("topic".into(), "t1".into());
+    assert!(matches!(
+        broker.verify_acl(&ext, b"hi"),
+        Err(BrokerError::AuthFailed(_))
+    ));
+    ext.insert(ACL_ACCESS_KEY.into(), "ak-prod".into());
+    let sig = compute_signature("sk-secret", &ext, b"hi");
+    ext.insert(ACL_SIGNATURE.into(), sig);
+    broker.verify_acl(&ext, b"hi").unwrap();
+
+    // Backpressure hook returns SystemBusy on writes
+    broker.set_system_busy(true);
+    let busy_err = broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg".into(),
+            topic: "pop-topic".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"blocked"),
+            properties: BTreeMap::new(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(busy_err, BrokerError::SystemBusy(_)));
+    broker.set_system_busy(false);
+
+    // 2PC Transaction half + rollback leaves target topic empty
+    let half = broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-tx".into(),
+            topic: "tx-topic".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: SYS_FLAG_TRANSACTION_PREPARED_TYPE,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"rollback-me"),
+            properties: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(broker.get_max_offset("tx-topic", 0), 0);
+
+    broker
+        .end_transaction(EndTransactionRequest {
+            producer_group: "pg-tx".into(),
+            tran_state_table_offset: half.queue_offset,
+            commit_log_offset: half.commit_log_offset,
+            commit_or_rollback: TransactionCommitState::Rollback,
+            from_transaction_check: false,
+            msg_id: Some(half.msg_id),
+            transaction_id: half.transaction_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(broker.get_max_offset("tx-topic", 0), 0);
+
+    // 5.x Pop -> ChangeInvisibleDuration -> Expire -> Revive -> Pop again -> Ack
+    broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-pop".into(),
+            topic: "pop-topic".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"pop-revive-msg"),
+            properties: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    let pop1 = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-pop".into(),
+            topic: "pop-topic".into(),
+            queue_id: 0,
+            max_msg_nums: 8,
+            invisible_time_ms: 10_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pop1.items.len(), 1);
+    let handle1 = pop1.items[0].receipt_handle.clone();
+
+    // Shorten invisible time to 80ms so Revive worker fires promptly
+    let handle2 = broker
+        .change_invisible_duration("cg-pop", "pop-topic", &handle1, 80)
+        .unwrap();
+    assert_ne!(handle1, handle2);
+    // Old handle is invalidated
+    assert!(broker.ack_message("cg-pop", "pop-topic", &handle1).is_err());
+
+    // Long-poll pop waits for Revive worker to re-enqueue into %RETRY%cg-pop
+    let pop2 = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-pop".into(),
+            topic: "pop-topic".into(),
+            queue_id: 0,
+            max_msg_nums: 8,
+            invisible_time_ms: 5_000,
+            poll_time_ms: 2_000,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pop2.items.len(), 1);
+    assert_eq!(pop2.items[0].message.body, Bytes::from_static(b"pop-revive-msg"));
+    assert_eq!(pop2.items[0].message.reconsume_times, 1);
+
+    broker
+        .ack_message("cg-pop", "pop-topic", &pop2.items[0].receipt_handle)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn hash_index_multi_segment_query_time_range_and_recovery() {
+    let dir = tempdir().unwrap();
+    let cfg = make_test_config(dir.path());
+    let storage_opts = BrokerStorageOptions {
+        hash_index_config: HashIndexConfig {
+            hash_slot_num: 16,
+            max_index_num: 6,
+            max_files: 64,
+        },
+        cq_entries_per_segment: 64,
+    };
+
+    let (t_before_late, uniq_early, offset_id_late) = {
+        let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+        let broker =
+            RocketMqBroker::open_with_storage_options(&cfg, Arc::clone(&storage), storage_opts)
+                .unwrap();
+
+        let mut early_uniq = String::new();
+        for i in 0..4 {
+            let mut props = BTreeMap::new();
+            props.insert(PROPERTY_KEYS.into(), format!("shared-key batch-early k-{i}"));
+            let res = broker
+                .put_message(PutMessageRequest {
+                    producer_group: "pg-idx".into(),
+                    topic: "idx-topic".into(),
+                    default_topic: None,
+                    default_topic_queue_nums: None,
+                    queue_id: Some(0),
+                    sys_flag: 0,
+                    flag: 0,
+                    born_timestamp: now_millis() as i64,
+                    born_host: born_addr(),
+                    reconsume_times: 0,
+                    body: Bytes::from(format!("early-{i}")),
+                    properties: props,
+                })
+                .await
+                .unwrap();
+            if i == 0 {
+                early_uniq = res.msg_id;
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let split_ts = now_millis() as i64;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let mut last_offset_id = String::new();
+        for i in 0..3 {
+            let mut props = BTreeMap::new();
+            props.insert(PROPERTY_KEYS.into(), format!("shared-key batch-late l-{i}"));
+            let res = broker
+                .put_message(PutMessageRequest {
+                    producer_group: "pg-idx".into(),
+                    topic: "idx-topic".into(),
+                    default_topic: None,
+                    default_topic_queue_nums: None,
+                    queue_id: Some(0),
+                    sys_flag: 0,
+                    flag: 0,
+                    born_timestamp: now_millis() as i64,
+                    born_host: born_addr(),
+                    reconsume_times: 0,
+                    body: Bytes::from(format!("late-{i}")),
+                    properties: props,
+                })
+                .await
+                .unwrap();
+            last_offset_id = res.offset_msg_id;
+        }
+
+        // Multiple .hidx segments must have rolled.
+        assert!(
+            broker.hash_index_file_count() >= 3,
+            "expected >= 3 rolled .hidx segments, got {}",
+            broker.hash_index_file_count()
+        );
+
+        // Zero unbounded key index growth in redb!
+        assert!(
+            storage
+                .meta_kv()
+                .scan_prefix(KvNamespace::RocketMqMeta, b"uniq_idx/")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            storage
+                .meta_kv()
+                .scan_prefix(KvNamespace::RocketMqMeta, b"key_idx/")
+                .unwrap()
+                .is_empty()
+        );
+
+        // Query across all rolled segments.
+        let all_shared = broker
+            .query_messages_by_key("idx-topic", "shared-key", 16, 0, 0)
+            .unwrap();
+        assert_eq!(all_shared.len(), 7);
+
+        // Respect maxNum limit.
+        let limited = broker
+            .query_messages_by_key("idx-topic", "shared-key", 3, 0, 0)
+            .unwrap();
+        assert_eq!(limited.len(), 3);
+
+        // Exact millisecond time-range filtering across rolled segments.
+        let only_late = broker
+            .query_messages_by_key("idx-topic", "shared-key", 16, split_ts, i64::MAX)
+            .unwrap();
+        assert_eq!(only_late.len(), 3);
+        assert!(only_late.iter().all(|m| m.body.starts_with(b"late-")));
+
+        let only_early = broker
+            .query_messages_by_key("idx-topic", "shared-key", 16, 1, split_ts)
+            .unwrap();
+        assert_eq!(only_early.len(), 4);
+        assert!(only_early.iter().all(|m| m.body.starts_with(b"early-")));
+
+        // VIEW_MESSAGE_BY_ID via UNIQ_KEY (with and without topic) and offsetMsgId.
+        let by_uniq_scoped = broker
+            .view_message_by_id(Some("idx-topic"), &early_uniq)
+            .unwrap();
+        assert_eq!(by_uniq_scoped.body, Bytes::from_static(b"early-0"));
+        let by_uniq_global = broker.view_message_by_id(None, &early_uniq).unwrap();
+        assert_eq!(by_uniq_global.body, Bytes::from_static(b"early-0"));
+        let by_offset_id = broker.view_message_by_id(None, &last_offset_id).unwrap();
+        assert_eq!(by_offset_id.body, Bytes::from_static(b"late-2"));
+
+        broker.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
+        (split_ts, early_uniq, last_offset_id)
+    };
+
+    // Wipe index/ directory completely and verify CommitLog -> HashIndexLog rebuild on restart!
+    fs::remove_dir_all(cfg.rocketmq_data_dir().join("index")).unwrap();
+
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker =
+        RocketMqBroker::open_with_storage_options(&cfg, Arc::clone(&storage), storage_opts)
+            .unwrap();
+
+    let rebuilt_all = broker
+        .query_messages_by_key("idx-topic", "shared-key", 16, 0, 0)
+        .unwrap();
+    assert_eq!(rebuilt_all.len(), 7);
+    let rebuilt_late = broker
+        .query_messages_by_key("idx-topic", "shared-key", 16, t_before_late, i64::MAX)
+        .unwrap();
+    assert_eq!(rebuilt_late.len(), 3);
+    assert_eq!(
+        broker.view_message_by_id(None, &uniq_early).unwrap().body,
+        Bytes::from_static(b"early-0")
+    );
+    assert_eq!(
+        broker
+            .view_message_by_id(None, &offset_id_late)
+            .unwrap()
+            .body,
+        Bytes::from_static(b"late-2")
+    );
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn retention_gc_reclaims_commitlog_hash_index_and_consumequeue() {
+    let dir = tempdir().unwrap();
+    let mut cfg = make_test_config(dir.path());
+    cfg.storage.segment_size = ByteSize(64 * 1024);
+    cfg.storage.group_commit_max_batch_bytes = ByteSize(64 * 1024);
+    cfg.validate().unwrap();
+
+    let storage_opts = BrokerStorageOptions {
+        hash_index_config: HashIndexConfig {
+            hash_slot_num: 8,
+            max_index_num: 4,
+            max_files: 64,
+        },
+        cq_entries_per_segment: 4,
+    };
+
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker =
+        RocketMqBroker::open_with_storage_options(&cfg, Arc::clone(&storage), storage_opts)
+            .unwrap();
+
+    // Write 10 messages of 20 KiB each (~200 KiB > 3 CommitLog segments, >= 3 CQ segments, >= 5 .hidx segments).
+    let payload = Bytes::from(vec![b'X'; 20 * 1024]);
+    for i in 0..10 {
+        let mut props = BTreeMap::new();
+        props.insert(PROPERTY_KEYS.into(), format!("gc-k-{i}"));
+        broker
+            .put_message(PutMessageRequest {
+                producer_group: "pg-gc".into(),
+                topic: "gc-topic".into(),
+                default_topic: None,
+                default_topic_queue_nums: None,
+                queue_id: Some(0),
+                sys_flag: 0,
+                flag: 0,
+                born_timestamp: now_millis() as i64,
+                born_host: born_addr(),
+                reconsume_times: 0,
+                body: payload.clone(),
+                properties: props,
+            })
+            .await
+            .unwrap();
+    }
+
+    let idx_files_before = broker.hash_index_file_count();
+    assert!(idx_files_before >= 4);
+    assert_eq!(broker.runtime_stats().commit_log_min_offset, 0);
+    assert_eq!(broker.get_min_offset("gc-topic", 0), 0);
+
+    // Let sealed segments age past retention threshold, then append 1 fresh message to active segment.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-gc".into(),
+            topic: "gc-topic".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"fresh-surviving-msg"),
+            properties: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    let deleted = broker
+        .run_retention_gc(Duration::from_millis(20))
+        .await
+        .unwrap();
+    assert!(deleted >= 3, "expected CommitLog+HashIndex+CQ deletions, got {deleted}");
+    assert!(
+        broker.runtime_stats().commit_log_min_offset > 0,
+        "CommitLog min_offset must advance after retention GC"
+    );
+    assert!(
+        broker.hash_index_file_count() < idx_files_before,
+        "expired HashIndexLog segments must be deleted"
+    );
+    assert!(
+        broker.get_min_offset("gc-topic", 0) >= 4,
+        "ConsumeQueue min_index must advance past expired CommitLog entries, got {}",
+        broker.get_min_offset("gc-topic", 0)
+    );
+
+    // Fresh message at tail remains readable.
+    let tail_offset = broker.get_max_offset("gc-topic", 0) - 1;
+    let pull = broker
+        .pull_message(PullMessageRequest {
+            consumer_group: "cg-gc".into(),
+            topic: "gc-topic".into(),
+            queue_id: 0,
+            queue_offset: tail_offset,
+            max_msg_nums: 4,
+            sys_flag: 0,
+            commit_offset: -1,
+            suspend_timeout_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(pull.status, PullStatus::Found);
+    assert_eq!(pull.messages[0].body, Bytes::from_static(b"fresh-surviving-msg"));
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn strict_fifo_pop_serializes_same_message_group_until_ack_or_revive() {
+    let dir = tempdir().unwrap();
+    let cfg = make_test_config(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    for body in ["fifo-msg-1", "fifo-msg-2", "fifo-msg-3"] {
+        let mut props = BTreeMap::new();
+        props.insert(PROPERTY_SHARDING_KEY.into(), "order-group-42".into());
+        broker
+            .put_message(PutMessageRequest {
+                producer_group: "pg-fifo".into(),
+                topic: "fifo-topic".into(),
+                default_topic: None,
+                default_topic_queue_nums: None,
+                queue_id: Some(0),
+                sys_flag: 0,
+                flag: 0,
+                born_timestamp: now_millis() as i64,
+                born_host: born_addr(),
+                reconsume_times: 0,
+                body: Bytes::from(body),
+                properties: props,
+            })
+            .await
+            .unwrap();
+    }
+
+    // 1st Pop asks for up to 8 messages, MUST receive ONLY msg1 because msg2 shares MessageGroup!
+    let pop1 = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-fifo".into(),
+            topic: "fifo-topic".into(),
+            queue_id: 0,
+            max_msg_nums: 8,
+            invisible_time_ms: 10_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pop1.items.len(), 1);
+    assert_eq!(pop1.items[0].message.body, Bytes::from_static(b"fifo-msg-1"));
+    assert_eq!(pop1.rest_num, 2);
+
+    // 2nd Pop BEFORE Acking msg1 MUST return empty (msg2 strictly blocked!).
+    let blocked = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-fifo".into(),
+            topic: "fifo-topic".into(),
+            queue_id: 0,
+            max_msg_nums: 8,
+            invisible_time_ms: 10_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: true,
+        })
+        .await
+        .unwrap();
+    assert!(blocked.items.is_empty());
+
+    // Ack msg1 -> immediately unlocks MessageGroup -> 2nd Pop delivers ONLY msg2 (msg3 still blocked!).
+    broker
+        .ack_message("cg-fifo", "fifo-topic", &pop1.items[0].receipt_handle)
+        .unwrap();
+    let pop2 = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-fifo".into(),
+            topic: "fifo-topic".into(),
+            queue_id: 0,
+            max_msg_nums: 8,
+            invisible_time_ms: 100, // Short invisible timeout to test Revive lock release
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pop2.items.len(), 1);
+    assert_eq!(pop2.items[0].message.body, Bytes::from_static(b"fifo-msg-2"));
+
+    // Do NOT ack msg2; wait for invisible timeout + Revive worker.
+    // Revive MUST re-deliver msg2 FIRST (never letting msg3 overtake msg2!).
+    let pop2_revived = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-fifo".into(),
+            topic: "fifo-topic".into(),
+            queue_id: 0,
+            max_msg_nums: 8,
+            invisible_time_ms: 5_000,
+            poll_time_ms: 2_000,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pop2_revived.items.len(), 1);
+    assert_eq!(
+        pop2_revived.items[0].message.body,
+        Bytes::from_static(b"fifo-msg-2")
+    );
+    assert_eq!(pop2_revived.items[0].message.reconsume_times, 1);
+
+    // Ack revived msg2 -> msg3 is finally delivered!
+    broker
+        .ack_message(
+            "cg-fifo",
+            "fifo-topic",
+            &pop2_revived.items[0].receipt_handle,
+        )
+        .unwrap();
+    let pop3 = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-fifo".into(),
+            topic: "fifo-topic".into(),
+            queue_id: 0,
+            max_msg_nums: 8,
+            invisible_time_ms: 5_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pop3.items.len(), 1);
+    assert_eq!(pop3.items[0].message.body, Bytes::from_static(b"fifo-msg-3"));
+    broker
+        .ack_message("cg-fifo", "fifo-topic", &pop3.items[0].receipt_handle)
+        .unwrap();
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn lmq_multi_dispatch_writes_once_and_recovers_on_restart() {
+    let dir = tempdir().unwrap();
+    let cfg = make_test_config(dir.path());
+
+    let expected_phy_offset = {
+        let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+        let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+        let mut props = BTreeMap::new();
+        props.insert(
+            PROPERTY_INNER_MULTI_DISPATCH.into(),
+            "%LMQ%room-101,%LMQ%room-202".into(),
+        );
+        let put_res = broker
+            .put_message(PutMessageRequest {
+                producer_group: "pg-lmq".into(),
+                topic: "mqtt-root".into(),
+                default_topic: None,
+                default_topic_queue_nums: None,
+                queue_id: Some(0),
+                sys_flag: 0,
+                flag: 0,
+                born_timestamp: now_millis() as i64,
+                born_host: born_addr(),
+                reconsume_times: 0,
+                body: Bytes::from_static(b"lmq-broadcast-event"),
+                properties: props,
+            })
+            .await
+            .unwrap();
+
+        // LMQ queues must NOT bloat user topic table.
+        let user_topics: Vec<String> = broker
+            .all_topics()
+            .into_iter()
+            .map(|t| t.topic_name)
+            .collect();
+        assert!(user_topics.contains(&"mqtt-root".to_string()));
+        assert!(!user_topics.iter().any(|t| t.starts_with("%LMQ%")));
+
+        // Pull from primary topic and BOTH %LMQ% queues -> exact same CommitLog physical_offset (written ONCE!).
+        for target in ["mqtt-root", "%LMQ%room-101", "%LMQ%room-202"] {
+            let pull = broker
+                .pull_message(PullMessageRequest {
+                    consumer_group: "cg-lmq".into(),
+                    topic: target.into(),
+                    queue_id: 0,
+                    queue_offset: 0,
+                    max_msg_nums: 4,
+                    sys_flag: 0,
+                    commit_offset: -1,
+                    suspend_timeout_ms: 0,
+                    filter: SubscriptionFilter::Tag("*".into()),
+                })
+                .await
+                .unwrap();
+            assert_eq!(pull.status, PullStatus::Found);
+            assert_eq!(pull.messages.len(), 1);
+            assert_eq!(
+                pull.messages[0].body,
+                Bytes::from_static(b"lmq-broadcast-event")
+            );
+            assert_eq!(pull.messages[0].physical_offset, put_res.commit_log_offset);
+        }
+
+        broker.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
+        put_res.commit_log_offset
+    };
+
+    // Wipe consumequeue/ and verify CommitLog replay restores BOTH primary topic and all %LMQ% queues.
+    fs::remove_dir_all(cfg.rocketmq_data_dir().join("consumequeue")).unwrap();
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    for target in ["mqtt-root", "%LMQ%room-101", "%LMQ%room-202"] {
+        let pull = broker
+            .pull_message(PullMessageRequest {
+                consumer_group: "cg-lmq".into(),
+                topic: target.into(),
+                queue_id: 0,
+                queue_offset: 0,
+                max_msg_nums: 4,
+                sys_flag: 0,
+                commit_offset: -1,
+                suspend_timeout_ms: 0,
+                filter: SubscriptionFilter::Tag("*".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(pull.status, PullStatus::Found);
+        assert_eq!(pull.messages[0].physical_offset, expected_phy_offset);
+    }
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sync_replication_hook_and_apply_replicated_command_converges_follower() {
+    let dir_leader = tempdir().unwrap();
+    let dir_follower = tempdir().unwrap();
+    let cfg_leader = make_test_config(dir_leader.path());
+    let cfg_follower = make_test_config(dir_follower.path());
+
+    let storage_leader = Arc::new(StorageHub::open(&cfg_leader).unwrap());
+    let storage_follower = Arc::new(StorageHub::open(&cfg_follower).unwrap());
+    let leader = RocketMqBroker::open(&cfg_leader, Arc::clone(&storage_leader)).unwrap();
+    let follower = RocketMqBroker::open(&cfg_follower, Arc::clone(&storage_follower)).unwrap();
+
+    // Capture metadata commands emitted by leader and ensure follower never re-emits hooks.
+    let meta_cmds: Arc<Mutex<Vec<RocketReplicatedCommand>>> = Arc::new(Mutex::new(Vec::new()));
+    let meta_cmds_ref = Arc::clone(&meta_cmds);
+    leader.set_meta_replication_hook(Some(Arc::new(move |cmd| {
+        meta_cmds_ref.lock().push(cmd);
+        Ok(())
+    })));
+
+    let follower_hook_fired = Arc::new(AtomicBool::new(false));
+    let follower_flag = Arc::clone(&follower_hook_fired);
+    follower.set_meta_replication_hook(Some(Arc::new(move |_| {
+        follower_flag.store(true, Ordering::SeqCst);
+        Ok(())
+    })));
+
+    let fail_sync = Arc::new(AtomicBool::new(false));
+    let fail_sync_ref = Arc::clone(&fail_sync);
+    let follower_sync = Arc::clone(&follower);
+    leader.set_sync_data_commit_hook(Some(Arc::new(move |cmd| {
+        let should_fail = fail_sync_ref.load(Ordering::Acquire);
+        let follower_target = Arc::clone(&follower_sync);
+        Box::pin(async move {
+            if should_fail {
+                return Err(RustMqError::Io(std::io::Error::other(
+                    "simulated raft quorum failure",
+                )));
+            }
+            // Verify serde round-trip (as sent over Multi-Raft log).
+            let encoded = serde_json::to_vec(&cmd)
+                .map_err(|e| RustMqError::Protocol(e.to_string()))?;
+            let decoded: RocketReplicatedCommand = serde_json::from_slice(&encoded)
+                .map_err(|e| RustMqError::Protocol(e.to_string()))?;
+            follower_target.apply_replicated_command(decoded).await
+        })
+    })));
+
+    // 1. Metadata ops + synchronous replicated message put.
+    leader
+        .upsert_topic(TopicConfig::new("replicated-orders", 4, 4))
+        .unwrap();
+    let mut sg = SubscriptionGroupConfig::default_for_group("cg-repl");
+    sg.retry_max_times = 7;
+    leader.upsert_subscription_group(sg).unwrap();
+
+    // Fail-fast check: when sync commit hook fails, put_message fails and writes nothing locally or remotely.
+    fail_sync.store(true, Ordering::Release);
+    assert!(
+        leader
+            .put_message(PutMessageRequest {
+                producer_group: "pg-repl".into(),
+                topic: "replicated-orders".into(),
+                default_topic: None,
+                default_topic_queue_nums: None,
+                queue_id: Some(2),
+                sys_flag: 0,
+                flag: 0,
+                born_timestamp: now_millis() as i64,
+                born_host: born_addr(),
+                reconsume_times: 0,
+                body: Bytes::from_static(b"must-not-commit"),
+                properties: BTreeMap::new(),
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(leader.get_max_offset("replicated-orders", 2), 0);
+    assert_eq!(follower.get_max_offset("replicated-orders", 2), 0);
+
+    // Re-enable sync quorum commit -> leader returns SEND_OK only after follower commits!
+    fail_sync.store(false, Ordering::Release);
+    let mut props = BTreeMap::new();
+    props.insert(PROPERTY_KEYS.into(), "repl-key-1".into());
+    props.insert(PROPERTY_TAGS.into(), "ReplTag".into());
+    leader
+        .put_message(PutMessageRequest {
+            producer_group: "pg-repl".into(),
+            topic: "replicated-orders".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(2),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"replicated-body-1"),
+            properties: props,
+        })
+        .await
+        .unwrap();
+
+    leader
+        .update_consumer_offset("cg-repl", "replicated-orders", 2, 1)
+        .unwrap();
+
+    // Replay captured metadata commands onto follower.
+    let pending_meta: Vec<RocketReplicatedCommand> = meta_cmds.lock().drain(..).collect();
+    assert!(!pending_meta.is_empty());
+    for cmd in pending_meta {
+        follower.apply_replicated_command(cmd).await.unwrap();
+    }
+
+    // Follower converged identically without firing its own replication hook!
+    assert!(!follower_hook_fired.load(Ordering::SeqCst));
+    assert_eq!(
+        follower.get_topic("replicated-orders").unwrap().read_queue_nums,
+        4
+    );
+    assert_eq!(
+        follower
+            .get_subscription_group("cg-repl")
+            .unwrap()
+            .retry_max_times,
+        7
+    );
+    assert_eq!(
+        follower.query_consumer_offset("cg-repl", "replicated-orders", 2),
+        Some(1)
+    );
+    let follower_msgs = follower
+        .query_messages_by_key("replicated-orders", "repl-key-1", 4, 0, 0)
+        .unwrap();
+    assert_eq!(follower_msgs.len(), 1);
+    assert_eq!(
+        follower_msgs[0].body,
+        Bytes::from_static(b"replicated-body-1")
+    );
+
+    // Replicate topic & group deletion.
+    leader.delete_topic("replicated-orders").unwrap();
+    leader.delete_subscription_group("cg-repl").unwrap();
+    let delete_cmds: Vec<RocketReplicatedCommand> = meta_cmds.lock().drain(..).collect();
+    for cmd in delete_cmds {
+        follower.apply_replicated_command(cmd).await.unwrap();
+    }
+    assert!(follower.get_topic("replicated-orders").is_none());
+    assert!(follower.get_subscription_group("cg-repl").is_none());
+    assert!(!follower_hook_fired.load(Ordering::SeqCst));
+
+    leader.shutdown().await.unwrap();
+    follower.shutdown().await.unwrap();
+    storage_leader.shutdown().await.unwrap();
+    storage_follower.shutdown().await.unwrap();
+}

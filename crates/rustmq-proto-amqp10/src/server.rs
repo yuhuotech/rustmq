@@ -1,0 +1,2095 @@
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::{Bytes, BytesMut};
+use rustmq_common::{Result, RustMqError};
+use rustmq_core_rmq::{
+    ChannelEvent, ConnectionRegistration, ConsumeOptions, DeliveredMessage, FieldTable, FieldValue,
+    PublishRequest, QueueDeclareOptions, RabbitMqBroker,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, info, warn};
+
+use crate::codec::{
+    AMQP10_HEADER, AMQP10_SASL_HEADER, Amqp10Frame, FRAME_TYPE_AMQP, FRAME_TYPE_SASL,
+    MIN_FRAME_HEADER_LEN, MIN_MAX_FRAME_SIZE, is_amqp10_header, read_frame, try_decode_frame,
+    write_frame,
+};
+use crate::types::{
+    Amqp10Address, Amqp10Error, Amqp10Message, Attach, Begin, Close, DeliveryState, Detach,
+    Disposition, End, Flow, Open, Performative, SaslCode, SaslPerformative, Transfer,
+    error_condition, parse_amqp10_address, parse_vhost_hostname, value_to_field_value,
+};
+
+const DEFAULT_CHANNEL_MAX: u16 = 2047;
+const DEFAULT_SESSION_WINDOW: u32 = 65_535;
+const DEFAULT_INCOMING_LINK_CREDIT: u32 = 1000;
+const INCOMING_CREDIT_REPLENISH_THRESHOLD: u32 = 500;
+const INITIAL_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct ConnCleanupGuard {
+    broker: Arc<RabbitMqBroker>,
+    conn_id: u64,
+}
+
+impl Drop for ConnCleanupGuard {
+    fn drop(&mut self) {
+        self.broker.close_connection(self.conn_id);
+    }
+}
+
+#[derive(Debug, Clone)]
+enum TargetDest {
+    Queue(String),
+    Exchange {
+        exchange: String,
+        routing_key: Option<String>,
+    },
+    Anonymous,
+}
+
+struct IncomingLink {
+    local_handle: u32,
+    dest: TargetDest,
+    delivery_count: u32,
+    credit: u32,
+}
+
+struct OutgoingLink {
+    remote_handle: u32,
+    broker_ch_id: u16,
+    consumer_tag: String,
+    delivery_count: u32,
+    credit: u32,
+    pre_settled: bool,
+    unacked_count: usize,
+    buffered: VecDeque<DeliveredMessage>,
+}
+
+enum LinkState {
+    Incoming(IncomingLink),
+    Outgoing(OutgoingLink),
+}
+
+struct PendingTransfer {
+    remote_handle: u32,
+    delivery_id: u32,
+    settled: bool,
+    payload: BytesMut,
+}
+
+struct OutgoingDelivery {
+    link_handle: u32,
+    broker_ch_id: u16,
+    broker_delivery_tag: u64,
+}
+
+struct SessionState {
+    local_channel: u16,
+    publish_broker_channel: u16,
+    next_incoming_id: u32,
+    incoming_window: u32,
+    next_outgoing_id: u32,
+    outgoing_window: u32,
+    remote_incoming_window: u32,
+    remote_outgoing_window: u32,
+    next_local_handle: u32,
+    links_by_remote_handle: HashMap<u32, u32>,
+    links: HashMap<u32, LinkState>,
+    in_progress_transfer: Option<PendingTransfer>,
+    outgoing_deliveries: BTreeMap<u32, OutgoingDelivery>,
+}
+
+impl SessionState {
+    fn new(
+        local_channel: u16,
+        publish_broker_channel: u16,
+        begin: &Begin,
+    ) -> Self {
+        Self {
+            local_channel,
+            publish_broker_channel,
+            next_incoming_id: begin.next_outgoing_id,
+            incoming_window: DEFAULT_SESSION_WINDOW,
+            next_outgoing_id: 0,
+            outgoing_window: DEFAULT_SESSION_WINDOW,
+            remote_incoming_window: begin.incoming_window,
+            remote_outgoing_window: begin.outgoing_window,
+            next_local_handle: 0,
+            links_by_remote_handle: HashMap::new(),
+            links: HashMap::new(),
+            in_progress_transfer: None,
+            outgoing_deliveries: BTreeMap::new(),
+        }
+    }
+
+    fn alloc_local_handle(&mut self, preferred: u32) -> u32 {
+        if !self.links.contains_key(&preferred) {
+            return preferred;
+        }
+        loop {
+            let candidate = self.next_local_handle;
+            self.next_local_handle = self.next_local_handle.wrapping_add(1);
+            if !self.links.contains_key(&candidate) {
+                return candidate;
+            }
+        }
+    }
+}
+
+struct ConnectionState {
+    broker: Arc<RabbitMqBroker>,
+    conn_id: u64,
+    user: String,
+    vhost: String,
+    peer_max_frame_size: u32,
+    channel_max: u16,
+    event_tx: mpsc::UnboundedSender<(u16, ChannelEvent)>,
+    next_broker_channel_id: u16,
+    used_broker_channels: HashSet<u16>,
+    /// Keyed by peer's outgoing channel (`remote_channel`).
+    sessions: HashMap<u16, SessionState>,
+    used_local_channels: HashSet<u16>,
+    /// Maps internal `broker_ch_id` -> `(session_remote_channel, link_local_handle)`.
+    broker_channel_to_link: HashMap<u16, (u16, u32)>,
+}
+
+fn sync_broker_flow_params(
+    broker: &RabbitMqBroker,
+    conn_id: u64,
+    broker_ch_id: u16,
+    credit: u32,
+    unacked_count: usize,
+) {
+    if credit == 0 {
+        let _ = broker.set_channel_flow(conn_id, broker_ch_id, false);
+        return;
+    }
+    let target = unacked_count.saturating_add(credit as usize);
+    let prefetch = target.clamp(1, usize::from(u16::MAX)) as u16;
+    let _ = broker.set_qos(conn_id, broker_ch_id, 0, prefetch, true);
+    let _ = broker.set_channel_flow(conn_id, broker_ch_id, true);
+}
+
+impl ConnectionState {
+    fn alloc_broker_channel(&mut self) -> Result<u16> {
+        for _ in 0..=u16::MAX {
+            let id = self.next_broker_channel_id;
+            self.next_broker_channel_id = self.next_broker_channel_id.wrapping_add(1);
+            if self.next_broker_channel_id == 0 {
+                self.next_broker_channel_id = 1;
+            }
+            if id != 0 && self.used_broker_channels.insert(id) {
+                return Ok(id);
+            }
+        }
+        Err(RustMqError::Capacity(
+            "AMQP 1.0 exhausted internal broker channel IDs".into(),
+        ))
+    }
+
+    fn release_broker_channel(&mut self, broker_ch_id: u16) {
+        self.broker.close_channel(self.conn_id, broker_ch_id);
+        self.used_broker_channels.remove(&broker_ch_id);
+        self.broker_channel_to_link.remove(&broker_ch_id);
+    }
+
+    fn alloc_local_channel(&mut self, preferred: u16) -> Result<u16> {
+        if preferred <= self.channel_max && self.used_local_channels.insert(preferred) {
+            return Ok(preferred);
+        }
+        for ch in 0..=self.channel_max {
+            if self.used_local_channels.insert(ch) {
+                return Ok(ch);
+            }
+        }
+        Err(RustMqError::Capacity(
+            "AMQP 1.0 exhausted session channel limit".into(),
+        ))
+    }
+
+    fn ensure_queue(&self, queue_name: &str, durable: bool) -> std::result::Result<(), Amqp10Error> {
+        if self
+            .broker
+            .get_queue_stats(&self.vhost, queue_name)
+            .is_some()
+        {
+            return Ok(());
+        }
+        self.broker
+            .declare_queue(
+                Some(self.conn_id),
+                Some(&self.user),
+                &self.vhost,
+                queue_name,
+                QueueDeclareOptions {
+                    durable,
+                    ..Default::default()
+                },
+            )
+            .map(|_| ())
+            .map_err(|e| Amqp10Error::from_rmq_error(&e))
+    }
+
+    fn declare_dynamic_queue(&self) -> std::result::Result<String, Amqp10Error> {
+        self.broker
+            .declare_queue(
+                Some(self.conn_id),
+                Some(&self.user),
+                &self.vhost,
+                "",
+                QueueDeclareOptions {
+                    durable: false,
+                    exclusive: true,
+                    auto_delete: true,
+                    ..Default::default()
+                },
+            )
+            .map(|res| res.queue)
+            .map_err(|e| Amqp10Error::from_rmq_error(&e))
+    }
+
+    fn sync_outgoing_link_flow(&self, link: &OutgoingLink) {
+        sync_broker_flow_params(
+            &self.broker,
+            self.conn_id,
+            link.broker_ch_id,
+            link.credit,
+            link.unacked_count,
+        );
+    }
+
+    fn close_session_resources(&mut self, remote_ch: u16) -> Option<u16> {
+        let session = self.sessions.remove(&remote_ch)?;
+        self.used_local_channels.remove(&session.local_channel);
+        for (_, link) in session.links {
+            if let LinkState::Outgoing(out) = link {
+                let _ = self.broker.basic_cancel(
+                    self.conn_id,
+                    out.broker_ch_id,
+                    &out.consumer_tag,
+                );
+                self.release_broker_channel(out.broker_ch_id);
+            }
+        }
+        self.release_broker_channel(session.publish_broker_channel);
+        Some(session.local_channel)
+    }
+}
+
+/// Start a standalone AMQP 1.0 TCP server accepting connections until `shutdown` signals `true`.
+pub async fn start_amqp10_server(
+    listener: TcpListener,
+    broker: Arc<RabbitMqBroker>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let local_addr = listener.local_addr()?;
+    info!(addr = %local_addr, "AMQP 1.0 TCP listener started");
+    let mut conns = tokio::task::JoinSet::new();
+
+    loop {
+        while conns.try_join_next().is_some() {}
+        tokio::select! {
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((mut stream, peer_addr)) => {
+                        let _ = stream.set_nodelay(true);
+                        let broker_ref = Arc::clone(&broker);
+                        let conn_shutdown = shutdown.clone();
+                        conns.spawn(async move {
+                            let mut hdr = [0u8; 8];
+                            match tokio::time::timeout(INITIAL_HEADER_TIMEOUT, stream.read_exact(&mut hdr)).await {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(e)) => {
+                                    debug!(peer = %peer_addr, error = %e, "AMQP 1.0 failed to read protocol header");
+                                    return;
+                                }
+                                Err(_) => {
+                                    debug!(peer = %peer_addr, "AMQP 1.0 protocol header read timed out");
+                                    return;
+                                }
+                            }
+                            if !is_amqp10_header(&hdr) {
+                                let _ = stream.write_all(&AMQP10_HEADER).await;
+                                let _ = stream.flush().await;
+                                debug!(peer = %peer_addr, header = ?hdr, "rejected non-AMQP 1.0 header");
+                                return;
+                            }
+                            if let Err(e) = handle_amqp10_stream(
+                                stream,
+                                hdr,
+                                peer_addr,
+                                broker_ref,
+                                conn_shutdown,
+                            ).await {
+                                debug!(peer = %peer_addr, error = %e, "AMQP 1.0 connection closed");
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "AMQP 1.0 accept failed");
+                    }
+                }
+            }
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    info!(addr = %local_addr, "AMQP 1.0 listener shutting down");
+                    break;
+                }
+            }
+        }
+    }
+
+    let drain = async { while conns.join_next().await.is_some() {} };
+    if tokio::time::timeout(Duration::from_millis(500), drain)
+        .await
+        .is_err()
+    {
+        conns.abort_all();
+        while conns.join_next().await.is_some() {}
+    }
+
+    Ok(())
+}
+
+/// Handle a single AMQP 1.0 connection stream whose first 8 protocol header bytes have already been read.
+pub async fn handle_amqp10_stream<S>(
+    stream: S,
+    first_8_bytes: [u8; 8],
+    peer_addr: SocketAddr,
+    broker: Arc<RabbitMqBroker>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut reader, raw_writer) = tokio::io::split(stream);
+    let mut writer = BufWriter::new(raw_writer);
+
+    let local_max_frame_size = broker.config().frame_max.max(MIN_MAX_FRAME_SIZE);
+    let sasl_max_frame_size = local_max_frame_size.max(65_536);
+
+    // -------------------------------------------------------------------------
+    // Phase 1: Protocol header & optional SASL layer
+    // -------------------------------------------------------------------------
+    let (authenticated_user, sasl_hostname) = if first_8_bytes == AMQP10_SASL_HEADER {
+        writer.write_all(&AMQP10_SASL_HEADER).await?;
+        let mechs = SaslPerformative::Mechanisms {
+            mechanisms: vec!["PLAIN".into(), "ANONYMOUS".into()],
+        };
+        let mechs_frame = Amqp10Frame {
+            frame_type: FRAME_TYPE_SASL,
+            channel: 0,
+            body: mechs.encode()?,
+        };
+        write_frame(&mut writer, &mechs_frame).await?;
+
+        let Some(sasl_frame) = read_frame(&mut reader, sasl_max_frame_size).await? else {
+            return Ok(());
+        };
+        if sasl_frame.frame_type != FRAME_TYPE_SASL {
+            return Err(RustMqError::Protocol(
+                "AMQP 1.0 expected SASL frame during SASL handshake".into(),
+            ));
+        }
+
+        let init = SaslPerformative::decode(&sasl_frame.body)?;
+        let (mechanism, initial_response, hostname) = match init {
+            SaslPerformative::Init {
+                mechanism,
+                initial_response,
+                hostname,
+            } => (mechanism, initial_response, hostname),
+            other => {
+                return Err(RustMqError::Protocol(format!(
+                    "AMQP 1.0 expected SaslInit, got {other:?}"
+                )));
+            }
+        };
+
+        let auth_res = authenticate_sasl(&broker, &mechanism, initial_response.as_deref());
+        let Some(user) = auth_res else {
+            let outcome = SaslPerformative::Outcome {
+                code: SaslCode::Auth,
+                additional_data: None,
+            };
+            let outcome_frame = Amqp10Frame {
+                frame_type: FRAME_TYPE_SASL,
+                channel: 0,
+                body: outcome.encode()?,
+            };
+            write_frame(&mut writer, &outcome_frame).await?;
+            return Err(RustMqError::Protocol(format!(
+                "AMQP 1.0 SASL {mechanism} authentication failed"
+            )));
+        };
+
+        let outcome = SaslPerformative::Outcome {
+            code: SaslCode::Ok,
+            additional_data: None,
+        };
+        let outcome_frame = Amqp10Frame {
+            frame_type: FRAME_TYPE_SASL,
+            channel: 0,
+            body: outcome.encode()?,
+        };
+        write_frame(&mut writer, &outcome_frame).await?;
+
+        // Transition to AMQP 1.0 transport header
+        let mut transport_hdr = [0u8; 8];
+        reader.read_exact(&mut transport_hdr).await?;
+        if transport_hdr != AMQP10_HEADER {
+            writer.write_all(&AMQP10_HEADER).await?;
+            writer.flush().await?;
+            return Err(RustMqError::Protocol(format!(
+                "AMQP 1.0 expected transport header after SASL, got {transport_hdr:?}"
+            )));
+        }
+        writer.write_all(&AMQP10_HEADER).await?;
+        writer.flush().await?;
+        (Some(user), hostname)
+    } else if first_8_bytes == AMQP10_HEADER {
+        writer.write_all(&AMQP10_HEADER).await?;
+        writer.flush().await?;
+        let default_user = broker
+            .authenticate(&broker.config().default_user, &broker.config().default_pass)
+            .map(|u| u.name);
+        (default_user, None)
+    } else {
+        writer.write_all(&AMQP10_HEADER).await?;
+        writer.flush().await?;
+        return Err(RustMqError::Protocol(format!(
+            "unsupported AMQP 1.0 protocol header: {first_8_bytes:?}"
+        )));
+    };
+
+    // -------------------------------------------------------------------------
+    // Phase 2: Expect AMQP 1.0 Open performative on channel 0
+    // -------------------------------------------------------------------------
+    let open = loop {
+        let Some(frame) = read_frame(&mut reader, local_max_frame_size).await? else {
+            return Ok(());
+        };
+        if frame.is_empty_heartbeat() {
+            continue;
+        }
+        if frame.frame_type != FRAME_TYPE_AMQP || frame.channel != 0 {
+            return Err(RustMqError::Protocol(
+                "AMQP 1.0 expected Open frame on channel 0".into(),
+            ));
+        }
+        let (perf, _) = Performative::decode_with_payload(&frame.body)?;
+        match perf {
+            Performative::Open(open) => break open,
+            Performative::Close(_) => {
+                send_performative(&mut writer, 0, &Performative::Close(Close::default())).await?;
+                writer.flush().await?;
+                return Ok(());
+            }
+            other => {
+                return Err(RustMqError::Protocol(format!(
+                    "AMQP 1.0 expected Open performative, got {other:?}"
+                )));
+            }
+        }
+    };
+
+    let server_open = build_server_open(&broker, local_max_frame_size);
+
+    let Some(user) = authenticated_user else {
+        send_performative(&mut writer, 0, &Performative::Open(server_open)).await?;
+        send_performative(
+            &mut writer,
+            0,
+            &Performative::Close(Close {
+                error: Some(Amqp10Error::new(
+                    error_condition::UNAUTHORIZED_ACCESS,
+                    "authentication required",
+                )),
+            }),
+        )
+        .await?;
+        writer.flush().await?;
+        return Err(RustMqError::Protocol(
+            "AMQP 1.0 connection rejected: authentication required".into(),
+        ));
+    };
+
+    if let Some(sz) = open.max_frame_size
+        && sz < MIN_MAX_FRAME_SIZE
+    {
+        send_performative(&mut writer, 0, &Performative::Open(server_open)).await?;
+        send_performative(
+            &mut writer,
+            0,
+            &Performative::Close(Close {
+                error: Some(Amqp10Error::new(
+                    error_condition::FRAME_SIZE_TOO_SMALL,
+                    format!("max-frame-size {sz} is below minimum {MIN_MAX_FRAME_SIZE}"),
+                )),
+            }),
+        )
+        .await?;
+        writer.flush().await?;
+        return Err(RustMqError::Protocol(
+            "AMQP 1.0 client max-frame-size too small".into(),
+        ));
+    }
+
+    let vhost = parse_vhost_hostname(
+        open.hostname.as_deref().or(sasl_hostname.as_deref()),
+        &broker.config().default_vhost,
+    );
+    if let Err(err) = broker.user_has_vhost_access(&user, &vhost) {
+        send_performative(&mut writer, 0, &Performative::Open(server_open)).await?;
+        send_performative(
+            &mut writer,
+            0,
+            &Performative::Close(Close {
+                error: Some(Amqp10Error::from_rmq_error(&err)),
+            }),
+        )
+        .await?;
+        writer.flush().await?;
+        return Err(err.into_rustmq_error());
+    }
+
+    let peer_max_frame_size = open
+        .max_frame_size
+        .unwrap_or(u32::MAX)
+        .clamp(MIN_MAX_FRAME_SIZE, local_max_frame_size);
+    let channel_max = open
+        .channel_max
+        .unwrap_or(DEFAULT_CHANNEL_MAX)
+        .min(DEFAULT_CHANNEL_MAX);
+    let peer_idle_timeout_ms = open.idle_time_out.unwrap_or(0);
+    let server_idle_timeout_ms = server_open.idle_time_out.unwrap_or(0);
+
+    let mut client_properties = FieldTable::new();
+    client_properties.insert("protocol".into(), FieldValue::LongString("AMQP 1.0".into()));
+    client_properties.insert(
+        "container-id".into(),
+        FieldValue::LongString(open.container_id.clone()),
+    );
+    if let Some(props) = &open.properties {
+        for (k, v) in props {
+            if let Some(key) = k.as_str() {
+                client_properties.insert(key.to_owned(), value_to_field_value(v));
+            }
+        }
+    }
+
+    let conn_id = broker.register_connection(ConnectionRegistration {
+        vhost: vhost.clone(),
+        user: user.clone(),
+        peer_host: peer_addr.ip().to_string(),
+        peer_port: peer_addr.port(),
+        client_properties,
+        frame_max: local_max_frame_size,
+        heartbeat: broker.config().heartbeat_secs,
+    });
+    let _cleanup_guard = ConnCleanupGuard {
+        broker: Arc::clone(&broker),
+        conn_id,
+    };
+    let mut force_close_rx = broker.subscribe_connection_close(conn_id);
+
+    send_performative(&mut writer, 0, &Performative::Open(server_open)).await?;
+    writer.flush().await?;
+
+    debug!(
+        conn_id,
+        peer = %peer_addr,
+        user = %user,
+        vhost = %vhost,
+        container_id = %open.container_id,
+        peer_max_frame_size,
+        "AMQP 1.0 connection opened"
+    );
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Main cancel-safe event loop
+    // -------------------------------------------------------------------------
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<(u16, ChannelEvent)>();
+    let mut conn = ConnectionState {
+        broker: Arc::clone(&broker),
+        conn_id,
+        user,
+        vhost,
+        peer_max_frame_size,
+        channel_max,
+        event_tx,
+        next_broker_channel_id: 1,
+        used_broker_channels: HashSet::new(),
+        sessions: HashMap::new(),
+        used_local_channels: HashSet::new(),
+        broker_channel_to_link: HashMap::new(),
+    };
+
+    let mut read_buf = BytesMut::with_capacity(8192);
+    let mut last_inbound = Instant::now();
+    let mut last_outbound = Instant::now();
+
+    let heartbeat_send_interval = if peer_idle_timeout_ms > 0 {
+        Some(Duration::from_millis((peer_idle_timeout_ms / 2).max(100) as u64))
+    } else {
+        None
+    };
+    let inbound_idle_limit = if server_idle_timeout_ms > 0 {
+        // Per ISO/IEC 19464 §2.4.5, allow 2x advertised timeout before dropping idle peer.
+        Some(Duration::from_millis(
+            u64::from(server_idle_timeout_ms).saturating_mul(2),
+        ))
+    } else {
+        None
+    };
+    let tick_period = match (heartbeat_send_interval, inbound_idle_limit) {
+        (Some(a), Some(b)) => a.min(b / 2).max(Duration::from_millis(100)),
+        (Some(a), None) => a,
+        (None, Some(b)) => (b / 2).max(Duration::from_millis(250)),
+        (None, None) => Duration::from_secs(30),
+    };
+    let mut tick_interval = tokio::time::interval(tick_period);
+    tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick_interval.tick().await; // consume immediate first tick
+
+    loop {
+        // Process all already-buffered complete frames before waiting.
+        let mut closed_cleanly = false;
+        let mut wrote_any = false;
+        while let Some(frame) = try_decode_frame(&mut read_buf, local_max_frame_size)? {
+            last_inbound = Instant::now();
+            if frame.is_empty_heartbeat() {
+                continue;
+            }
+            if frame.frame_type != FRAME_TYPE_AMQP {
+                send_close_error(
+                    &mut writer,
+                    Amqp10Error::new(
+                        error_condition::DECODE_ERROR,
+                        "unexpected non-AMQP frame after Open",
+                    ),
+                )
+                .await?;
+                return Err(RustMqError::Protocol(
+                    "AMQP 1.0 unexpected non-AMQP frame after Open".into(),
+                ));
+            }
+            let (perf, payload) = match Performative::decode_with_payload(&frame.body) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    send_close_error(
+                        &mut writer,
+                        Amqp10Error::new(error_condition::DECODE_ERROR, e.to_string()),
+                    )
+                    .await?;
+                    return Err(e);
+                }
+            };
+
+            let should_close = handle_performative(
+                &mut conn,
+                frame.channel,
+                perf,
+                payload,
+                &mut writer,
+                &mut event_rx,
+            )
+            .await?;
+            wrote_any = true;
+            if should_close {
+                closed_cleanly = true;
+                break;
+            }
+        }
+        if wrote_any {
+            writer.flush().await?;
+            last_outbound = Instant::now();
+        }
+        if closed_cleanly {
+            break;
+        }
+
+        tokio::select! {
+            read_res = reader.read_buf(&mut read_buf) => {
+                let n = read_res?;
+                if n == 0 {
+                    break;
+                }
+                last_inbound = Instant::now();
+            }
+            maybe_ev = event_rx.recv() => {
+                if let Some((broker_ch_id, ev)) = maybe_ev {
+                    handle_broker_event(&mut conn, broker_ch_id, ev, &mut writer).await?;
+                    while let Ok((bch, extra_ev)) = event_rx.try_recv() {
+                        handle_broker_event(&mut conn, bch, extra_ev, &mut writer).await?;
+                    }
+                    writer.flush().await?;
+                    last_outbound = Instant::now();
+                }
+            }
+            _ = tick_interval.tick() => {
+                if let Some(limit) = inbound_idle_limit
+                    && last_inbound.elapsed() >= limit
+                {
+                    send_close_error(
+                        &mut writer,
+                        Amqp10Error::new(
+                            error_condition::CONNECTION_FORCED,
+                            "idle timeout expired",
+                        ),
+                    )
+                    .await?;
+                    break;
+                }
+                if let Some(interval) = heartbeat_send_interval
+                    && last_outbound.elapsed() >= interval
+                {
+                    let hb = Amqp10Frame::heartbeat().to_bytes()?;
+                    writer.write_all(&hb).await?;
+                    writer.flush().await?;
+                    last_outbound = Instant::now();
+                }
+            }
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    send_close_error(
+                        &mut writer,
+                        Amqp10Error::new(
+                            error_condition::CONNECTION_FORCED,
+                            "broker shutting down",
+                        ),
+                    )
+                    .await?;
+                    break;
+                }
+            }
+            _ = wait_force_close(&mut force_close_rx) => {
+                send_close_error(
+                    &mut writer,
+                    Amqp10Error::new(
+                        error_condition::CONNECTION_FORCED,
+                        "connection closed via management API",
+                    ),
+                )
+                .await?;
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn wait_force_close(rx: &mut Option<watch::Receiver<bool>>) {
+    match rx {
+        Some(r) => {
+            if *r.borrow() {
+                return;
+            }
+            let _ = r.changed().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn authenticate_sasl(
+    broker: &RabbitMqBroker,
+    mechanism: &str,
+    initial_response: Option<&[u8]>,
+) -> Option<String> {
+    match mechanism {
+        "PLAIN" => {
+            let raw = initial_response?;
+            let mut parts = raw.splitn(3, |&b| b == 0);
+            let _authzid = parts.next()?;
+            let user_bytes = parts.next()?;
+            let pass_bytes = parts.next()?;
+            let user = std::str::from_utf8(user_bytes).ok()?;
+            let pass = std::str::from_utf8(pass_bytes).ok()?;
+            broker.authenticate(user, pass).map(|u| u.name)
+        }
+        "ANONYMOUS" => broker
+            .authenticate(&broker.config().default_user, &broker.config().default_pass)
+            .map(|u| u.name),
+        _ => None,
+    }
+}
+
+fn build_server_open(broker: &RabbitMqBroker, local_max_frame_size: u32) -> Open {
+    let idle_time_out = if broker.config().heartbeat_secs > 0 {
+        Some(u32::from(broker.config().heartbeat_secs).saturating_mul(1000))
+    } else {
+        None
+    };
+    Open {
+        container_id: format!("rustmq-{}", broker.node_name()),
+        hostname: None,
+        max_frame_size: Some(local_max_frame_size),
+        channel_max: Some(DEFAULT_CHANNEL_MAX),
+        idle_time_out,
+        offered_capabilities: vec!["ANONYMOUS-RELAY".into()],
+        desired_capabilities: Vec::new(),
+        properties: Some(vec![
+            (
+                crate::codec::Value::Symbol("product".into()),
+                crate::codec::Value::String("RabbitMQ".into()),
+            ),
+            (
+                crate::codec::Value::Symbol("version".into()),
+                crate::codec::Value::String("4.0.0".into()),
+            ),
+            (
+                crate::codec::Value::Symbol("platform".into()),
+                crate::codec::Value::String("RustMQ".into()),
+            ),
+        ]),
+    }
+}
+
+async fn send_performative<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    channel: u16,
+    perf: &Performative,
+) -> Result<()> {
+    let frame = Amqp10Frame {
+        frame_type: FRAME_TYPE_AMQP,
+        channel,
+        body: perf.encode()?,
+    };
+    let raw = frame.to_bytes()?;
+    writer.write_all(&raw).await?;
+    Ok(())
+}
+
+async fn send_close_error<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    error: Amqp10Error,
+) -> Result<()> {
+    send_performative(
+        writer,
+        0,
+        &Performative::Close(Close { error: Some(error) }),
+    )
+    .await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Handle one decoded AMQP 1.0 performative. Returns `Ok(true)` if the connection should close.
+async fn handle_performative<W: AsyncWrite + Unpin>(
+    conn: &mut ConnectionState,
+    remote_channel: u16,
+    perf: Performative,
+    payload: Bytes,
+    writer: &mut W,
+    event_rx: &mut mpsc::UnboundedReceiver<(u16, ChannelEvent)>,
+) -> Result<bool> {
+    match perf {
+        Performative::Open(_) => {
+            send_close_error(
+                writer,
+                Amqp10Error::new(error_condition::ILLEGAL_STATE, "duplicate Open received"),
+            )
+            .await?;
+            return Ok(true);
+        }
+        Performative::Begin(begin) => {
+            if conn.sessions.contains_key(&remote_channel) {
+                send_close_error(
+                    writer,
+                    Amqp10Error::new(
+                        error_condition::ILLEGAL_STATE,
+                        format!("session already open on channel {remote_channel}"),
+                    ),
+                )
+                .await?;
+                return Ok(true);
+            }
+            let local_ch = conn.alloc_local_channel(remote_channel)?;
+            let pub_broker_ch = conn.alloc_broker_channel()?;
+            if let Err(err) =
+                conn.broker
+                    .open_channel(conn.conn_id, pub_broker_ch, conn.event_tx.clone())
+            {
+                conn.used_local_channels.remove(&local_ch);
+                conn.used_broker_channels.remove(&pub_broker_ch);
+                send_performative(
+                    writer,
+                    local_ch,
+                    &Performative::End(End {
+                        error: Some(Amqp10Error::from_rmq_error(&err)),
+                    }),
+                )
+                .await?;
+                return Ok(false);
+            }
+
+            let session = SessionState::new(local_ch, pub_broker_ch, &begin);
+            let reply = Begin {
+                remote_channel: Some(remote_channel),
+                next_outgoing_id: session.next_outgoing_id,
+                incoming_window: session.incoming_window,
+                outgoing_window: session.outgoing_window,
+                handle_max: Some(u32::MAX),
+            };
+            conn.sessions.insert(remote_channel, session);
+            send_performative(writer, local_ch, &Performative::Begin(reply)).await?;
+        }
+        Performative::Attach(attach) => {
+            handle_attach(conn, remote_channel, attach, writer).await?;
+        }
+        Performative::Flow(flow) => {
+            handle_flow(conn, remote_channel, flow, writer, event_rx).await?;
+        }
+        Performative::Transfer(transfer) => {
+            handle_transfer(conn, remote_channel, transfer, payload, writer).await?;
+        }
+        Performative::Disposition(disp) => {
+            handle_disposition(conn, remote_channel, disp, writer).await?;
+        }
+        Performative::Detach(detach) => {
+            handle_detach(conn, remote_channel, detach, writer).await?;
+        }
+        Performative::End(_) => {
+            if let Some(local_ch) = conn.close_session_resources(remote_channel) {
+                send_performative(writer, local_ch, &Performative::End(End::default())).await?;
+            }
+        }
+        Performative::Close(_) => {
+            let remote_channels: Vec<u16> = conn.sessions.keys().copied().collect();
+            for rch in remote_channels {
+                conn.close_session_resources(rch);
+            }
+            conn.broker.close_connection(conn.conn_id);
+            send_performative(writer, 0, &Performative::Close(Close::default())).await?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn handle_attach<W: AsyncWrite + Unpin>(
+    conn: &mut ConnectionState,
+    remote_channel: u16,
+    attach: Attach,
+    writer: &mut W,
+) -> Result<()> {
+    let Some((local_channel, local_handle)) = conn.sessions.get_mut(&remote_channel).map(|s| {
+        let lh = s.alloc_local_handle(attach.handle);
+        (s.local_channel, lh)
+    }) else {
+        return Err(RustMqError::Protocol(format!(
+            "AMQP 1.0 Attach on unknown session channel {remote_channel}"
+        )));
+    };
+
+    if !attach.role {
+        // Client is Sender -> publishing into RabbitMqBroker. Server role is Receiver (true).
+        let mut reply_target = attach.target.clone().unwrap_or_default();
+        let resolved: std::result::Result<TargetDest, Amqp10Error> = if reply_target.dynamic {
+            conn.declare_dynamic_queue().map(|q| {
+                reply_target.address = Some(format!("/queues/{q}"));
+                TargetDest::Queue(q)
+            })
+        } else if let Some(addr) = reply_target.address.as_deref() {
+            match parse_amqp10_address(addr) {
+                Ok(Amqp10Address::Queue(q)) => conn
+                    .ensure_queue(&q, reply_target.durable > 0)
+                    .map(|()| TargetDest::Queue(q)),
+                Ok(Amqp10Address::Exchange {
+                    exchange,
+                    routing_key,
+                }) => {
+                    if conn.broker.get_exchange(&conn.vhost, &exchange).is_none() {
+                        Err(Amqp10Error::new(
+                            error_condition::NOT_FOUND,
+                            format!("exchange '{exchange}' not found in vhost '{}'", conn.vhost),
+                        ))
+                    } else {
+                        Ok(TargetDest::Exchange {
+                            exchange,
+                            routing_key,
+                        })
+                    }
+                }
+                Err(e) => Err(Amqp10Error::new(
+                    error_condition::INVALID_FIELD,
+                    e.to_string(),
+                )),
+            }
+        } else {
+            Ok(TargetDest::Anonymous)
+        };
+
+        match resolved {
+            Ok(dest) => {
+                let init_dc = attach.initial_delivery_count.unwrap_or(0);
+                let reply_attach = Attach {
+                    name: attach.name,
+                    handle: local_handle,
+                    role: true,
+                    snd_settle_mode: attach.snd_settle_mode.or(Some(2)),
+                    rcv_settle_mode: Some(0),
+                    source: attach.source,
+                    target: Some(reply_target),
+                    incomplete_unsettled: false,
+                    initial_delivery_count: None,
+                    max_message_size: None,
+                };
+                send_performative(writer, local_channel, &Performative::Attach(reply_attach))
+                    .await?;
+
+                let session = conn
+                    .sessions
+                    .get_mut(&remote_channel)
+                    .expect("session verified");
+                session
+                    .links_by_remote_handle
+                    .insert(attach.handle, local_handle);
+                session.links.insert(
+                    local_handle,
+                    LinkState::Incoming(IncomingLink {
+                        local_handle,
+                        dest,
+                        delivery_count: init_dc,
+                        credit: DEFAULT_INCOMING_LINK_CREDIT,
+                    }),
+                );
+
+                let flow = Flow {
+                    next_incoming_id: Some(session.next_incoming_id),
+                    incoming_window: session.incoming_window,
+                    next_outgoing_id: session.next_outgoing_id,
+                    outgoing_window: session.outgoing_window,
+                    handle: Some(local_handle),
+                    delivery_count: Some(init_dc),
+                    link_credit: Some(DEFAULT_INCOMING_LINK_CREDIT),
+                    available: None,
+                    drain: false,
+                    echo: false,
+                };
+                send_performative(writer, local_channel, &Performative::Flow(flow)).await?;
+            }
+            Err(err) => {
+                // Per ISO/IEC 19464 §2.6.3: refuse attach by replying Attach(target=None) + Detach(error).
+                let refuse_attach = Attach {
+                    name: attach.name,
+                    handle: local_handle,
+                    role: true,
+                    snd_settle_mode: attach.snd_settle_mode,
+                    rcv_settle_mode: Some(0),
+                    source: attach.source,
+                    target: None,
+                    incomplete_unsettled: false,
+                    initial_delivery_count: None,
+                    max_message_size: None,
+                };
+                send_performative(writer, local_channel, &Performative::Attach(refuse_attach))
+                    .await?;
+                send_performative(
+                    writer,
+                    local_channel,
+                    &Performative::Detach(Detach {
+                        handle: local_handle,
+                        closed: true,
+                        error: Some(err),
+                    }),
+                )
+                .await?;
+            }
+        }
+    } else {
+        // Client is Receiver -> consuming from RabbitMqBroker. Server role is Sender (false).
+        let mut reply_source = attach.source.clone().unwrap_or_default();
+        let resolved_queue: std::result::Result<String, Amqp10Error> = if reply_source.dynamic {
+            conn.declare_dynamic_queue().map(|q| {
+                reply_source.address = Some(format!("/queues/{q}"));
+                q
+            })
+        } else if let Some(addr) = reply_source.address.as_deref() {
+            match parse_amqp10_address(addr) {
+                Ok(Amqp10Address::Queue(q)) => conn
+                    .ensure_queue(&q, reply_source.durable > 0)
+                    .map(|()| q),
+                Ok(Amqp10Address::Exchange {
+                    exchange,
+                    routing_key,
+                }) => {
+                    if conn.broker.get_exchange(&conn.vhost, &exchange).is_none() {
+                        Err(Amqp10Error::new(
+                            error_condition::NOT_FOUND,
+                            format!("exchange '{exchange}' not found in vhost '{}'", conn.vhost),
+                        ))
+                    } else if exchange.is_empty() {
+                        Err(Amqp10Error::new(
+                            error_condition::NOT_ALLOWED,
+                            "cannot subscribe directly to default exchange; use /queues/{name}",
+                        ))
+                    } else {
+                        conn.declare_dynamic_queue().and_then(|q| {
+                            conn.broker
+                                .bind_queue(
+                                    Some(conn.conn_id),
+                                    Some(&conn.user),
+                                    &conn.vhost,
+                                    &q,
+                                    &exchange,
+                                    routing_key.as_deref().unwrap_or(""),
+                                    FieldTable::new(),
+                                )
+                                .map(|()| q)
+                                .map_err(|e| Amqp10Error::from_rmq_error(&e))
+                        })
+                    }
+                }
+                Err(e) => Err(Amqp10Error::new(
+                    error_condition::INVALID_FIELD,
+                    e.to_string(),
+                )),
+            }
+        } else {
+            Err(Amqp10Error::new(
+                error_condition::INVALID_FIELD,
+                "receiver Attach requires source.address or dynamic=true",
+            ))
+        };
+
+        let setup_result: std::result::Result<(u16, String), Amqp10Error> = match resolved_queue {
+            Ok(queue_name) => match conn.alloc_broker_channel() {
+                Err(e) => Err(Amqp10Error::new(
+                    error_condition::RESOURCE_LIMIT_EXCEEDED,
+                    e.to_string(),
+                )),
+                Ok(broker_ch_id) => {
+                    if let Err(err) =
+                        conn.broker
+                            .open_channel(conn.conn_id, broker_ch_id, conn.event_tx.clone())
+                    {
+                        conn.used_broker_channels.remove(&broker_ch_id);
+                        Err(Amqp10Error::from_rmq_error(&err))
+                    } else {
+                        // Pause broker dispatch until client grants AMQP 1.0 link credit via Flow.
+                        let _ = conn.broker.set_channel_flow(conn.conn_id, broker_ch_id, false);
+                        match conn.broker.basic_consume(
+                            conn.conn_id,
+                            broker_ch_id,
+                            ConsumeOptions {
+                                queue: queue_name,
+                                consumer_tag: String::new(),
+                                no_local: false,
+                                no_ack: false,
+                                exclusive: false,
+                                arguments: FieldTable::new(),
+                            },
+                        ) {
+                            Ok(ctag) => Ok((broker_ch_id, ctag)),
+                            Err(err) => {
+                                conn.release_broker_channel(broker_ch_id);
+                                Err(Amqp10Error::from_rmq_error(&err))
+                            }
+                        }
+                    }
+                }
+            },
+            Err(err) => Err(err),
+        };
+
+        match setup_result {
+            Ok((broker_ch_id, consumer_tag)) => {
+                let pre_settled = attach.snd_settle_mode == Some(1);
+                let reply_attach = Attach {
+                    name: attach.name,
+                    handle: local_handle,
+                    role: false,
+                    snd_settle_mode: attach.snd_settle_mode.or(Some(2)),
+                    rcv_settle_mode: attach.rcv_settle_mode.or(Some(0)),
+                    source: Some(reply_source),
+                    target: attach.target,
+                    incomplete_unsettled: false,
+                    initial_delivery_count: Some(0),
+                    max_message_size: None,
+                };
+                send_performative(writer, local_channel, &Performative::Attach(reply_attach))
+                    .await?;
+
+                conn.broker_channel_to_link
+                    .insert(broker_ch_id, (remote_channel, local_handle));
+                let session = conn
+                    .sessions
+                    .get_mut(&remote_channel)
+                    .expect("session verified");
+                session
+                    .links_by_remote_handle
+                    .insert(attach.handle, local_handle);
+                session.links.insert(
+                    local_handle,
+                    LinkState::Outgoing(OutgoingLink {
+                        remote_handle: attach.handle,
+                        broker_ch_id,
+                        consumer_tag,
+                        delivery_count: 0,
+                        credit: 0,
+                        pre_settled,
+                        unacked_count: 0,
+                        buffered: VecDeque::new(),
+                    }),
+                );
+            }
+            Err(err) => {
+                let refuse_attach = Attach {
+                    name: attach.name,
+                    handle: local_handle,
+                    role: false,
+                    snd_settle_mode: attach.snd_settle_mode,
+                    rcv_settle_mode: attach.rcv_settle_mode,
+                    source: None,
+                    target: attach.target,
+                    incomplete_unsettled: false,
+                    initial_delivery_count: Some(0),
+                    max_message_size: None,
+                };
+                send_performative(writer, local_channel, &Performative::Attach(refuse_attach))
+                    .await?;
+                send_performative(
+                    writer,
+                    local_channel,
+                    &Performative::Detach(Detach {
+                        handle: local_handle,
+                        closed: true,
+                        error: Some(err),
+                    }),
+                )
+                .await?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn handle_flow<W: AsyncWrite + Unpin>(
+    conn: &mut ConnectionState,
+    remote_channel: u16,
+    flow: Flow,
+    writer: &mut W,
+    event_rx: &mut mpsc::UnboundedReceiver<(u16, ChannelEvent)>,
+) -> Result<()> {
+    let local_handle_opt = {
+        let Some(session) = conn.sessions.get_mut(&remote_channel) else {
+            return Ok(());
+        };
+        session.remote_outgoing_window = flow.outgoing_window;
+        session.remote_incoming_window = match flow.next_incoming_id {
+            Some(next_in) => next_in
+                .wrapping_add(flow.incoming_window)
+                .wrapping_sub(session.next_outgoing_id),
+            None => flow.incoming_window,
+        };
+        flow.handle
+            .and_then(|rh| session.links_by_remote_handle.get(&rh).copied())
+    };
+
+    if let Some(local_handle) = local_handle_opt {
+        let mut is_outgoing = false;
+        let mut buffered_to_send = Vec::new();
+
+        {
+            let session = conn
+                .sessions
+                .get_mut(&remote_channel)
+                .expect("session exists");
+            if let Some(LinkState::Outgoing(out_link)) = session.links.get_mut(&local_handle) {
+                is_outgoing = true;
+                if let Some(lc) = flow.link_credit {
+                    let dc = flow.delivery_count.unwrap_or(0);
+                    let limit = dc.wrapping_add(lc);
+                    let diff = limit.wrapping_sub(out_link.delivery_count);
+                    out_link.credit = if (diff as i32) < 0 { 0 } else { diff };
+                }
+                let max_pop = (out_link.credit as usize)
+                    .min(session.remote_incoming_window as usize)
+                    .min(out_link.buffered.len());
+                for _ in 0..max_pop {
+                    if let Some(msg) = out_link.buffered.pop_front() {
+                        // Buffered messages were already counted in `unacked_count`.
+                        out_link.unacked_count = out_link.unacked_count.saturating_sub(1);
+                        buffered_to_send.push(msg);
+                    }
+                }
+            }
+        }
+
+        for msg in buffered_to_send {
+            deliver_to_outgoing_link(conn, remote_channel, local_handle, msg, writer).await?;
+        }
+
+        if is_outgoing {
+            // Update broker QoS & flow so ready queue messages are dispatched immediately.
+            let link_snapshot = conn
+                .sessions
+                .get(&remote_channel)
+                .and_then(|s| s.links.get(&local_handle))
+                .and_then(|l| match l {
+                    LinkState::Outgoing(o) => Some((o.broker_ch_id, o.credit, o.unacked_count)),
+                    LinkState::Incoming(_) => None,
+                });
+            if let Some((broker_ch_id, credit, unacked_count)) = link_snapshot {
+                if credit == 0 {
+                    let _ = conn.broker.set_channel_flow(conn.conn_id, broker_ch_id, false);
+                } else {
+                    let prefetch = unacked_count
+                        .saturating_add(credit as usize)
+                        .clamp(1, usize::from(u16::MAX)) as u16;
+                    let _ = conn
+                        .broker
+                        .set_qos(conn.conn_id, broker_ch_id, 0, prefetch, true);
+                    let _ = conn.broker.set_channel_flow(conn.conn_id, broker_ch_id, true);
+                }
+            }
+
+            // Flush any messages the broker just pushed into `event_rx`.
+            while let Ok((bch, ev)) = event_rx.try_recv() {
+                handle_broker_event(conn, bch, ev, writer).await?;
+            }
+
+            // Handle AMQP 1.0 drain / echo on outgoing link.
+            let drain_or_echo_reply = {
+                let session = conn
+                    .sessions
+                    .get_mut(&remote_channel)
+                    .expect("session exists");
+                let local_ch = session.local_channel;
+                let (next_in, in_win, next_out, out_win) = (
+                    session.next_incoming_id,
+                    session.incoming_window,
+                    session.next_outgoing_id,
+                    session.outgoing_window,
+                );
+                if let Some(LinkState::Outgoing(out_link)) = session.links.get_mut(&local_handle) {
+                    if flow.drain && out_link.credit > 0 {
+                        out_link.delivery_count =
+                            out_link.delivery_count.wrapping_add(out_link.credit);
+                        out_link.credit = 0;
+                        let broker_ch = out_link.broker_ch_id;
+                        let reply = Flow {
+                            next_incoming_id: Some(next_in),
+                            incoming_window: in_win,
+                            next_outgoing_id: next_out,
+                            outgoing_window: out_win,
+                            handle: Some(local_handle),
+                            delivery_count: Some(out_link.delivery_count),
+                            link_credit: Some(0),
+                            available: Some(0),
+                            drain: true,
+                            echo: false,
+                        };
+                        Some((local_ch, Some(broker_ch), reply))
+                    } else if flow.echo || flow.drain {
+                        let reply = Flow {
+                            next_incoming_id: Some(next_in),
+                            incoming_window: in_win,
+                            next_outgoing_id: next_out,
+                            outgoing_window: out_win,
+                            handle: Some(local_handle),
+                            delivery_count: Some(out_link.delivery_count),
+                            link_credit: Some(out_link.credit),
+                            available: Some(out_link.buffered.len() as u32),
+                            drain: flow.drain,
+                            echo: false,
+                        };
+                        Some((local_ch, None, reply))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some((local_ch, pause_broker_ch, reply)) = drain_or_echo_reply {
+                if let Some(bch) = pause_broker_ch {
+                    let _ = conn.broker.set_channel_flow(conn.conn_id, bch, false);
+                }
+                send_performative(writer, local_ch, &Performative::Flow(reply)).await?;
+            }
+        } else if flow.echo {
+            let reply = conn.sessions.get(&remote_channel).and_then(|s| {
+                let LinkState::Incoming(in_link) = s.links.get(&local_handle)? else {
+                    return None;
+                };
+                Some((
+                    s.local_channel,
+                    Flow {
+                        next_incoming_id: Some(s.next_incoming_id),
+                        incoming_window: s.incoming_window,
+                        next_outgoing_id: s.next_outgoing_id,
+                        outgoing_window: s.outgoing_window,
+                        handle: Some(local_handle),
+                        delivery_count: Some(in_link.delivery_count),
+                        link_credit: Some(in_link.credit),
+                        available: None,
+                        drain: false,
+                        echo: false,
+                    },
+                ))
+            });
+            if let Some((local_ch, f)) = reply {
+                send_performative(writer, local_ch, &Performative::Flow(f)).await?;
+            }
+        }
+    } else if flow.echo
+        && let Some(s) = conn.sessions.get(&remote_channel)
+    {
+        let reply = Flow {
+            next_incoming_id: Some(s.next_incoming_id),
+            incoming_window: s.incoming_window,
+            next_outgoing_id: s.next_outgoing_id,
+            outgoing_window: s.outgoing_window,
+            handle: None,
+            delivery_count: None,
+            link_credit: None,
+            available: None,
+            drain: false,
+            echo: false,
+        };
+        send_performative(writer, s.local_channel, &Performative::Flow(reply)).await?;
+    }
+
+    Ok(())
+}
+
+async fn handle_transfer<W: AsyncWrite + Unpin>(
+    conn: &mut ConnectionState,
+    remote_channel: u16,
+    transfer: Transfer,
+    payload: Bytes,
+    writer: &mut W,
+) -> Result<()> {
+    let completed = {
+        let Some(session) = conn.sessions.get_mut(&remote_channel) else {
+            return Err(RustMqError::Protocol(format!(
+                "AMQP 1.0 Transfer on unknown session channel {remote_channel}"
+            )));
+        };
+        session.next_incoming_id = session.next_incoming_id.wrapping_add(1);
+
+        if transfer.aborted {
+            if session
+                .in_progress_transfer
+                .as_ref()
+                .is_some_and(|p| p.remote_handle == transfer.handle)
+            {
+                session.in_progress_transfer = None;
+            }
+            return Ok(());
+        }
+
+        if let Some(mut pending) = session.in_progress_transfer.take() {
+            if pending.remote_handle != transfer.handle {
+                return Err(RustMqError::Protocol(
+                    "AMQP 1.0 interleaved multi-frame Transfer on different handle".into(),
+                ));
+            }
+            pending.payload.extend_from_slice(&payload);
+            pending.settled |= transfer.settled.unwrap_or(false);
+            if transfer.more {
+                session.in_progress_transfer = Some(pending);
+                return Ok(());
+            }
+            (
+                pending.remote_handle,
+                pending.delivery_id,
+                pending.settled,
+                pending.payload.freeze(),
+            )
+        } else {
+            let delivery_id = transfer
+                .delivery_id
+                .unwrap_or_else(|| session.next_incoming_id.wrapping_sub(1));
+            let settled = transfer.settled.unwrap_or(false);
+            if transfer.more {
+                session.in_progress_transfer = Some(PendingTransfer {
+                    remote_handle: transfer.handle,
+                    delivery_id,
+                    settled,
+                    payload: BytesMut::from(payload.as_ref()),
+                });
+                return Ok(());
+            }
+            (transfer.handle, delivery_id, settled, payload)
+        }
+    };
+
+    let (remote_handle, delivery_id, settled, complete_payload) = completed;
+
+    let (local_channel, publish_broker_ch, dest, replenish_flow) = {
+        let session = conn
+            .sessions
+            .get_mut(&remote_channel)
+            .expect("session exists");
+        let local_ch = session.local_channel;
+        let pub_ch = session.publish_broker_channel;
+        let Some(&local_handle) = session.links_by_remote_handle.get(&remote_handle) else {
+            return Err(RustMqError::Protocol(format!(
+                "AMQP 1.0 Transfer on unknown link handle {remote_handle}"
+            )));
+        };
+        let Some(LinkState::Incoming(in_link)) = session.links.get_mut(&local_handle) else {
+            return Err(RustMqError::Protocol(format!(
+                "AMQP 1.0 Transfer on non-incoming link handle {remote_handle}"
+            )));
+        };
+        in_link.delivery_count = in_link.delivery_count.wrapping_add(1);
+        in_link.credit = in_link.credit.saturating_sub(1);
+        let dest = in_link.dest.clone();
+        let replenish = if in_link.credit <= INCOMING_CREDIT_REPLENISH_THRESHOLD {
+            in_link.credit = DEFAULT_INCOMING_LINK_CREDIT;
+            Some(Flow {
+                next_incoming_id: Some(session.next_incoming_id),
+                incoming_window: session.incoming_window,
+                next_outgoing_id: session.next_outgoing_id,
+                outgoing_window: session.outgoing_window,
+                handle: Some(in_link.local_handle),
+                delivery_count: Some(in_link.delivery_count),
+                link_credit: Some(in_link.credit),
+                available: None,
+                drain: false,
+                echo: false,
+            })
+        } else {
+            None
+        };
+        (local_ch, pub_ch, dest, replenish)
+    };
+
+    let outcome = publish_amqp10_message(conn, publish_broker_ch, &dest, &complete_payload).await;
+
+    if !settled {
+        let state = match outcome {
+            Ok(()) => DeliveryState::Accepted,
+            Err(err) => DeliveryState::Rejected { error: Some(err) },
+        };
+        let disp = Disposition {
+            role: true,
+            first: delivery_id,
+            last: None,
+            settled: true,
+            state: Some(state),
+            batchable: false,
+        };
+        send_performative(writer, local_channel, &Performative::Disposition(disp)).await?;
+    }
+
+    if let Some(flow) = replenish_flow {
+        send_performative(writer, local_channel, &Performative::Flow(flow)).await?;
+    }
+
+    Ok(())
+}
+
+async fn publish_amqp10_message(
+    conn: &ConnectionState,
+    publish_broker_ch: u16,
+    dest: &TargetDest,
+    raw_payload: &[u8],
+) -> std::result::Result<(), Amqp10Error> {
+    let msg = Amqp10Message::decode(raw_payload)
+        .map_err(|e| Amqp10Error::new(error_condition::DECODE_ERROR, e.to_string()))?;
+
+    let (exchange, routing_key) = match dest {
+        TargetDest::Queue(q) => (String::new(), q.clone()),
+        TargetDest::Exchange {
+            exchange,
+            routing_key,
+        } => {
+            let rk = routing_key
+                .clone()
+                .or_else(|| msg.properties.as_ref().and_then(|p| p.subject.clone()))
+                .unwrap_or_default();
+            (exchange.clone(), rk)
+        }
+        TargetDest::Anonymous => {
+            let to = msg
+                .properties
+                .as_ref()
+                .and_then(|p| p.to.as_deref())
+                .ok_or_else(|| {
+                    Amqp10Error::new(
+                        error_condition::NOT_FOUND,
+                        "anonymous sender message missing properties.to address",
+                    )
+                })?;
+            match parse_amqp10_address(to)
+                .map_err(|e| Amqp10Error::new(error_condition::INVALID_FIELD, e.to_string()))?
+            {
+                Amqp10Address::Queue(q) => {
+                    conn.ensure_queue(&q, false)?;
+                    (String::new(), q)
+                }
+                Amqp10Address::Exchange {
+                    exchange,
+                    routing_key,
+                } => {
+                    let rk = routing_key
+                        .or_else(|| msg.properties.as_ref().and_then(|p| p.subject.clone()))
+                        .unwrap_or_default();
+                    (exchange, rk)
+                }
+            }
+        }
+    };
+
+    let (properties, body) = msg
+        .to_broker_parts()
+        .map_err(|e| Amqp10Error::new(error_condition::DECODE_ERROR, e.to_string()))?;
+
+    let req = PublishRequest {
+        exchange,
+        routing_key,
+        mandatory: false,
+        immediate: false,
+        properties,
+        body,
+    };
+
+    conn.broker
+        .basic_publish(conn.conn_id, publish_broker_ch, req)
+        .await
+        .map_err(|e| Amqp10Error::from_rmq_error(&e))
+}
+
+async fn handle_broker_event<W: AsyncWrite + Unpin>(
+    conn: &mut ConnectionState,
+    broker_ch_id: u16,
+    ev: ChannelEvent,
+    writer: &mut W,
+) -> Result<()> {
+    let Some(&(remote_channel, local_handle)) = conn.broker_channel_to_link.get(&broker_ch_id)
+    else {
+        return Ok(());
+    };
+
+    match ev {
+        ChannelEvent::Deliver(msg) => {
+            deliver_to_outgoing_link(conn, remote_channel, local_handle, msg, writer).await?;
+        }
+        ChannelEvent::ConsumerCancelled { .. } => {
+            let local_ch = conn.sessions.get_mut(&remote_channel).and_then(|s| {
+                let removed = s.links.remove(&local_handle)?;
+                if let LinkState::Outgoing(out) = removed {
+                    s.links_by_remote_handle.remove(&out.remote_handle);
+                    s.outgoing_deliveries
+                        .retain(|_, d| d.link_handle != local_handle);
+                }
+                Some(s.local_channel)
+            });
+            conn.release_broker_channel(broker_ch_id);
+            if let Some(lch) = local_ch {
+                send_performative(
+                    writer,
+                    lch,
+                    &Performative::Detach(Detach {
+                        handle: local_handle,
+                        closed: true,
+                        error: Some(Amqp10Error::new(
+                            error_condition::RESOURCE_DELETED,
+                            "queue deleted or consumer cancelled",
+                        )),
+                    }),
+                )
+                .await?;
+            }
+        }
+        ChannelEvent::Return(_)
+        | ChannelEvent::ConfirmAck { .. }
+        | ChannelEvent::ConfirmNack { .. } => {}
+    }
+    Ok(())
+}
+
+async fn deliver_to_outgoing_link<W: AsyncWrite + Unpin>(
+    conn: &mut ConnectionState,
+    remote_channel: u16,
+    local_handle: u32,
+    msg: DeliveredMessage,
+    writer: &mut W,
+) -> Result<()> {
+    let (local_channel, delivery_id, broker_ch_id, pre_settled, pause_flow) = {
+        let Some(session) = conn.sessions.get_mut(&remote_channel) else {
+            return Ok(());
+        };
+        let local_ch = session.local_channel;
+        let can_send = session.remote_incoming_window > 0;
+        let Some(LinkState::Outgoing(out_link)) = session.links.get_mut(&local_handle) else {
+            return Ok(());
+        };
+
+        if out_link.credit == 0 || !can_send {
+            out_link.unacked_count += 1;
+            out_link.buffered.push_back(msg);
+            let bch = out_link.broker_ch_id;
+            let _ = conn.broker.set_channel_flow(conn.conn_id, bch, false);
+            return Ok(());
+        }
+
+        out_link.credit -= 1;
+        out_link.delivery_count = out_link.delivery_count.wrapping_add(1);
+        let delivery_id = session.next_outgoing_id;
+        let pre_settled = out_link.pre_settled;
+        let broker_ch_id = out_link.broker_ch_id;
+        let pause_flow = out_link.credit == 0;
+        if !pre_settled {
+            out_link.unacked_count += 1;
+        }
+        (local_ch, delivery_id, broker_ch_id, pre_settled, pause_flow)
+    };
+
+    let amqp_msg = Amqp10Message::from_delivered(&msg);
+    let encoded_msg = amqp_msg.encode()?;
+    let delivery_tag = Bytes::copy_from_slice(&msg.delivery_tag.to_be_bytes());
+    let max_frame = conn.peer_max_frame_size as usize;
+
+    let frames_sent = send_transfer_frames(
+        writer,
+        local_channel,
+        local_handle,
+        delivery_id,
+        delivery_tag,
+        pre_settled,
+        &encoded_msg,
+        max_frame,
+    )
+    .await?;
+
+    if let Some(session) = conn.sessions.get_mut(&remote_channel) {
+        session.next_outgoing_id = session.next_outgoing_id.wrapping_add(frames_sent);
+        session.remote_incoming_window = session.remote_incoming_window.saturating_sub(frames_sent);
+        if !pre_settled {
+            session.outgoing_deliveries.insert(
+                delivery_id,
+                OutgoingDelivery {
+                    link_handle: local_handle,
+                    broker_ch_id,
+                    broker_delivery_tag: msg.delivery_tag,
+                },
+            );
+        }
+    }
+
+    if pre_settled {
+        // Sync flow BEFORE acking so broker never pops past remaining link credit.
+        if let Some(LinkState::Outgoing(out_link)) = conn
+            .sessions
+            .get(&remote_channel)
+            .and_then(|s| s.links.get(&local_handle))
+        {
+            conn.sync_outgoing_link_flow(out_link);
+        }
+        let _ = conn
+            .broker
+            .basic_ack(conn.conn_id, broker_ch_id, msg.delivery_tag, false);
+    } else if pause_flow {
+        let _ = conn
+            .broker
+            .set_channel_flow(conn.conn_id, broker_ch_id, false);
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_transfer_frames<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    channel: u16,
+    local_handle: u32,
+    delivery_id: u32,
+    delivery_tag: Bytes,
+    settled: bool,
+    payload: &Bytes,
+    max_frame_size: usize,
+) -> Result<u32> {
+    let single_perf = Performative::Transfer(Transfer {
+        handle: local_handle,
+        delivery_id: Some(delivery_id),
+        delivery_tag: Some(delivery_tag.clone()),
+        message_format: Some(0),
+        settled: Some(settled),
+        more: false,
+        ..Default::default()
+    })
+    .encode()?;
+
+    if MIN_FRAME_HEADER_LEN + single_perf.len() + payload.len() <= max_frame_size {
+        let mut body = BytesMut::with_capacity(single_perf.len() + payload.len());
+        body.extend_from_slice(&single_perf);
+        body.extend_from_slice(payload);
+        let frame = Amqp10Frame {
+            frame_type: FRAME_TYPE_AMQP,
+            channel,
+            body: body.freeze(),
+        };
+        writer.write_all(&frame.to_bytes()?).await?;
+        return Ok(1);
+    }
+
+    // Fragment payload across multiple Transfer frames respecting negotiated max_frame_size.
+    let mut offset = 0usize;
+    let mut frames_sent = 0u32;
+
+    while offset < payload.len() {
+        let is_first = offset == 0;
+        let probe_perf = if is_first {
+            Performative::Transfer(Transfer {
+                handle: local_handle,
+                delivery_id: Some(delivery_id),
+                delivery_tag: Some(delivery_tag.clone()),
+                message_format: Some(0),
+                settled: Some(settled),
+                more: true,
+                ..Default::default()
+            })
+            .encode()?
+        } else {
+            Performative::Transfer(Transfer {
+                handle: local_handle,
+                more: true,
+                ..Default::default()
+            })
+            .encode()?
+        };
+
+        let overhead = MIN_FRAME_HEADER_LEN + probe_perf.len();
+        let max_chunk = max_frame_size.saturating_sub(overhead).max(1);
+        let end = (offset + max_chunk).min(payload.len());
+        let has_more = end < payload.len();
+
+        let perf_bytes = if has_more {
+            probe_perf
+        } else if is_first {
+            single_perf.clone()
+        } else {
+            Performative::Transfer(Transfer {
+                handle: local_handle,
+                more: false,
+                ..Default::default()
+            })
+            .encode()?
+        };
+
+        let chunk = &payload[offset..end];
+        let mut body = BytesMut::with_capacity(perf_bytes.len() + chunk.len());
+        body.extend_from_slice(&perf_bytes);
+        body.extend_from_slice(chunk);
+        let frame = Amqp10Frame {
+            frame_type: FRAME_TYPE_AMQP,
+            channel,
+            body: body.freeze(),
+        };
+        writer.write_all(&frame.to_bytes()?).await?;
+
+        offset = end;
+        frames_sent += 1;
+    }
+
+    Ok(frames_sent.max(1))
+}
+
+async fn handle_disposition<W: AsyncWrite + Unpin>(
+    conn: &mut ConnectionState,
+    remote_channel: u16,
+    disp: Disposition,
+    writer: &mut W,
+) -> Result<()> {
+    // Only receiver-role dispositions settle our server->client deliveries.
+    if !disp.role {
+        return Ok(());
+    }
+
+    // Non-terminal Received state does not settle the delivery in the broker yet.
+    if matches!(disp.state, Some(DeliveryState::Received { .. })) {
+        return Ok(());
+    }
+
+    let first = disp.first;
+    let last = disp.last.unwrap_or(first);
+    if last < first {
+        return Ok(());
+    }
+
+    let (local_channel, matching_ids) = {
+        let Some(session) = conn.sessions.get(&remote_channel) else {
+            return Ok(());
+        };
+        let ids: Vec<u32> = session
+            .outgoing_deliveries
+            .range(first..=last)
+            .map(|(&id, _)| id)
+            .collect();
+        (session.local_channel, ids)
+    };
+
+    for delivery_id in matching_ids {
+        let (delivery, flow_sync) = {
+            let Some(session) = conn.sessions.get_mut(&remote_channel) else {
+                break;
+            };
+            let Some(del) = session.outgoing_deliveries.remove(&delivery_id) else {
+                continue;
+            };
+            let sync =
+                if let Some(LinkState::Outgoing(out_link)) = session.links.get_mut(&del.link_handle)
+                {
+                    out_link.unacked_count = out_link.unacked_count.saturating_sub(1);
+                    Some((out_link.broker_ch_id, out_link.credit, out_link.unacked_count))
+                } else {
+                    None
+                };
+            (del, sync)
+        };
+        if let Some((bch, credit, unacked_count)) = flow_sync {
+            // CRITICAL: update broker flow/prefetch BEFORE ack/nack/reject so broker
+            // respects remaining AMQP 1.0 link credit and never over-dispatches.
+            sync_broker_flow_params(&conn.broker, conn.conn_id, bch, credit, unacked_count);
+        }
+
+        let broker_res = match &disp.state {
+            Some(DeliveryState::Accepted) => conn.broker.basic_ack(
+                conn.conn_id,
+                delivery.broker_ch_id,
+                delivery.broker_delivery_tag,
+                false,
+            ),
+            Some(DeliveryState::Rejected { .. }) => {
+                conn.broker
+                    .basic_reject(
+                        conn.conn_id,
+                        delivery.broker_ch_id,
+                        delivery.broker_delivery_tag,
+                        false,
+                    )
+                    .await
+            }
+            Some(DeliveryState::Released) => {
+                conn.broker
+                    .basic_nack(
+                        conn.conn_id,
+                        delivery.broker_ch_id,
+                        delivery.broker_delivery_tag,
+                        false,
+                        true,
+                    )
+                    .await
+            }
+            Some(DeliveryState::Modified {
+                undeliverable_here, ..
+            }) => {
+                let requeue = !undeliverable_here.unwrap_or(false);
+                conn.broker
+                    .basic_nack(
+                        conn.conn_id,
+                        delivery.broker_ch_id,
+                        delivery.broker_delivery_tag,
+                        false,
+                        requeue,
+                    )
+                    .await
+            }
+            Some(DeliveryState::Received { .. }) => Ok(()),
+            None => {
+                if disp.settled {
+                    conn.broker
+                        .basic_nack(
+                            conn.conn_id,
+                            delivery.broker_ch_id,
+                            delivery.broker_delivery_tag,
+                            false,
+                            true,
+                        )
+                        .await
+                } else {
+                    Ok(())
+                }
+            }
+        };
+
+        if let Err(e) = broker_res {
+            debug!(
+                conn_id = conn.conn_id,
+                delivery_id,
+                error = %e,
+                "AMQP 1.0 disposition settlement failed in broker"
+            );
+        }
+
+        // Complete two-phase settlement if receiver sent terminal state with settled=false.
+        if !disp.settled && disp.state.is_some() {
+            let reply = Disposition {
+                role: false,
+                first: delivery_id,
+                last: None,
+                settled: true,
+                state: disp.state.clone(),
+                batchable: false,
+            };
+            send_performative(writer, local_channel, &Performative::Disposition(reply)).await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn handle_detach<W: AsyncWrite + Unpin>(
+    conn: &mut ConnectionState,
+    remote_channel: u16,
+    detach: Detach,
+    writer: &mut W,
+) -> Result<()> {
+    let detached = {
+        let Some(session) = conn.sessions.get_mut(&remote_channel) else {
+            return Ok(());
+        };
+        let Some(local_handle) = session.links_by_remote_handle.remove(&detach.handle) else {
+            return Ok(());
+        };
+        let link = session.links.remove(&local_handle);
+        if session
+            .in_progress_transfer
+            .as_ref()
+            .is_some_and(|p| p.remote_handle == detach.handle)
+        {
+            session.in_progress_transfer = None;
+        }
+        session
+            .outgoing_deliveries
+            .retain(|_, d| d.link_handle != local_handle);
+        Some((session.local_channel, local_handle, link))
+    };
+
+    if let Some((local_channel, local_handle, link)) = detached {
+        if let Some(LinkState::Outgoing(out_link)) = link {
+            let _ = conn.broker.basic_cancel(
+                conn.conn_id,
+                out_link.broker_ch_id,
+                &out_link.consumer_tag,
+            );
+            conn.release_broker_channel(out_link.broker_ch_id);
+        }
+        send_performative(
+            writer,
+            local_channel,
+            &Performative::Detach(Detach {
+                handle: local_handle,
+                closed: detach.closed,
+                error: None,
+            }),
+        )
+        .await?;
+    }
+
+    Ok(())
+}

@@ -1,0 +1,51 @@
+[package]
+name = "rustmq-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "rustmq_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rustmq"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+clap.workspace = true
+metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
+parking_lot.workspace = true
+rustmq-common.workspace = true
+rustmq-config.workspace = true
+rustmq-core-rmq.workspace = true
+rustmq-core-rocket.workspace = true
+rustmq-proto-amqp.workspace = true
+rustmq-proto-amqp10.workspace = true
+rustmq-proto-mqtt.workspace = true
+rustmq-proto-rocket.workspace = true
+rustmq-proto-stomp.workspace = true
+rustmq-proto-stream.workspace = true
+rustmq-raft.workspace = true
+rustmq-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+prost-types.workspace = true
+rcgen.workspace = true
+tonic.workspace = true

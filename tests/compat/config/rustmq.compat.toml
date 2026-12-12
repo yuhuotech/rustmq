@@ -1,0 +1,65 @@
+# Deterministic high-port configuration for multi-language CI compatibility testing.
+[node]
+node_id = 1
+data_dir = "__DATA_DIR__"
+log_level = "info"
+max_memory_bytes = "2GiB"
+
+[cluster]
+mode = "standalone"
+raft_listen_addr = "127.0.0.1:29000"
+advertise_addr = "127.0.0.1"
+default_replication_factor = 1
+data_shard_count = 4
+peers = []
+
+[storage]
+segment_size = "16MiB"
+flush_policy = "group_commit"
+group_commit_interval_ms = 0
+group_commit_max_batch_bytes = "2MiB"
+disk_usage_watermark = 0.95
+retention_check_interval_secs = 60
+
+[tls]
+enabled = false
+
+[rabbitmq]
+enabled = true
+amqp_listen_addr = "127.0.0.1:25672"
+amqp10_enabled = true
+management_listen_addr = "127.0.0.1:25673"
+stream_enabled = true
+stream_listen_addr = "127.0.0.1:25552"
+mqtt_enabled = true
+mqtt_listen_addr = "127.0.0.1:21883"
+stomp_enabled = true
+stomp_listen_addr = "127.0.0.1:26161"
+default_user = "guest"
+default_pass = "guest"
+default_vhost = "/"
+heartbeat_secs = 30
+frame_max = 131072
+enable_delayed_exchange = true
+enable_consistent_hash_exchange = true
+enable_random_exchange = true
+
+[rocketmq]
+enabled = true
+namesrv_listen_addr = "127.0.0.1:29876"
+broker_listen_addr = "127.0.0.1:20911"
+vip_listen_addr = "127.0.0.1:20909"
+grpc_proxy_listen_addr = "127.0.0.1:28081"
+cluster_name = "DefaultCluster"
+auto_create_topic = true
+auto_create_subscription_group = true
+message_retention_hours = 72
+delay_levels = "1s 5s 10s 30s 1m 2m 3m 4m 5m 6m 7m 8m 9m 10m 20m 30m 1h 2h"
+acl_enabled = false
+enable_lmq = true
+namespace_isolation = true
+
+[observability]
+admin_listen_addr = "127.0.0.1:29090"
+prometheus_enabled = true
+embed_web_ui = true

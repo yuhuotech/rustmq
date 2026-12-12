@@ -1,0 +1,719 @@
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use bytes::{BufMut, Bytes, BytesMut};
+use dashmap::DashMap;
+use parking_lot::Mutex;
+use rustmq_common::{Result, RustMqError};
+use rustmq_config::PeerConfig;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tracing::{debug, trace, warn};
+
+use crate::types::{MAX_WIRE_FRAME_SIZE, WireRequest, WireResponse};
+
+const FRAME_HEADER_LEN: usize = 4;
+const REQ_ID_LEN: usize = 8;
+const OUTBOUND_QUEUE_CAP: usize = 1024;
+const SERVER_REPLY_QUEUE_CAP: usize = 1024;
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Optional pure-Rust TLS / mTLS configuration for internal Multi-Raft TCP transport.
+#[derive(Clone)]
+pub struct RaftTlsConfig {
+    pub acceptor: TlsAcceptor,
+    pub connector: TlsConnector,
+    pub server_name: ServerName<'static>,
+}
+
+pub type DispatchFuture = Pin<Box<dyn Future<Output = WireResponse> + Send>>;
+
+/// Dispatches decoded inbound RPCs to Raft groups or cross-node forward handlers.
+pub trait RpcDispatcher: Send + Sync + 'static {
+    fn dispatch(self: Arc<Self>, req: WireRequest) -> DispatchFuture;
+}
+
+/// Persistent, request-ID multiplexed TCP connection to a single peer.
+struct MultiplexedConn {
+    peer_id: u64,
+    next_req_id: AtomicU64,
+    closed: Arc<AtomicBool>,
+    connected_flag: Arc<AtomicBool>,
+    write_tx: mpsc::Sender<Bytes>,
+    pending: Arc<DashMap<u64, oneshot::Sender<Result<Bytes>>>>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl MultiplexedConn {
+    async fn connect(
+        peer_id: u64,
+        addr: SocketAddr,
+        connect_timeout: Duration,
+        connected_flag: Arc<AtomicBool>,
+        tls: Option<&RaftTlsConfig>,
+    ) -> Result<Arc<Self>> {
+        let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(addr))
+            .await
+            .map_err(|_| {
+                RustMqError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("connect timeout to peer {peer_id} ({addr})"),
+                ))
+            })?
+            .map_err(RustMqError::Io)?;
+
+        let _ = stream.set_nodelay(true);
+
+        match tls {
+            None => {
+                // Zero-overhead plain TCP path.
+                let (reader, writer) = stream.into_split();
+                Ok(Self::spawn_io_tasks(
+                    peer_id,
+                    reader,
+                    writer,
+                    connected_flag,
+                ))
+            }
+            Some(tls_cfg) => {
+                let tls_stream = tokio::time::timeout(
+                    connect_timeout.max(Duration::from_millis(500)),
+                    tls_cfg
+                        .connector
+                        .connect(tls_cfg.server_name.clone(), stream),
+                )
+                .await
+                .map_err(|_| {
+                    RustMqError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("TLS handshake timeout to peer {peer_id} ({addr})"),
+                    ))
+                })?
+                .map_err(RustMqError::Io)?;
+
+                let (reader, writer) = tokio::io::split(tls_stream);
+                Ok(Self::spawn_io_tasks(
+                    peer_id,
+                    reader,
+                    writer,
+                    connected_flag,
+                ))
+            }
+        }
+    }
+
+    fn spawn_io_tasks<R, W>(
+        peer_id: u64,
+        mut reader: R,
+        mut writer: W,
+        connected_flag: Arc<AtomicBool>,
+    ) -> Arc<Self>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let (write_tx, mut write_rx) = mpsc::channel::<Bytes>(OUTBOUND_QUEUE_CAP);
+        let (shutdown_tx, mut shutdown_rx_w) = watch::channel(false);
+        let mut shutdown_rx_r = shutdown_tx.subscribe();
+
+        let pending: Arc<DashMap<u64, oneshot::Sender<Result<Bytes>>>> = Arc::new(DashMap::new());
+        let closed = Arc::new(AtomicBool::new(false));
+        connected_flag.store(true, Ordering::Release);
+
+        // Writer task
+        let closed_w = Arc::clone(&closed);
+        let conn_flag_w = Arc::clone(&connected_flag);
+        let pending_w = Arc::clone(&pending);
+        tokio::spawn(async move {
+            loop {
+                if *shutdown_rx_w.borrow() {
+                    break;
+                }
+                let first = tokio::select! {
+                    biased;
+                    _ = shutdown_rx_w.changed() => break,
+                    msg = write_rx.recv() => match msg {
+                        Some(m) => m,
+                        None => break,
+                    }
+                };
+                if let Err(e) = writer.write_all(&first).await {
+                    debug!(peer_id, error = %e, "outbound TCP write failed");
+                    break;
+                }
+                // Coalesce immediately available frames before flushing.
+                while let Ok(next) = write_rx.try_recv() {
+                    if let Err(e) = writer.write_all(&next).await {
+                        debug!(peer_id, error = %e, "outbound TCP batched write failed");
+                        closed_w.store(true, Ordering::Release);
+                        conn_flag_w.store(false, Ordering::Release);
+                        fail_all_pending(&pending_w, &format!("peer {peer_id} write error: {e}"));
+                        return;
+                    }
+                }
+                if let Err(e) = writer.flush().await {
+                    debug!(peer_id, error = %e, "outbound TCP flush failed");
+                    break;
+                }
+            }
+            closed_w.store(true, Ordering::Release);
+            conn_flag_w.store(false, Ordering::Release);
+            fail_all_pending(&pending_w, &format!("peer {peer_id} connection closed"));
+        });
+
+        // Reader task
+        let closed_r = Arc::clone(&closed);
+        let conn_flag_r = Arc::clone(&connected_flag);
+        let pending_r = Arc::clone(&pending);
+        tokio::spawn(async move {
+            loop {
+                if *shutdown_rx_r.borrow() {
+                    break;
+                }
+                let frame_res = tokio::select! {
+                    biased;
+                    _ = shutdown_rx_r.changed() => break,
+                    res = read_frame(&mut reader) => res,
+                };
+                match frame_res {
+                    Ok((req_id, payload)) => {
+                        if let Some((_, tx)) = pending_r.remove(&req_id) {
+                            let _ = tx.send(Ok(payload));
+                        }
+                    }
+                    Err(e) => {
+                        trace!(peer_id, error = %e, "outbound TCP reader stopped");
+                        break;
+                    }
+                }
+            }
+            closed_r.store(true, Ordering::Release);
+            conn_flag_r.store(false, Ordering::Release);
+            fail_all_pending(&pending_r, &format!("peer {peer_id} disconnected"));
+        });
+
+        Arc::new(Self {
+            peer_id,
+            next_req_id: AtomicU64::new(1),
+            closed,
+            connected_flag,
+            write_tx,
+            pending,
+            shutdown_tx,
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.connected_flag.store(false, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
+        fail_all_pending(
+            &self.pending,
+            &format!("peer {} connection shut down", self.peer_id),
+        );
+    }
+
+    async fn call(&self, payload: Bytes, timeout: Duration) -> Result<Bytes> {
+        if self.is_closed() {
+            return Err(RustMqError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("connection to peer {} is closed", self.peer_id),
+            )));
+        }
+
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let frame = encode_frame(req_id, &payload)?;
+        let (tx, rx) = oneshot::channel();
+        self.pending.insert(req_id, tx);
+
+        if self.write_tx.send(frame).await.is_err() {
+            self.pending.remove(&req_id);
+            return Err(RustMqError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("outbound writer closed for peer {}", self.peer_id),
+            )));
+        }
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(RustMqError::Io(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                format!("peer {} dropped RPC response", self.peer_id),
+            ))),
+            Err(_) => {
+                self.pending.remove(&req_id);
+                Err(RustMqError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("RPC timeout to peer {}", self.peer_id),
+                )))
+            }
+        }
+    }
+}
+
+struct PeerClient {
+    peer_id: u64,
+    addr: SocketAddr,
+    tls: Option<Arc<RaftTlsConfig>>,
+    connected_flag: Arc<AtomicBool>,
+    conn: AsyncMutex<Option<Arc<MultiplexedConn>>>,
+}
+
+impl PeerClient {
+    fn new(peer_id: u64, addr: SocketAddr, tls: Option<Arc<RaftTlsConfig>>) -> Self {
+        Self {
+            peer_id,
+            addr,
+            tls,
+            connected_flag: Arc::new(AtomicBool::new(false)),
+            conn: AsyncMutex::new(None),
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected_flag.load(Ordering::Acquire)
+    }
+
+    async fn get_or_connect(&self, connect_timeout: Duration) -> Result<(Arc<MultiplexedConn>, bool)> {
+        let mut guard = self.conn.lock().await;
+        if let Some(existing) = guard.as_ref()
+            && !existing.is_closed()
+        {
+            return Ok((Arc::clone(existing), true));
+        }
+
+        let new_conn = MultiplexedConn::connect(
+            self.peer_id,
+            self.addr,
+            connect_timeout,
+            Arc::clone(&self.connected_flag),
+            self.tls.as_deref(),
+        )
+        .await?;
+        *guard = Some(Arc::clone(&new_conn));
+        Ok((new_conn, false))
+    }
+
+    async fn invalidate(&self, failed: &Arc<MultiplexedConn>) {
+        let mut guard = self.conn.lock().await;
+        if let Some(curr) = guard.as_ref()
+            && Arc::ptr_eq(curr, failed)
+        {
+            curr.close();
+            *guard = None;
+        }
+    }
+
+    async fn close(&self) {
+        let mut guard = self.conn.lock().await;
+        if let Some(curr) = guard.take() {
+            curr.close();
+        }
+        self.connected_flag.store(false, Ordering::Release);
+    }
+
+    async fn send_rpc(&self, req: &WireRequest, timeout: Duration) -> Result<WireResponse> {
+        let encoded = req.encode();
+        let connect_timeout = timeout.min(Duration::from_millis(500));
+
+        let (conn, reused) = self.get_or_connect(connect_timeout).await?;
+        match conn.call(encoded.clone(), timeout).await {
+            Ok(resp_bytes) => WireResponse::decode(resp_bytes),
+            Err(first_err) => {
+                if !reused {
+                    if conn.is_closed() {
+                        self.invalidate(&conn).await;
+                    }
+                    return Err(first_err);
+                }
+                // Stale pooled connection: invalidate and reconnect once.
+                self.invalidate(&conn).await;
+                let (fresh_conn, _) = self.get_or_connect(connect_timeout).await?;
+                let resp_bytes = fresh_conn.call(encoded, timeout).await?;
+                WireResponse::decode(resp_bytes)
+            }
+        }
+    }
+}
+
+/// Multiplexed internal TCP/TLS transport shared by all Multi-Raft groups and the InternalForwarder.
+pub struct RaftTransport {
+    local_node_id: u64,
+    local_addr: SocketAddr,
+    peers: DashMap<u64, Arc<PeerClient>>,
+    tls: Option<Arc<RaftTlsConfig>>,
+    shutdown_tx: watch::Sender<bool>,
+    accept_handle: Mutex<Option<JoinHandle<()>>>,
+    closed: AtomicBool,
+}
+
+impl RaftTransport {
+    /// Binds the TCP listener and prepares pooled peer clients without accepting connections yet.
+    /// Call `start_server` once all Raft groups are registered with the dispatcher.
+    pub async fn bind(
+        local_node_id: u64,
+        listen_addr: SocketAddr,
+        peer_configs: &[PeerConfig],
+    ) -> Result<(Arc<Self>, TcpListener)> {
+        Self::bind_with_tls(local_node_id, listen_addr, peer_configs, None).await
+    }
+
+    /// Binds the TCP listener with optional pure-Rust TLS / mTLS transport encryption.
+    pub async fn bind_with_tls(
+        local_node_id: u64,
+        listen_addr: SocketAddr,
+        peer_configs: &[PeerConfig],
+        tls: Option<RaftTlsConfig>,
+    ) -> Result<(Arc<Self>, TcpListener)> {
+        let listener = TcpListener::bind(listen_addr).await?;
+        let local_addr = listener.local_addr()?;
+        let tls_arc = tls.map(Arc::new);
+
+        let peers = DashMap::new();
+        for p in peer_configs {
+            if p.id != local_node_id {
+                peers.insert(
+                    p.id,
+                    Arc::new(PeerClient::new(p.id, p.addr, tls_arc.clone())),
+                );
+            }
+        }
+
+        let (shutdown_tx, _) = watch::channel(false);
+        let transport = Arc::new(Self {
+            local_node_id,
+            local_addr,
+            peers,
+            tls: tls_arc,
+            shutdown_tx,
+            accept_handle: Mutex::new(None),
+            closed: AtomicBool::new(false),
+        });
+
+        Ok((transport, listener))
+    }
+
+    pub fn start_server(
+        self: &Arc<Self>,
+        listener: TcpListener,
+        dispatcher: Arc<dyn RpcDispatcher>,
+    ) {
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let node_id = self.local_node_id;
+        let shutdown_tx_for_conns = self.shutdown_tx.clone();
+        let tls_acceptor = self.tls.as_ref().map(|t| t.acceptor.clone());
+
+        let handle = tokio::spawn(async move {
+            let mut conn_handles: Vec<JoinHandle<()>> = Vec::new();
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let accepted = tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => break,
+                    res = listener.accept() => res,
+                };
+                match accepted {
+                    Ok((stream, remote_addr)) => {
+                        let _ = stream.set_nodelay(true);
+                        let disp = Arc::clone(&dispatcher);
+                        let conn_shutdown = shutdown_tx_for_conns.subscribe();
+                        let acceptor_opt = tls_acceptor.clone();
+                        // Prune finished connection handles periodically.
+                        conn_handles.retain(|h| !h.is_finished());
+                        conn_handles.push(tokio::spawn(async move {
+                            match acceptor_opt {
+                                None => {
+                                    let (reader, writer) = stream.into_split();
+                                    serve_connection(
+                                        reader,
+                                        writer,
+                                        remote_addr,
+                                        disp,
+                                        conn_shutdown,
+                                    )
+                                    .await;
+                                }
+                                Some(acceptor) => {
+                                    match tokio::time::timeout(
+                                        TLS_HANDSHAKE_TIMEOUT,
+                                        acceptor.accept(stream),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(tls_stream)) => {
+                                            let (reader, writer) = tokio::io::split(tls_stream);
+                                            serve_connection(
+                                                reader,
+                                                writer,
+                                                remote_addr,
+                                                disp,
+                                                conn_shutdown,
+                                            )
+                                            .await;
+                                        }
+                                        Ok(Err(e)) => {
+                                            warn!(
+                                                node_id,
+                                                %remote_addr,
+                                                error = %e,
+                                                "inbound Raft TLS handshake failed"
+                                            );
+                                        }
+                                        Err(_) => {
+                                            warn!(
+                                                node_id,
+                                                %remote_addr,
+                                                "inbound Raft TLS handshake timed out"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        warn!(node_id, error = %e, "internal TCP accept error");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+            // Drop listener before waiting for active connection tasks to wind down.
+            drop(listener);
+            for h in conn_handles {
+                let _ = tokio::time::timeout(Duration::from_millis(500), h).await;
+            }
+        });
+
+        *self.accept_handle.lock() = Some(handle);
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn tls_enabled(&self) -> bool {
+        self.tls.is_some()
+    }
+
+    /// Dynamically registers a newly joined peer (or updates its address, closing any stale pool).
+    pub async fn add_or_update_peer(&self, peer_id: u64, addr: SocketAddr) {
+        if peer_id == self.local_node_id || self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(existing) = self.peers.get(&peer_id)
+            && existing.addr == addr
+        {
+            return;
+        }
+        let client = Arc::new(PeerClient::new(peer_id, addr, self.tls.clone()));
+        let replaced = self.peers.insert(peer_id, client);
+        if let Some(old) = replaced {
+            old.close().await;
+        }
+    }
+
+    /// Dynamically removes a peer from the transport pool and closes its outbound connection cleanly.
+    pub async fn remove_peer(&self, peer_id: u64) {
+        if let Some((_, old)) = self.peers.remove(&peer_id) {
+            old.close().await;
+        }
+    }
+
+    pub fn is_peer_connected(&self, peer_id: u64) -> bool {
+        if peer_id == self.local_node_id {
+            return true;
+        }
+        self.peers
+            .get(&peer_id)
+            .map(|c| c.is_connected())
+            .unwrap_or(false)
+    }
+
+    pub fn has_peer(&self, peer_id: u64) -> bool {
+        self.peers.contains_key(&peer_id)
+    }
+
+    pub async fn send_rpc(
+        &self,
+        peer_id: u64,
+        req: WireRequest,
+        timeout: Duration,
+    ) -> Result<WireResponse> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(RustMqError::Shutdown("Raft transport is shut down".into()));
+        }
+        let client = self
+            .peers
+            .get(&peer_id)
+            .map(|entry| Arc::clone(entry.value()))
+            .ok_or_else(|| RustMqError::Config(format!("unknown cluster peer id: {peer_id}")))?;
+        client.send_rpc(&req, timeout).await
+    }
+
+    pub async fn shutdown(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = self.shutdown_tx.send(true);
+
+        let handle = self.accept_handle.lock().take();
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
+
+        let clients: Vec<Arc<PeerClient>> = self
+            .peers
+            .iter()
+            .map(|entry| Arc::clone(entry.value()))
+            .collect();
+        self.peers.clear();
+        for client in clients {
+            client.close().await;
+        }
+    }
+}
+
+async fn serve_connection<R, W>(
+    mut reader: R,
+    mut writer: W,
+    remote_addr: SocketAddr,
+    dispatcher: Arc<dyn RpcDispatcher>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (reply_tx, mut reply_rx) = mpsc::channel::<Bytes>(SERVER_REPLY_QUEUE_CAP);
+    let mut writer_shutdown = shutdown_rx.clone();
+
+    let writer_handle = tokio::spawn(async move {
+        loop {
+            if *writer_shutdown.borrow() {
+                break;
+            }
+            let frame = tokio::select! {
+                biased;
+                _ = writer_shutdown.changed() => break,
+                msg = reply_rx.recv() => match msg {
+                    Some(f) => f,
+                    None => break,
+                }
+            };
+            if writer.write_all(&frame).await.is_err() {
+                break;
+            }
+            while let Ok(next) = reply_rx.try_recv() {
+                if writer.write_all(&next).await.is_err() {
+                    return;
+                }
+            }
+            if writer.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let frame_res = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => break,
+            res = read_frame(&mut reader) => res,
+        };
+        let (req_id, body) = match frame_res {
+            Ok(f) => f,
+            Err(e) => {
+                trace!(%remote_addr, error = %e, "inbound peer TCP connection ended");
+                break;
+            }
+        };
+
+        let disp = Arc::clone(&dispatcher);
+        let reply_tx = reply_tx.clone();
+        tokio::spawn(async move {
+            let resp = match WireRequest::decode(body) {
+                Ok(req) => disp.dispatch(req).await,
+                Err(e) => WireResponse::Error(e.to_string()),
+            };
+            let encoded = resp.encode();
+            if let Ok(frame) = encode_frame(req_id, &encoded) {
+                let _ = reply_tx.send(frame).await;
+            }
+        });
+    }
+
+    drop(reply_tx);
+    let _ = tokio::time::timeout(Duration::from_millis(200), writer_handle).await;
+}
+
+fn encode_frame(req_id: u64, payload: &[u8]) -> Result<Bytes> {
+    if payload.len() > MAX_WIRE_FRAME_SIZE {
+        return Err(RustMqError::RecordTooLarge {
+            size: payload.len(),
+            max_size: MAX_WIRE_FRAME_SIZE,
+        });
+    }
+    let body_len = (REQ_ID_LEN + payload.len()) as u32;
+    let mut buf = BytesMut::with_capacity(FRAME_HEADER_LEN + REQ_ID_LEN + payload.len());
+    buf.put_u32(body_len);
+    buf.put_u64(req_id);
+    buf.put_slice(payload);
+    Ok(buf.freeze())
+}
+
+async fn read_frame<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Result<(u64, Bytes)> {
+    let mut len_buf = [0u8; FRAME_HEADER_LEN];
+    reader.read_exact(&mut len_buf).await?;
+    let body_len = u32::from_be_bytes(len_buf) as usize;
+    if !(REQ_ID_LEN..=MAX_WIRE_FRAME_SIZE + REQ_ID_LEN).contains(&body_len) {
+        return Err(RustMqError::Protocol(format!(
+            "invalid TCP wire frame length: {body_len}"
+        )));
+    }
+
+    let mut id_buf = [0u8; REQ_ID_LEN];
+    reader.read_exact(&mut id_buf).await?;
+    let req_id = u64::from_be_bytes(id_buf);
+
+    let payload_len = body_len - REQ_ID_LEN;
+    let mut payload = vec![0u8; payload_len];
+    if payload_len > 0 {
+        reader.read_exact(&mut payload).await?;
+    }
+    Ok((req_id, Bytes::from(payload)))
+}
+
+fn fail_all_pending(
+    pending: &DashMap<u64, oneshot::Sender<Result<Bytes>>>,
+    reason: &str,
+) {
+    let keys: Vec<u64> = pending.iter().map(|entry| *entry.key()).collect();
+    for k in keys {
+        if let Some((_, tx)) = pending.remove(&k) {
+            let _ = tx.send(Err(RustMqError::Io(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                reason.to_string(),
+            ))));
+        }
+    }
+}

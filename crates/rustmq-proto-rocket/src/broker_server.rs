@@ -1,0 +1,2095 @@
+//! Apache RocketMQ 4.x & 5.x Remoting Broker TCP Server (ports `10911` & VIP `10909`).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use parking_lot::Mutex;
+use rustmq_common::Result;
+use rustmq_core_rocket::constants::{
+    MESSAGE_TYPE_REPLY, MESSAGE_TYPE_REQUEST, PERM_READ, PERM_WRITE, PROPERTY_CORRELATION_ID,
+    PROPERTY_MESSAGE_REPLY_TO_CLIENT, PROPERTY_MESSAGE_TYPE, SYS_FLAG_TRANSACTION_COMMIT_TYPE,
+    SYS_FLAG_TRANSACTION_ROLLBACK_TYPE,
+};
+use rustmq_core_rocket::{
+    AclCredential, BrokerError, BrokerResult, ClientHeartbeat, ConsumerGroupHeartbeat,
+    EndTransactionRequest, MessageExt, MessageQueue, PopMessageRequest, PullMessageRequest,
+    PullStatus, PutBatchRequest, PutMessageRequest, RocketMqBroker, SendMsgBackRequest,
+    SubscriptionData, SubscriptionFilter, SubscriptionGroupConfig, TopicConfig,
+    TransactionCommitState, decode_batch_messages, decode_properties,
+};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
+use tracing::{debug, info, warn};
+
+use crate::namesrv::TopicList;
+use crate::remoting::{
+    RemotingCommand, SerializeType, read_command, request_code, response_code, write_command,
+};
+
+static SERVER_OPAQUE: AtomicI32 = AtomicI32::new(1);
+
+/// Runs the RocketMQ Broker Remoting TCP server on `listener` until `shutdown` signals `true`.
+pub async fn start_broker_remoting(
+    listener: TcpListener,
+    broker: Arc<RocketMqBroker>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    start_broker_remoting_inner(listener, None, broker, shutdown).await
+}
+
+/// Runs the RocketMQ Broker Remoting server over TLS (`tokio_rustls::TlsAcceptor`)
+/// until `shutdown` signals `true`.
+pub async fn start_broker_remoting_tls(
+    listener: TcpListener,
+    tls: TlsAcceptor,
+    broker: Arc<RocketMqBroker>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    rustmq_common::tls::ensure_crypto_provider();
+    start_broker_remoting_inner(listener, Some(tls), broker, shutdown).await
+}
+
+async fn start_broker_remoting_inner(
+    listener: TcpListener,
+    tls: Option<TlsAcceptor>,
+    broker: Arc<RocketMqBroker>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let local_addr = listener.local_addr()?;
+    info!(
+        addr = %local_addr,
+        tls = tls.is_some(),
+        "RocketMQ Broker Remoting server listening"
+    );
+    let mut conns = tokio::task::JoinSet::new();
+
+    loop {
+        while conns.try_join_next().is_some() {}
+        if *shutdown.borrow() {
+            break;
+        }
+        tokio::select! {
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, peer)) => {
+                        let _ = stream.set_nodelay(true);
+                        let broker_ref = Arc::clone(&broker);
+                        let conn_shutdown = shutdown.clone();
+                        let tls_ref = tls.clone();
+                        conns.spawn(async move {
+                            let res = match tls_ref {
+                                Some(acceptor) => match acceptor.accept(stream).await {
+                                    Ok(tls_stream) => {
+                                        handle_broker_connection(tls_stream, peer, broker_ref, conn_shutdown).await
+                                    }
+                                    Err(e) => {
+                                        debug!(peer = %peer, error = %e, "Broker Remoting TLS handshake failed");
+                                        return;
+                                    }
+                                },
+                                None => handle_broker_connection(stream, peer, broker_ref, conn_shutdown).await,
+                            };
+                            if let Err(e) = res {
+                                debug!(peer = %peer, error = %e, "Broker Remoting connection closed");
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Broker Remoting accept error");
+                    }
+                }
+            }
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+
+    let drain = async { while conns.join_next().await.is_some() {} };
+    if tokio::time::timeout(std::time::Duration::from_millis(500), drain)
+        .await
+        .is_err()
+    {
+        conns.abort_all();
+        while conns.join_next().await.is_some() {}
+    }
+
+    info!(addr = %local_addr, "RocketMQ Broker Remoting server stopped");
+    Ok(())
+}
+
+struct ConnectionTxContext {
+    outbound: mpsc::UnboundedSender<RemotingCommand>,
+    registered_groups: Mutex<HashMap<String, (u64, JoinHandle<()>)>>,
+    registered_clients: Mutex<HashMap<String, (u64, JoinHandle<()>)>>,
+}
+
+impl ConnectionTxContext {
+    fn new(outbound: mpsc::UnboundedSender<RemotingCommand>) -> Self {
+        Self {
+            outbound,
+            registered_groups: Mutex::new(HashMap::new()),
+            registered_clients: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn ensure_tx_listener(
+        &self,
+        broker: &Arc<RocketMqBroker>,
+        producer_group: &str,
+        serialize_type: SerializeType,
+    ) {
+        if producer_group.is_empty() {
+            return;
+        }
+        let mut guard = self.registered_groups.lock();
+        if guard.contains_key(producer_group) {
+            return;
+        }
+        let (listener_id, mut rx) = broker.register_tx_check_listener(producer_group);
+        let outbound = self.outbound.clone();
+        let handle = tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                let opaque = SERVER_OPAQUE.fetch_add(1, Ordering::Relaxed);
+                let body = ev.message.encode().unwrap_or_default();
+                let check_cmd = RemotingCommand::new_oneway_request(
+                    request_code::CHECK_TRANSACTION_STATE,
+                    opaque,
+                    serialize_type,
+                )
+                .with_ext(
+                    "tranStateTableOffset",
+                    ev.tran_state_table_offset.to_string(),
+                )
+                .with_ext("commitLogOffset", ev.commit_log_offset.to_string())
+                .with_ext("msgId", ev.msg_id)
+                .with_ext("transactionId", ev.transaction_id)
+                .with_ext("offsetMsgId", ev.offset_msg_id)
+                .with_body(body);
+                if outbound.send(check_cmd).is_err() {
+                    break;
+                }
+            }
+        });
+        guard.insert(producer_group.to_string(), (listener_id, handle));
+    }
+
+    fn ensure_client_push(
+        &self,
+        broker: &Arc<RocketMqBroker>,
+        client_id: &str,
+        serialize_type: SerializeType,
+    ) {
+        if client_id.is_empty() {
+            return;
+        }
+        let mut guard = self.registered_clients.lock();
+        if guard.contains_key(client_id) {
+            return;
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel::<MessageExt>();
+        let listener_id = broker.register_client_push_channel(client_id.to_string(), tx);
+        let outbound = self.outbound.clone();
+        let handle = tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                let opaque = SERVER_OPAQUE.fetch_add(1, Ordering::Relaxed);
+                let corr_id = msg
+                    .properties
+                    .get(PROPERTY_CORRELATION_ID)
+                    .cloned()
+                    .unwrap_or_default();
+                let body = msg.encode().unwrap_or_default();
+                let push_cmd = RemotingCommand::new_request(
+                    request_code::PUSH_REPLY_MESSAGE_TO_CLIENT,
+                    opaque,
+                    serialize_type,
+                )
+                .with_ext("CORRELATION_ID", corr_id)
+                .with_ext("topic", msg.topic.clone())
+                .with_ext("msgId", msg.offset_msg_id())
+                .with_ext("uniqMsgId", msg.msg_id())
+                .with_ext("queueId", msg.queue_id.to_string())
+                .with_ext("queueOffset", msg.queue_offset.to_string())
+                .with_body(body);
+                if outbound.send(push_cmd).is_err() {
+                    break;
+                }
+            }
+        });
+        guard.insert(client_id.to_string(), (listener_id, handle));
+    }
+
+    fn unregister_client_push(&self, broker: &RocketMqBroker, client_id: &str) {
+        let removed = self.registered_clients.lock().remove(client_id);
+        if let Some((id, handle)) = removed {
+            broker.unregister_client_push_channel(client_id, id);
+            handle.abort();
+        }
+    }
+
+    fn cleanup(&self, broker: &RocketMqBroker) {
+        let group_entries: Vec<(String, (u64, JoinHandle<()>))> = {
+            let mut guard = self.registered_groups.lock();
+            guard.drain().collect()
+        };
+        for (pg, (id, handle)) in group_entries {
+            broker.unregister_tx_check_listener(&pg, id);
+            handle.abort();
+        }
+
+        let client_entries: Vec<(String, (u64, JoinHandle<()>))> = {
+            let mut guard = self.registered_clients.lock();
+            guard.drain().collect()
+        };
+        for (cid, (id, handle)) in client_entries {
+            broker.unregister_client_push_channel(&cid, id);
+            handle.abort();
+        }
+    }
+}
+
+async fn handle_broker_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    peer: SocketAddr,
+    broker: Arc<RocketMqBroker>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<RemotingCommand>();
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(cmd) = outbound_rx.recv().await {
+            if write_command(&mut writer, &cmd).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let tx_ctx = Arc::new(ConnectionTxContext::new(outbound_tx.clone()));
+    let mut long_poll_tasks: Vec<JoinHandle<()>> = Vec::new();
+    let mut work_tasks: Vec<JoinHandle<()>> = Vec::new();
+
+    loop {
+        let cmd_opt = tokio::select! {
+            res = read_command(&mut reader) => res?,
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+        };
+        let Some(cmd) = cmd_opt else {
+            break;
+        };
+
+        // Ignore client ACK responses to server-initiated pushes (e.g. PUSH_REPLY_MESSAGE_TO_CLIENT).
+        if cmd.is_response() {
+            debug!(
+                peer = %peer,
+                opaque = cmd.opaque,
+                code = cmd.code,
+                "received client response to server push command"
+            );
+            continue;
+        }
+
+        // Reap finished task handles opportunistically.
+        long_poll_tasks.retain(|h| !h.is_finished());
+        work_tasks.retain(|h| !h.is_finished());
+
+        let broker_ref = Arc::clone(&broker);
+        let outbound = outbound_tx.clone();
+        let tx_ctx_ref = Arc::clone(&tx_ctx);
+        let is_oneway = cmd.is_oneway();
+        let is_long_poll = matches!(
+            cmd.code,
+            request_code::PULL_MESSAGE | request_code::POP_MESSAGE
+        );
+
+        // Spawn request handling concurrently so long-polling PULL_MESSAGE / POP_MESSAGE
+        // never blocks HEART_BEAT, UPDATE_CONSUMER_OFFSET, or END_TRANSACTION on the same socket.
+        let handle = tokio::spawn(async move {
+            let resp = dispatch_broker_command(&broker_ref, peer, &tx_ctx_ref, cmd).await;
+            if !is_oneway {
+                let _ = outbound.send(resp);
+            }
+        });
+        if is_long_poll {
+            long_poll_tasks.push(handle);
+        } else {
+            work_tasks.push(handle);
+        }
+    }
+
+    // Abort idle long-polling waits immediately, but let already-received mutating / oneway
+    // commands (e.g. END_TRANSACTION, UPDATE_CONSUMER_OFFSET, SEND_MESSAGE) finish durably
+    // even when a client closes the TCP connection right after sending a oneway RPC.
+    for h in long_poll_tasks {
+        h.abort();
+    }
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    for mut h in work_tasks {
+        if tokio::time::timeout_at(drain_deadline, &mut h)
+            .await
+            .is_err()
+        {
+            h.abort();
+        }
+    }
+    tx_ctx.cleanup(&broker);
+    drop(outbound_tx);
+    let _ = writer_task.await;
+    Ok(())
+}
+
+fn authorize_broker_command(broker: &RocketMqBroker, cmd: &RemotingCommand) -> BrokerResult<()> {
+    if !broker.acl_enabled() {
+        return Ok(());
+    }
+    match cmd.code {
+        request_code::UPDATE_AND_CREATE_ACCESS_CONFIG
+        | request_code::DELETE_ACCESS_CONFIG
+        | request_code::UPDATE_BROKER_CONFIG => {
+            broker.authorize_acl_admin(&cmd.ext_fields, &cmd.body)
+        }
+        request_code::SEND_MESSAGE
+        | request_code::SEND_MESSAGE_V2
+        | request_code::SEND_BATCH_MESSAGE
+        | request_code::SEND_REPLY_MESSAGE
+        | request_code::SEND_REPLY_MESSAGE_V2 => {
+            let hdr = parse_send_header(cmd);
+            broker.authorize_acl(
+                &cmd.ext_fields,
+                &cmd.body,
+                Some(&hdr.topic),
+                None,
+                true,
+                false,
+            )
+        }
+        request_code::PULL_MESSAGE
+        | request_code::POP_MESSAGE
+        | request_code::ACK_MESSAGE
+        | request_code::CHANGE_MESSAGE_INVISIBILITY_TIME
+        | request_code::QUERY_CONSUMER_OFFSET
+        | request_code::UPDATE_CONSUMER_OFFSET => {
+            let topic = cmd.ext_fields.get("topic").map(String::as_str);
+            let group = cmd.ext_fields.get("consumerGroup").map(String::as_str);
+            broker.authorize_acl(&cmd.ext_fields, &cmd.body, topic, group, false, true)
+        }
+        request_code::CONSUMER_SEND_MSG_BACK => {
+            let topic = cmd.ext_fields.get("originTopic").map(String::as_str);
+            let group = cmd.ext_fields.get("group").map(String::as_str);
+            broker.authorize_acl(&cmd.ext_fields, &cmd.body, topic, group, false, true)
+        }
+        _ => broker.verify_acl(&cmd.ext_fields, &cmd.body),
+    }
+}
+
+async fn dispatch_broker_command(
+    broker: &Arc<RocketMqBroker>,
+    peer: SocketAddr,
+    tx_ctx: &ConnectionTxContext,
+    cmd: RemotingCommand,
+) -> RemotingCommand {
+    // Enforce RocketMQ ACL signature & fine-grained Topic/Group authorization when enabled.
+    if let Err(err) = authorize_broker_command(broker, &cmd) {
+        return error_response(&cmd, err);
+    }
+
+    match cmd.code {
+        request_code::SEND_MESSAGE
+        | request_code::SEND_MESSAGE_V2
+        | request_code::SEND_REPLY_MESSAGE
+        | request_code::SEND_REPLY_MESSAGE_V2 => {
+            handle_send_message(broker, peer, tx_ctx, &cmd).await
+        }
+        request_code::SEND_BATCH_MESSAGE => handle_send_batch_message(broker, peer, &cmd).await,
+        request_code::PULL_MESSAGE => handle_pull_message(broker, &cmd).await,
+        request_code::QUERY_MESSAGE => handle_query_message(broker, &cmd),
+        request_code::QUERY_CONSUMER_OFFSET => handle_query_consumer_offset(broker, &cmd),
+        request_code::UPDATE_CONSUMER_OFFSET => handle_update_consumer_offset(broker, &cmd),
+        request_code::SEARCH_OFFSET_BY_TIMESTAMP => handle_search_offset_by_ts(broker, &cmd),
+        request_code::GET_MAX_OFFSET => handle_get_max_offset(broker, &cmd),
+        request_code::GET_MIN_OFFSET => handle_get_min_offset(broker, &cmd),
+        request_code::GET_EARLIEST_MSG_STORETIME => handle_get_earliest_storetime(broker, &cmd),
+        request_code::VIEW_MESSAGE_BY_ID => handle_view_message_by_id(broker, &cmd),
+        request_code::HEART_BEAT => handle_heartbeat(broker, peer, tx_ctx, &cmd),
+        request_code::UNREGISTER_CLIENT => handle_unregister_client(broker, tx_ctx, &cmd),
+        request_code::CONSUMER_SEND_MSG_BACK => handle_send_msg_back(broker, &cmd).await,
+        request_code::END_TRANSACTION => handle_end_transaction(broker, &cmd).await,
+        request_code::GET_CONSUMER_LIST_BY_GROUP => handle_get_consumer_list(broker, &cmd),
+        request_code::LOCK_BATCH_MQ => handle_lock_batch_mq(broker, &cmd),
+        request_code::UNLOCK_BATCH_MQ => handle_unlock_batch_mq(broker, &cmd),
+        request_code::POP_MESSAGE => handle_pop_message(broker, &cmd).await,
+        request_code::ACK_MESSAGE => handle_ack_message(broker, &cmd),
+        request_code::CHANGE_MESSAGE_INVISIBILITY_TIME => {
+            handle_change_invisible_time(broker, &cmd)
+        }
+        request_code::UPDATE_AND_CREATE_TOPIC => handle_update_topic(broker, &cmd),
+        request_code::GET_ALL_TOPIC_CONFIG => handle_get_all_topic_config(broker, &cmd),
+        request_code::UPDATE_BROKER_CONFIG => handle_update_broker_config(broker, &cmd),
+        request_code::GET_BROKER_CONFIG => handle_get_broker_config(broker, &cmd),
+        request_code::GET_BROKER_RUNTIME_INFO => handle_get_broker_runtime_info(broker, &cmd),
+        request_code::GET_ALL_CONSUMER_OFFSET => handle_get_all_consumer_offset(broker, &cmd),
+        request_code::GET_ALL_DELAY_OFFSET => handle_get_all_delay_offset(broker, &cmd),
+        request_code::CHECK_CLIENT_CONFIG => handle_check_client_config(&cmd),
+        request_code::UPDATE_AND_CREATE_ACCESS_CONFIG => handle_update_access_config(broker, &cmd),
+        request_code::DELETE_ACCESS_CONFIG => handle_delete_access_config(broker, &cmd),
+        request_code::GET_BROKER_CLUSTER_ACL_INFO => handle_get_broker_acl_info(broker, &cmd),
+        request_code::UPDATE_AND_CREATE_SUBSCRIPTIONGROUP => {
+            handle_update_sub_group(broker, &cmd)
+        }
+        request_code::GET_ALL_SUBSCRIPTIONGROUP_CONFIG => {
+            handle_get_all_sub_group_config(broker, &cmd)
+        }
+        request_code::GET_TOPIC_STATS_INFO => handle_get_topic_stats(broker, &cmd),
+        request_code::GET_CONSUMER_CONNECTION_LIST => handle_get_consumer_conn_list(broker, &cmd),
+        request_code::GET_PRODUCER_CONNECTION_LIST => handle_get_producer_conn_list(broker, &cmd),
+        request_code::DELETE_SUBSCRIPTIONGROUP => handle_delete_sub_group(broker, &cmd),
+        request_code::GET_CONSUME_STATS => handle_get_consume_stats(broker, &cmd),
+        request_code::DELETE_TOPIC_IN_BROKER => handle_delete_topic(broker, &cmd),
+        request_code::RESET_CONSUMER_CLIENT_OFFSET => handle_reset_consumer_offset(broker, &cmd),
+        request_code::QUERY_TOPIC_CONSUME_BY_WHO => handle_query_topic_consume_by_who(broker, &cmd),
+        request_code::QUERY_CONSUME_TIME_SPAN => handle_query_consume_time_span(broker, &cmd),
+        request_code::GET_SYSTEM_TOPIC_LIST_FROM_BROKER => {
+            handle_get_system_topic_list(broker, &cmd)
+        }
+        request_code::GET_CONSUMER_RUNNING_INFO => handle_get_consumer_running_info(broker, &cmd),
+        request_code::CONSUME_MESSAGE_DIRECTLY => handle_consume_message_directly(broker, &cmd),
+        request_code::CLONE_GROUP_OFFSET => handle_clone_group_offset(broker, &cmd),
+        request_code::GET_TOPIC_LIST_FROM_BROKER => handle_get_topic_list_from_broker(broker, &cmd),
+        other => RemotingCommand::create_response(
+            &cmd,
+            response_code::REQUEST_CODE_NOT_SUPPORTED,
+            Some(format!("Broker request code {other} not supported")),
+        ),
+    }
+}
+
+struct ParsedSendHeader {
+    producer_group: String,
+    topic: String,
+    default_topic: Option<String>,
+    default_topic_queue_nums: Option<u32>,
+    queue_id: Option<i32>,
+    sys_flag: i32,
+    born_timestamp: i64,
+    flag: i32,
+    properties: BTreeMap<String, String>,
+    reconsume_times: i32,
+    batch: bool,
+}
+
+fn parse_send_header(cmd: &RemotingCommand) -> ParsedSendHeader {
+    let ext = &cmd.ext_fields;
+    let is_v2 = matches!(
+        cmd.code,
+        request_code::SEND_MESSAGE_V2
+            | request_code::SEND_BATCH_MESSAGE
+            | request_code::SEND_REPLY_MESSAGE_V2
+    ) || ext.contains_key("b");
+
+    let get_field = |v2_key: &str, v1_key: &str| -> Option<&str> {
+        if is_v2 {
+            ext.get(v2_key)
+                .or_else(|| ext.get(v1_key))
+                .map(String::as_str)
+        } else {
+            ext.get(v1_key)
+                .or_else(|| ext.get(v2_key))
+                .map(String::as_str)
+        }
+    };
+
+    let producer_group = get_field("a", "producerGroup").unwrap_or("").to_string();
+    let topic = get_field("b", "topic").unwrap_or("").to_string();
+    let default_topic = get_field("c", "defaultTopic")
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let default_topic_queue_nums =
+        get_field("d", "defaultTopicQueueNums").and_then(|v| v.parse::<u32>().ok());
+    let queue_id = get_field("e", "queueId")
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|&q| q >= 0);
+    let sys_flag = get_field("f", "sysFlag")
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0);
+    let born_timestamp = get_field("g", "bornTimestamp")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let flag = get_field("h", "flag")
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0);
+    let properties = get_field("i", "properties")
+        .map(decode_properties)
+        .unwrap_or_default();
+    let reconsume_times = get_field("j", "reconsumeTimes")
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0);
+    let batch = get_field("m", "batch")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        || cmd.code == request_code::SEND_BATCH_MESSAGE;
+
+    ParsedSendHeader {
+        producer_group,
+        topic,
+        default_topic,
+        default_topic_queue_nums,
+        queue_id,
+        sys_flag,
+        born_timestamp,
+        flag,
+        properties,
+        reconsume_times,
+        batch,
+    }
+}
+
+async fn handle_send_message(
+    broker: &Arc<RocketMqBroker>,
+    peer: SocketAddr,
+    tx_ctx: &ConnectionTxContext,
+    cmd: &RemotingCommand,
+) -> RemotingCommand {
+    let mut hdr = parse_send_header(cmd);
+    if hdr.batch {
+        return handle_send_batch_message(broker, peer, cmd).await;
+    }
+
+    if matches!(
+        cmd.code,
+        request_code::SEND_REPLY_MESSAGE | request_code::SEND_REPLY_MESSAGE_V2
+    ) {
+        hdr.properties.insert(
+            PROPERTY_MESSAGE_TYPE.to_string(),
+            MESSAGE_TYPE_REPLY.to_string(),
+        );
+    } else if hdr.properties.contains_key(PROPERTY_MESSAGE_REPLY_TO_CLIENT)
+        && hdr.properties.contains_key(PROPERTY_CORRELATION_ID)
+        && !hdr.properties.contains_key(PROPERTY_MESSAGE_TYPE)
+    {
+        hdr.properties.insert(
+            PROPERTY_MESSAGE_TYPE.to_string(),
+            MESSAGE_TYPE_REQUEST.to_string(),
+        );
+    }
+
+    if !hdr.producer_group.is_empty() {
+        tx_ctx.ensure_tx_listener(broker, &hdr.producer_group, cmd.serialize_type);
+    }
+
+    let req = PutMessageRequest {
+        producer_group: hdr.producer_group,
+        topic: hdr.topic,
+        default_topic: hdr.default_topic,
+        default_topic_queue_nums: hdr.default_topic_queue_nums,
+        queue_id: hdr.queue_id,
+        sys_flag: hdr.sys_flag,
+        flag: hdr.flag,
+        born_timestamp: hdr.born_timestamp,
+        born_host: peer,
+        reconsume_times: hdr.reconsume_times,
+        body: cmd.body.clone(),
+        properties: hdr.properties,
+    };
+
+    match broker.put_message(req).await {
+        Ok(res) => {
+            let mut resp = RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+                .with_ext("msgId", res.offset_msg_id)
+                .with_ext("queueId", res.queue_id.to_string())
+                .with_ext("queueOffset", res.queue_offset.to_string())
+                .with_ext("MSG_REGION", "DefaultRegion")
+                .with_ext("TRACE_ON", "true");
+            if let Some(tx_id) = res.transaction_id {
+                resp.ext_fields.insert("transactionId".to_string(), tx_id);
+            }
+            resp
+        }
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+async fn handle_send_batch_message(
+    broker: &Arc<RocketMqBroker>,
+    peer: SocketAddr,
+    cmd: &RemotingCommand,
+) -> RemotingCommand {
+    let hdr = parse_send_header(cmd);
+    let items = match decode_batch_messages(&cmd.body) {
+        Ok(list) => list,
+        Err(e) => {
+            return RemotingCommand::create_response(
+                cmd,
+                response_code::MESSAGE_ILLEGAL,
+                Some(e.to_string()),
+            );
+        }
+    };
+
+    let req = PutBatchRequest {
+        producer_group: hdr.producer_group,
+        topic: hdr.topic,
+        default_topic: hdr.default_topic,
+        default_topic_queue_nums: hdr.default_topic_queue_nums,
+        queue_id: hdr.queue_id,
+        sys_flag: hdr.sys_flag,
+        born_timestamp: hdr.born_timestamp,
+        born_host: peer,
+        items,
+    };
+
+    match broker.put_batch_messages(req).await {
+        Ok(results) => {
+            let msg_ids = results
+                .iter()
+                .map(|r| r.offset_msg_id.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            let first = &results[0];
+            RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+                .with_ext("msgId", msg_ids)
+                .with_ext("queueId", first.queue_id.to_string())
+                .with_ext("queueOffset", first.queue_offset.to_string())
+                .with_ext("MSG_REGION", "DefaultRegion")
+        }
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+async fn handle_pull_message(broker: &Arc<RocketMqBroker>, cmd: &RemotingCommand) -> RemotingCommand {
+    let ext = &cmd.ext_fields;
+    let consumer_group = ext
+        .get("consumerGroup")
+        .cloned()
+        .unwrap_or_default();
+    let topic = ext.get("topic").cloned().unwrap_or_default();
+    let queue_id = ext
+        .get("queueId")
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0);
+    let queue_offset = ext
+        .get("queueOffset")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let max_msg_nums = ext
+        .get("maxMsgNums")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(32);
+    let sys_flag = ext
+        .get("sysFlag")
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0);
+    let commit_offset = ext
+        .get("commitOffset")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(-1);
+    let suspend_timeout_ms = ext
+        .get("suspendTimeoutMillis")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let raw_sub = ext
+        .get("subscription")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
+    let filter = if let Some(sub_expr) = raw_sub {
+        SubscriptionFilter::from_type_and_expr(
+            ext.get("expressionType").map(String::as_str),
+            Some(sub_expr),
+        )
+    } else if let Some(sub) = broker
+        .consumer_connection(&consumer_group)
+        .and_then(|st| st.subscriptions.get(&topic).cloned())
+    {
+        SubscriptionFilter::from_type_and_expr(
+            Some(sub.expression_type.as_str()),
+            Some(sub.sub_string.as_str()),
+        )
+    } else {
+        SubscriptionFilter::Tag("*".to_string())
+    };
+
+    let req = PullMessageRequest {
+        consumer_group,
+        topic,
+        queue_id,
+        queue_offset,
+        max_msg_nums,
+        sys_flag,
+        commit_offset,
+        suspend_timeout_ms,
+        filter,
+    };
+
+    match broker.pull_message(req).await {
+        Ok(res) => {
+            let code = match res.status {
+                PullStatus::Found => response_code::SUCCESS,
+                PullStatus::NoNewMsg => response_code::PULL_NOT_FOUND,
+                PullStatus::NoMatchedMsg => response_code::PULL_RETRY_IMMEDIATELY,
+                PullStatus::OffsetIllegal => response_code::PULL_OFFSET_MOVED,
+            };
+            let mut body = BytesMut::new();
+            for msg in &res.messages {
+                if let Ok(encoded) = msg.encode() {
+                    body.extend_from_slice(&encoded);
+                }
+            }
+            RemotingCommand::create_response(cmd, code, None)
+                .with_ext("suggestWhichBrokerId", "0")
+                .with_ext("nextBeginOffset", res.next_begin_offset.to_string())
+                .with_ext("minOffset", res.min_offset.to_string())
+                .with_ext("maxOffset", res.max_offset.to_string())
+                .with_body(body.freeze())
+        }
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+fn handle_query_message(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let ext = &cmd.ext_fields;
+    let topic = ext.get("topic").map(String::as_str).unwrap_or("");
+    let key = ext.get("key").map(String::as_str).unwrap_or("");
+    let max_num = ext
+        .get("maxNum")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(32);
+    let begin_ts = ext
+        .get("beginTimestamp")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let end_ts = ext
+        .get("endTimestamp")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+
+    match broker.query_messages_by_key(topic, key, max_num, begin_ts, end_ts) {
+        Ok(msgs) if !msgs.is_empty() => {
+            let mut body = BytesMut::new();
+            for m in &msgs {
+                if let Ok(raw) = m.encode() {
+                    body.extend_from_slice(&raw);
+                }
+            }
+            RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+                .with_ext("indexLastUpdateTimestamp", "0")
+                .with_ext("indexLastUpdatePhyoffset", "0")
+                .with_body(body.freeze())
+        }
+        Ok(_) => RemotingCommand::create_response(
+            cmd,
+            response_code::QUERY_NOT_FOUND,
+            Some(format!("no message found for key '{key}'")),
+        ),
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+fn handle_query_consumer_offset(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let ext = &cmd.ext_fields;
+    let group = ext.get("consumerGroup").map(String::as_str).unwrap_or("");
+    let topic = ext.get("topic").map(String::as_str).unwrap_or("");
+    let qid = ext
+        .get("queueId")
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0);
+
+    match broker.query_consumer_offset(group, topic, qid) {
+        Some(offset) => RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+            .with_ext("offset", offset.to_string()),
+        None => RemotingCommand::create_response(
+            cmd,
+            response_code::QUERY_NOT_FOUND,
+            Some("Not found, maybe this group consumer boot first".into()),
+        ),
+    }
+}
+
+fn handle_update_consumer_offset(
+    broker: &RocketMqBroker,
+    cmd: &RemotingCommand,
+) -> RemotingCommand {
+    let ext = &cmd.ext_fields;
+    let group = ext.get("consumerGroup").map(String::as_str).unwrap_or("");
+    let topic = ext.get("topic").map(String::as_str).unwrap_or("");
+    let qid = ext
+        .get("queueId")
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0);
+    let offset = ext
+        .get("commitOffset")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+
+    match broker.update_consumer_offset(group, topic, qid, offset) {
+        Ok(()) => RemotingCommand::create_response(cmd, response_code::SUCCESS, None),
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+fn handle_search_offset_by_ts(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let ext = &cmd.ext_fields;
+    let topic = ext.get("topic").map(String::as_str).unwrap_or("");
+    let qid = ext
+        .get("queueId")
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0);
+    let ts = ext
+        .get("timestamp")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+
+    let offset = broker.search_offset_by_timestamp(topic, qid, ts);
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+        .with_ext("offset", offset.to_string())
+}
+
+fn handle_get_max_offset(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let ext = &cmd.ext_fields;
+    let topic = ext.get("topic").map(String::as_str).unwrap_or("");
+    let qid = ext
+        .get("queueId")
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0);
+    let offset = broker.get_max_offset(topic, qid);
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+        .with_ext("offset", offset.to_string())
+}
+
+fn handle_get_min_offset(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let ext = &cmd.ext_fields;
+    let topic = ext.get("topic").map(String::as_str).unwrap_or("");
+    let qid = ext
+        .get("queueId")
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0);
+    let offset = broker.get_min_offset(topic, qid);
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+        .with_ext("offset", offset.to_string())
+}
+
+fn handle_get_earliest_storetime(
+    broker: &RocketMqBroker,
+    cmd: &RemotingCommand,
+) -> RemotingCommand {
+    let ext = &cmd.ext_fields;
+    let topic = ext.get("topic").map(String::as_str).unwrap_or("");
+    let qid = ext
+        .get("queueId")
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0);
+    let ts = broker.get_earliest_msg_storetime(topic, qid);
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+        .with_ext("timestamp", ts.to_string())
+}
+
+fn handle_view_message_by_id(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let ext = &cmd.ext_fields;
+    let result = if let Some(off_str) = ext.get("offset")
+        && let Ok(off) = off_str.parse::<i64>()
+    {
+        broker.view_message_by_offset(off)
+    } else if let Some(msg_id) = ext.get("msgId") {
+        broker.view_message_by_id(ext.get("topic").map(String::as_str), msg_id)
+    } else {
+        Err(BrokerError::InvalidArgument(
+            "VIEW_MESSAGE_BY_ID requires 'offset' or 'msgId'".into(),
+        ))
+    };
+
+    match result {
+        Ok(msg) => match msg.encode() {
+            Ok(body) => {
+                RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
+            }
+            Err(e) => error_response(cmd, BrokerError::from(e)),
+        },
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+fn deserialize_null_vec<'de, D, T>(deserializer: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireHeartbeatData {
+    #[serde(rename = "clientID", default)]
+    client_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
+    producer_data_set: Vec<WireProducerData>,
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
+    consumer_data_set: Vec<WireConsumerData>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireProducerData {
+    group_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireConsumerData {
+    group_name: String,
+    #[serde(default)]
+    consume_type: String,
+    #[serde(default)]
+    message_model: String,
+    #[serde(default)]
+    consume_from_where: String,
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
+    subscription_data_set: Vec<SubscriptionData>,
+}
+
+fn handle_heartbeat(
+    broker: &Arc<RocketMqBroker>,
+    peer: SocketAddr,
+    tx_ctx: &ConnectionTxContext,
+    cmd: &RemotingCommand,
+) -> RemotingCommand {
+    let parsed: WireHeartbeatData = match serde_json::from_slice(&cmd.body) {
+        Ok(d) => d,
+        Err(e) => {
+            return RemotingCommand::create_response(
+                cmd,
+                response_code::MESSAGE_ILLEGAL,
+                Some(format!("invalid HeartbeatData JSON: {e}")),
+            );
+        }
+    };
+
+    if !parsed.client_id.is_empty() {
+        tx_ctx.ensure_client_push(broker, &parsed.client_id, cmd.serialize_type);
+    }
+
+    let producer_groups: Vec<String> = parsed
+        .producer_data_set
+        .into_iter()
+        .map(|p| p.group_name)
+        .collect();
+    for pg in &producer_groups {
+        tx_ctx.ensure_tx_listener(broker, pg, cmd.serialize_type);
+    }
+
+    let consumer_groups: Vec<ConsumerGroupHeartbeat> = parsed
+        .consumer_data_set
+        .into_iter()
+        .map(|c| ConsumerGroupHeartbeat {
+            group_name: c.group_name,
+            consume_type: c.consume_type,
+            message_model: c.message_model,
+            consume_from_where: c.consume_from_where,
+            subscriptions: c.subscription_data_set,
+        })
+        .collect();
+
+    broker.record_heartbeat(&ClientHeartbeat {
+        client_id: parsed.client_id,
+        client_addr: peer.to_string(),
+        language: cmd.language.clone(),
+        version: cmd.version,
+        producer_groups,
+        consumer_groups,
+    });
+
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+}
+
+fn handle_unregister_client(
+    broker: &RocketMqBroker,
+    tx_ctx: &ConnectionTxContext,
+    cmd: &RemotingCommand,
+) -> RemotingCommand {
+    let client_id = cmd
+        .ext_fields
+        .get("clientID")
+        .map(String::as_str)
+        .unwrap_or("");
+    let pg = cmd.ext_fields.get("producerGroup").map(String::as_str);
+    let cg = cmd.ext_fields.get("consumerGroup").map(String::as_str);
+    broker.unregister_client(client_id, pg, cg);
+    if pg.is_none() && cg.is_none() && !client_id.is_empty() {
+        tx_ctx.unregister_client_push(broker, client_id);
+    }
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+}
+
+async fn handle_send_msg_back(
+    broker: &Arc<RocketMqBroker>,
+    cmd: &RemotingCommand,
+) -> RemotingCommand {
+    let ext = &cmd.ext_fields;
+    let commit_log_offset = ext
+        .get("offset")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(-1);
+    let group = ext.get("group").cloned().unwrap_or_default();
+    let delay_level = ext
+        .get("delayLevel")
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0);
+    let origin_msg_id = ext.get("originMsgId").cloned();
+    let origin_topic = ext.get("originTopic").cloned();
+    let max_reconsume_times = ext
+        .get("maxReconsumeTimes")
+        .and_then(|v| v.parse::<i32>().ok());
+
+    let req = SendMsgBackRequest {
+        commit_log_offset,
+        group,
+        delay_level,
+        origin_msg_id,
+        origin_topic,
+        max_reconsume_times,
+    };
+
+    match broker.send_msg_back(req).await {
+        Ok(_) => RemotingCommand::create_response(cmd, response_code::SUCCESS, None),
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+async fn handle_end_transaction(
+    broker: &Arc<RocketMqBroker>,
+    cmd: &RemotingCommand,
+) -> RemotingCommand {
+    let ext = &cmd.ext_fields;
+    let producer_group = ext.get("producerGroup").cloned().unwrap_or_default();
+    let tran_state_table_offset = ext
+        .get("tranStateTableOffset")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let commit_log_offset = ext
+        .get("commitLogOffset")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let raw_state = ext
+        .get("commitOrRollback")
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0);
+    let commit_or_rollback = match raw_state {
+        SYS_FLAG_TRANSACTION_COMMIT_TYPE => TransactionCommitState::Commit,
+        SYS_FLAG_TRANSACTION_ROLLBACK_TYPE => TransactionCommitState::Rollback,
+        _ => TransactionCommitState::Unknown,
+    };
+    let from_transaction_check = ext
+        .get("fromTransactionCheck")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let msg_id = ext.get("msgId").cloned();
+    let transaction_id = ext.get("transactionId").cloned();
+
+    let req = EndTransactionRequest {
+        producer_group,
+        tran_state_table_offset,
+        commit_log_offset,
+        commit_or_rollback,
+        from_transaction_check,
+        msg_id,
+        transaction_id,
+    };
+
+    match broker.end_transaction(req).await {
+        Ok(()) => RemotingCommand::create_response(cmd, response_code::SUCCESS, None),
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConsumerListRespBody {
+    consumer_id_list: Vec<String>,
+}
+
+fn handle_get_consumer_list(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let group = cmd
+        .ext_fields
+        .get("consumerGroup")
+        .map(String::as_str)
+        .unwrap_or("");
+    let ids = broker.consumer_ids_by_group(group);
+    let body = Bytes::from(
+        serde_json::to_vec(&ConsumerListRespBody {
+            consumer_id_list: ids,
+        })
+        .unwrap_or_default(),
+    );
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LockBatchRequestBody {
+    consumer_group: String,
+    client_id: String,
+    mq_set: Vec<MessageQueue>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LockBatchResponseBody {
+    #[serde(rename = "lockOKMQSet")]
+    lock_ok_mq_set: HashSet<MessageQueue>,
+}
+
+fn handle_lock_batch_mq(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let req: LockBatchRequestBody = match serde_json::from_slice(&cmd.body) {
+        Ok(r) => r,
+        Err(e) => {
+            return RemotingCommand::create_response(
+                cmd,
+                response_code::MESSAGE_ILLEGAL,
+                Some(format!("invalid LockBatchRequestBody: {e}")),
+            );
+        }
+    };
+    let locked = broker.lock_batch_mq(&req.consumer_group, &req.client_id, &req.mq_set);
+    let body = Bytes::from(
+        serde_json::to_vec(&LockBatchResponseBody {
+            lock_ok_mq_set: locked,
+        })
+        .unwrap_or_default(),
+    );
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
+}
+
+fn handle_unlock_batch_mq(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let req: LockBatchRequestBody = match serde_json::from_slice(&cmd.body) {
+        Ok(r) => r,
+        Err(e) => {
+            return RemotingCommand::create_response(
+                cmd,
+                response_code::MESSAGE_ILLEGAL,
+                Some(format!("invalid UnlockBatchRequestBody: {e}")),
+            );
+        }
+    };
+    broker.unlock_batch_mq(&req.consumer_group, &req.client_id, &req.mq_set);
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+}
+
+async fn handle_pop_message(broker: &Arc<RocketMqBroker>, cmd: &RemotingCommand) -> RemotingCommand {
+    let ext = &cmd.ext_fields;
+    let consumer_group = ext.get("consumerGroup").cloned().unwrap_or_default();
+    let topic = ext.get("topic").cloned().unwrap_or_default();
+    let queue_id = ext
+        .get("queueId")
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(-1);
+    let max_msg_nums = ext
+        .get("maxMsgNums")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(32);
+    let invisible_time_ms = ext
+        .get("invisibleTime")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(60_000);
+    let poll_time_ms = ext
+        .get("pollTime")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let filter = SubscriptionFilter::from_type_and_expr(
+        ext.get("expType").map(String::as_str),
+        ext.get("exp").map(String::as_str),
+    );
+    let order = ext
+        .get("order")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+
+    let req = PopMessageRequest {
+        consumer_group,
+        topic,
+        queue_id,
+        max_msg_nums,
+        invisible_time_ms,
+        poll_time_ms,
+        filter,
+        order,
+    };
+
+    match broker.pop_message(req).await {
+        Ok(res) if res.items.is_empty() => {
+            RemotingCommand::create_response(cmd, response_code::PULL_NOT_FOUND, None)
+                .with_ext("popTime", res.pop_time_ms.to_string())
+                .with_ext("invisibleTime", res.invisible_time_ms.to_string())
+                .with_ext("reviveQid", "0")
+                .with_ext("restNum", res.rest_num.to_string())
+        }
+        Ok(res) => {
+            let mut body = BytesMut::new();
+            for item in &res.items {
+                if let Ok(encoded) = item.message.encode() {
+                    body.extend_from_slice(&encoded);
+                }
+            }
+            RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+                .with_ext("popTime", res.pop_time_ms.to_string())
+                .with_ext("invisibleTime", res.invisible_time_ms.to_string())
+                .with_ext("reviveQid", "0")
+                .with_ext("restNum", res.rest_num.to_string())
+                .with_body(body.freeze())
+        }
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+fn handle_ack_message(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let ext = &cmd.ext_fields;
+    let group = ext.get("consumerGroup").map(String::as_str).unwrap_or("");
+    let topic = ext.get("topic").map(String::as_str).unwrap_or("");
+    let receipt_handle = ext.get("extraInfo").map(String::as_str).unwrap_or("");
+    match broker.ack_message(group, topic, receipt_handle) {
+        Ok(()) => RemotingCommand::create_response(cmd, response_code::SUCCESS, None),
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+fn handle_change_invisible_time(
+    broker: &RocketMqBroker,
+    cmd: &RemotingCommand,
+) -> RemotingCommand {
+    let ext = &cmd.ext_fields;
+    let group = ext.get("consumerGroup").map(String::as_str).unwrap_or("");
+    let topic = ext.get("topic").map(String::as_str).unwrap_or("");
+    let receipt_handle = ext.get("extraInfo").map(String::as_str).unwrap_or("");
+    let invisible_ms = ext
+        .get("invisibleTime")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(60_000);
+
+    match broker.change_invisible_duration(group, topic, receipt_handle, invisible_ms) {
+        Ok(new_handle) => RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+            .with_ext("extraInfo", new_handle)
+            .with_ext("invisibleTime", invisible_ms.to_string()),
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+fn handle_update_topic(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let ext = &cmd.ext_fields;
+    let topic = ext.get("topic").cloned().unwrap_or_default();
+    let read_q = ext
+        .get("readQueueNums")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(4);
+    let write_q = ext
+        .get("writeQueueNums")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(4);
+    let perm = ext
+        .get("perm")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(PERM_READ | PERM_WRITE);
+    let topic_filter_type = ext
+        .get("topicFilterType")
+        .cloned()
+        .unwrap_or_else(|| "SINGLE_TAG".to_string());
+    let topic_sys_flag = ext
+        .get("topicSysFlag")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    let order = ext
+        .get("order")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+
+    let cfg = TopicConfig {
+        topic_name: topic,
+        read_queue_nums: read_q.max(1),
+        write_queue_nums: write_q.max(1),
+        perm,
+        topic_filter_type,
+        topic_sys_flag,
+        order,
+        attributes: BTreeMap::new(),
+    };
+    match broker.upsert_topic(cfg) {
+        Ok(()) => RemotingCommand::create_response(cmd, response_code::SUCCESS, None),
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DataVersion {
+    timestamp: u64,
+    counter: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WireTopicConfig {
+    topic_name: String,
+    read_queue_nums: u32,
+    write_queue_nums: u32,
+    perm: u32,
+    topic_filter_type: String,
+    topic_sys_flag: u32,
+    order: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TopicConfigSerializeWrapper {
+    topic_config_table: BTreeMap<String, WireTopicConfig>,
+    data_version: DataVersion,
+}
+
+fn handle_get_all_topic_config(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let mut table = BTreeMap::new();
+    for t in broker.all_topics() {
+        table.insert(
+            t.topic_name.clone(),
+            WireTopicConfig {
+                topic_name: t.topic_name,
+                read_queue_nums: t.read_queue_nums,
+                write_queue_nums: t.write_queue_nums,
+                perm: t.perm,
+                topic_filter_type: t.topic_filter_type,
+                topic_sys_flag: t.topic_sys_flag,
+                order: t.order,
+            },
+        );
+    }
+    let wrapper = TopicConfigSerializeWrapper {
+        topic_config_table: table,
+        data_version: DataVersion {
+            timestamp: rustmq_common::now_millis(),
+            counter: 1,
+        },
+    };
+    let body = Bytes::from(serde_json::to_vec(&wrapper).unwrap_or_default());
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
+}
+
+#[derive(Serialize)]
+struct KvTable {
+    table: BTreeMap<String, String>,
+}
+
+fn handle_get_broker_runtime_info(
+    broker: &RocketMqBroker,
+    cmd: &RemotingCommand,
+) -> RemotingCommand {
+    let stats = broker.runtime_stats();
+    let mut table = BTreeMap::new();
+    table.insert("brokerVersion".into(), "401".into());
+    table.insert("brokerVersionDesc".into(), "V5_3_0_RUSTMQ".into());
+    table.insert("brokerName".into(), stats.broker_name);
+    table.insert("clusterName".into(), stats.cluster_name);
+    table.insert("msgPutTotalTodayNow".into(), stats.msg_put_total.to_string());
+    table.insert("msgGetTotalTodayNow".into(), stats.msg_get_total.to_string());
+    table.insert(
+        "commitLogMinOffset".into(),
+        stats.commit_log_min_offset.to_string(),
+    );
+    table.insert(
+        "commitLogMaxOffset".into(),
+        stats.commit_log_max_offset.to_string(),
+    );
+    table.insert("topicCount".into(), stats.topic_count.to_string());
+    table.insert("subscriptionGroupCount".into(), stats.group_count.to_string());
+    table.insert(
+        "bootTimestamp".into(),
+        stats.boot_timestamp_ms.to_string(),
+    );
+
+    let body = Bytes::from(serde_json::to_vec(&KvTable { table }).unwrap_or_default());
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WireSubGroupConfig {
+    group_name: String,
+    #[serde(default = "default_true")]
+    consume_enable: bool,
+    #[serde(default = "default_true")]
+    consume_from_min_enable: bool,
+    #[serde(default = "default_true")]
+    consume_broadcast_enable: bool,
+    #[serde(default)]
+    consume_message_orderly: bool,
+    #[serde(default = "default_retry_q")]
+    retry_queue_nums: u32,
+    #[serde(default = "default_retry_max")]
+    retry_max_times: i32,
+    #[serde(default)]
+    broker_id: u64,
+    #[serde(default = "default_slow_broker")]
+    which_broker_when_consume_slowly: u64,
+    #[serde(default = "default_true")]
+    notify_consumer_ids_changed_enable: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_retry_q() -> u32 {
+    1
+}
+fn default_retry_max() -> i32 {
+    16
+}
+fn default_slow_broker() -> u64 {
+    1
+}
+
+fn handle_update_sub_group(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let parsed: WireSubGroupConfig = match serde_json::from_slice(&cmd.body) {
+        Ok(v) => v,
+        Err(e) => {
+            return RemotingCommand::create_response(
+                cmd,
+                response_code::MESSAGE_ILLEGAL,
+                Some(format!("invalid SubscriptionGroupConfig JSON: {e}")),
+            );
+        }
+    };
+    let cfg = SubscriptionGroupConfig {
+        group_name: parsed.group_name,
+        consume_enable: parsed.consume_enable,
+        consume_from_min_enable: parsed.consume_from_min_enable,
+        consume_broadcast_enable: parsed.consume_broadcast_enable,
+        consume_message_orderly: parsed.consume_message_orderly,
+        retry_queue_nums: parsed.retry_queue_nums.max(1),
+        retry_max_times: parsed.retry_max_times,
+        broker_id: parsed.broker_id,
+        which_broker_when_consume_slowly: parsed.which_broker_when_consume_slowly,
+        notify_consumer_ids_changed_enable: parsed.notify_consumer_ids_changed_enable,
+    };
+    match broker.upsert_subscription_group(cfg) {
+        Ok(()) => RemotingCommand::create_response(cmd, response_code::SUCCESS, None),
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SubGroupWrapper {
+    subscription_group_table: BTreeMap<String, WireSubGroupConfig>,
+    data_version: DataVersion,
+}
+
+fn handle_get_all_sub_group_config(
+    broker: &RocketMqBroker,
+    cmd: &RemotingCommand,
+) -> RemotingCommand {
+    let mut table = BTreeMap::new();
+    for g in broker.all_subscription_groups() {
+        table.insert(
+            g.group_name.clone(),
+            WireSubGroupConfig {
+                group_name: g.group_name,
+                consume_enable: g.consume_enable,
+                consume_from_min_enable: g.consume_from_min_enable,
+                consume_broadcast_enable: g.consume_broadcast_enable,
+                consume_message_orderly: g.consume_message_orderly,
+                retry_queue_nums: g.retry_queue_nums,
+                retry_max_times: g.retry_max_times,
+                broker_id: g.broker_id,
+                which_broker_when_consume_slowly: g.which_broker_when_consume_slowly,
+                notify_consumer_ids_changed_enable: g.notify_consumer_ids_changed_enable,
+            },
+        );
+    }
+    let wrapper = SubGroupWrapper {
+        subscription_group_table: table,
+        data_version: DataVersion {
+            timestamp: rustmq_common::now_millis(),
+            counter: 1,
+        },
+    };
+    let body = Bytes::from(serde_json::to_vec(&wrapper).unwrap_or_default());
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
+}
+
+fn handle_get_topic_stats(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let topic = cmd.ext_fields.get("topic").map(String::as_str).unwrap_or("");
+    match broker.topic_stats(topic) {
+        Ok(table) => {
+            let mut json_map = serde_json::Map::new();
+            for (mq, info) in table {
+                let k = serde_json::to_string(&mq).unwrap_or_default();
+                let v = serde_json::to_value(&info).unwrap_or(serde_json::Value::Null);
+                json_map.insert(k, v);
+            }
+            let payload = serde_json::json!({ "offsetTable": json_map });
+            let body = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+            RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
+        }
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+fn handle_get_consumer_conn_list(
+    broker: &RocketMqBroker,
+    cmd: &RemotingCommand,
+) -> RemotingCommand {
+    let group = cmd
+        .ext_fields
+        .get("consumerGroup")
+        .map(String::as_str)
+        .unwrap_or("");
+    match broker.consumer_connection(group) {
+        Some(state) => {
+            let connections: Vec<_> = state.clients.values().collect();
+            let payload = serde_json::json!({
+                "connectionSet": connections,
+                "subscriptionTable": state.subscriptions,
+                "consumeType": state.consume_type,
+                "messageModel": state.message_model,
+                "consumeFromWhere": state.consume_from_where,
+            });
+            let body = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+            RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
+        }
+        None => RemotingCommand::create_response(
+            cmd,
+            response_code::SUBSCRIPTION_GROUP_NOT_EXIST,
+            Some(format!("consumer group '{group}' is not online")),
+        ),
+    }
+}
+
+fn handle_get_producer_conn_list(
+    broker: &RocketMqBroker,
+    cmd: &RemotingCommand,
+) -> RemotingCommand {
+    let group = cmd
+        .ext_fields
+        .get("producerGroup")
+        .map(String::as_str)
+        .unwrap_or("");
+    let connections = broker.producer_connections(group);
+    let payload = serde_json::json!({ "connectionSet": connections });
+    let body = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
+}
+
+fn handle_delete_sub_group(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let group = cmd
+        .ext_fields
+        .get("groupName")
+        .map(String::as_str)
+        .unwrap_or("");
+    match broker.delete_subscription_group(group) {
+        Ok(_) => RemotingCommand::create_response(cmd, response_code::SUCCESS, None),
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+fn handle_get_consume_stats(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let group = cmd
+        .ext_fields
+        .get("consumerGroup")
+        .map(String::as_str)
+        .unwrap_or("");
+    let topic = cmd.ext_fields.get("topic").map(String::as_str);
+    let stats = broker.consume_stats(group, topic);
+    let mut json_map = serde_json::Map::new();
+    for (mq, wrapper) in stats.offset_table {
+        let k = serde_json::to_string(&mq).unwrap_or_default();
+        let v = serde_json::to_value(&wrapper).unwrap_or(serde_json::Value::Null);
+        json_map.insert(k, v);
+    }
+    let payload = serde_json::json!({
+        "offsetTable": json_map,
+        "consumeTps": stats.consume_tps,
+    });
+    let body = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
+}
+
+fn handle_delete_topic(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let topic = cmd.ext_fields.get("topic").map(String::as_str).unwrap_or("");
+    match broker.delete_topic(topic) {
+        Ok(_) => RemotingCommand::create_response(cmd, response_code::SUCCESS, None),
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+fn handle_reset_consumer_offset(
+    broker: &RocketMqBroker,
+    cmd: &RemotingCommand,
+) -> RemotingCommand {
+    let ext = &cmd.ext_fields;
+    let topic = ext.get("topic").map(String::as_str).unwrap_or("");
+    let group = ext.get("group").map(String::as_str).unwrap_or("");
+    let timestamp = ext
+        .get("timestamp")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(-1);
+
+    match broker.reset_consumer_offset(group, topic, timestamp) {
+        Ok(table) => {
+            let mut json_map = serde_json::Map::new();
+            for (mq, off) in table {
+                let k = serde_json::to_string(&mq).unwrap_or_default();
+                json_map.insert(k, serde_json::Value::from(off));
+            }
+            let payload = serde_json::json!({ "offsetTable": json_map });
+            let body = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+            RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
+        }
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+fn handle_update_broker_config(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let mut updates = BTreeMap::new();
+    if !cmd.body.is_empty() {
+        let Ok(text) = std::str::from_utf8(&cmd.body) else {
+            return RemotingCommand::create_response(
+                cmd,
+                response_code::MESSAGE_ILLEGAL,
+                Some("broker config body must be valid UTF-8".into()),
+            );
+        };
+        let trimmed = text.trim();
+        if trimmed.starts_with('{') {
+            match serde_json::from_str::<BTreeMap<String, serde_json::Value>>(trimmed) {
+                Ok(map) => {
+                    for (k, v) in map {
+                        let s = match v {
+                            serde_json::Value::String(s) => s,
+                            other => other.to_string(),
+                        };
+                        updates.insert(k, s);
+                    }
+                }
+                Err(e) => {
+                    return RemotingCommand::create_response(
+                        cmd,
+                        response_code::MESSAGE_ILLEGAL,
+                        Some(format!("invalid JSON broker config: {e}")),
+                    );
+                }
+            }
+        } else {
+            for line in trimmed.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+                    continue;
+                }
+                if let Some((k, v)) = line.split_once('=').or_else(|| line.split_once(':')) {
+                    let key = k.trim();
+                    if !key.is_empty() {
+                        updates.insert(key.to_string(), v.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    broker.update_broker_config(updates);
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+}
+
+fn handle_get_broker_config(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let props = broker.get_broker_config_properties();
+    let mut out = String::new();
+    for (k, v) in props {
+        out.push_str(&k);
+        out.push('=');
+        out.push_str(&v);
+        out.push('\n');
+    }
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+        .with_ext("version", "1")
+        .with_body(Bytes::from(out))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckClientRequestBody {
+    #[serde(default)]
+    subscription_data: Option<SubscriptionData>,
+}
+
+fn handle_check_client_config(cmd: &RemotingCommand) -> RemotingCommand {
+    if !cmd.body.is_empty() {
+        match serde_json::from_slice::<CheckClientRequestBody>(&cmd.body) {
+            Ok(req) => {
+                if let Some(sub) = req.subscription_data
+                    && sub.expression_type.eq_ignore_ascii_case("SQL92")
+                    && let Err(e) = rustmq_core_rocket::Sql92Expr::parse(&sub.sub_string)
+                {
+                    return RemotingCommand::create_response(
+                        cmd,
+                        response_code::SYSTEM_ERROR,
+                        Some(format!("invalid SQL92 filter expression: {e}")),
+                    );
+                }
+            }
+            Err(e) => {
+                return RemotingCommand::create_response(
+                    cmd,
+                    response_code::MESSAGE_ILLEGAL,
+                    Some(format!("invalid CheckClientRequestBody JSON: {e}")),
+                );
+            }
+        }
+    }
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+}
+
+fn handle_get_all_consumer_offset(
+    broker: &RocketMqBroker,
+    cmd: &RemotingCommand,
+) -> RemotingCommand {
+    let offset_table = broker.all_consumer_offsets();
+    let payload = serde_json::json!({ "offsetTable": offset_table });
+    let body = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
+}
+
+fn handle_get_all_delay_offset(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let offset_table = broker.all_delay_offsets();
+    let payload = serde_json::json!({ "offsetTable": offset_table });
+    let body = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
+}
+
+fn parse_acl_perm_map(raw: &str) -> BTreeMap<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return BTreeMap::new();
+    }
+    if trimmed.starts_with('{')
+        && let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(trimmed)
+    {
+        return map;
+    }
+    if trimmed.starts_with('[')
+        && let Ok(items) = serde_json::from_str::<Vec<String>>(trimmed)
+    {
+        let mut map = BTreeMap::new();
+        for item in items {
+            if let Some((k, v)) = item.split_once('=') {
+                map.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+        return map;
+    }
+    let mut map = BTreeMap::new();
+    for entry in trimmed.split([',', ';']) {
+        let entry = entry.trim();
+        if let Some((k, v)) = entry.split_once('=')
+            && !k.trim().is_empty()
+        {
+            map.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    map
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireAclAccount {
+    access_key: String,
+    secret_key: String,
+    #[serde(default)]
+    admin: bool,
+    #[serde(default = "default_acl_perm")]
+    default_topic_perm: String,
+    #[serde(default = "default_acl_perm")]
+    default_group_perm: String,
+    #[serde(default)]
+    topic_perms: BTreeMap<String, String>,
+    #[serde(default)]
+    group_perms: BTreeMap<String, String>,
+}
+
+fn default_acl_perm() -> String {
+    "PUB|SUB".to_string()
+}
+
+fn handle_update_access_config(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let ext = &cmd.ext_fields;
+    let cred = if let Some(ak) = ext.get("accessKey").filter(|s| !s.is_empty()) {
+        let sk = ext.get("secretKey").cloned().unwrap_or_default();
+        let admin = ext
+            .get("admin")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let default_topic_perm = ext
+            .get("defaultTopicPerm")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(default_acl_perm);
+        let default_group_perm = ext
+            .get("defaultGroupPerm")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(default_acl_perm);
+        let topic_perms = ext
+            .get("topicPerms")
+            .map(|s| parse_acl_perm_map(s))
+            .unwrap_or_default();
+        let group_perms = ext
+            .get("groupPerms")
+            .map(|s| parse_acl_perm_map(s))
+            .unwrap_or_default();
+        AclCredential {
+            access_key: ak.clone(),
+            secret_key: sk,
+            admin,
+            default_topic_perm,
+            default_group_perm,
+            topic_perms,
+            group_perms,
+        }
+    } else if !cmd.body.is_empty() {
+        match serde_json::from_slice::<WireAclAccount>(&cmd.body) {
+            Ok(w) => AclCredential {
+                access_key: w.access_key,
+                secret_key: w.secret_key,
+                admin: w.admin,
+                default_topic_perm: w.default_topic_perm,
+                default_group_perm: w.default_group_perm,
+                topic_perms: w.topic_perms,
+                group_perms: w.group_perms,
+            },
+            Err(e) => {
+                return RemotingCommand::create_response(
+                    cmd,
+                    response_code::MESSAGE_ILLEGAL,
+                    Some(format!("invalid ACL account payload: {e}")),
+                );
+            }
+        }
+    } else {
+        return RemotingCommand::create_response(
+            cmd,
+            response_code::MESSAGE_ILLEGAL,
+            Some("missing 'accessKey' in extFields or JSON body".into()),
+        );
+    };
+
+    match broker.upsert_acl_account(cred) {
+        Ok(()) => RemotingCommand::create_response(cmd, response_code::SUCCESS, None),
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+fn handle_delete_access_config(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let access_key = cmd
+        .ext_fields
+        .get("accessKey")
+        .map(String::as_str)
+        .unwrap_or("");
+    match broker.delete_acl_account(access_key) {
+        Ok(_) => RemotingCommand::create_response(cmd, response_code::SUCCESS, None),
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+fn handle_get_broker_acl_info(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let accounts: Vec<serde_json::Value> = broker
+        .all_acl_accounts()
+        .into_iter()
+        .map(|acc| {
+            serde_json::json!({
+                "accessKey": acc.access_key,
+                "admin": acc.admin,
+                "defaultTopicPerm": acc.default_topic_perm,
+                "defaultGroupPerm": acc.default_group_perm,
+                "topicPerms": acc.topic_perms,
+                "groupPerms": acc.group_perms,
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "brokerName": broker.broker_name(),
+        "clusterName": broker.cluster_name(),
+        "aclEnabled": broker.acl_enabled(),
+        "accounts": accounts,
+    });
+    let body = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+        .with_ext("version", "1")
+        .with_ext("brokerName", broker.broker_name())
+        .with_ext("brokerAddr", broker.store_host().to_string())
+        .with_ext("clusterName", broker.cluster_name())
+        .with_body(body)
+}
+
+fn handle_query_topic_consume_by_who(
+    broker: &RocketMqBroker,
+    cmd: &RemotingCommand,
+) -> RemotingCommand {
+    let topic = cmd.ext_fields.get("topic").map(String::as_str).unwrap_or("");
+    let group_list = broker.query_topic_consume_by_who(topic);
+    let payload = serde_json::json!({ "groupList": group_list });
+    let body = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
+}
+
+fn handle_query_consume_time_span(
+    broker: &RocketMqBroker,
+    cmd: &RemotingCommand,
+) -> RemotingCommand {
+    let topic = cmd.ext_fields.get("topic").map(String::as_str).unwrap_or("");
+    let group = cmd.ext_fields.get("group").map(String::as_str).unwrap_or("");
+    let spans: Vec<serde_json::Value> = broker
+        .query_consume_time_span(topic, group)
+        .into_iter()
+        .map(|s| {
+            serde_json::json!({
+                "messageQueue": s.message_queue,
+                "minTimeStamp": s.min_timestamp,
+                "maxTimeStamp": s.max_timestamp,
+                "consumeTimeStamp": s.consume_timestamp,
+                "delayTime": s.delay_time,
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({ "consumeTimeSpanSet": spans });
+    let body = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
+}
+
+fn handle_get_system_topic_list(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let body = Bytes::from(
+        serde_json::to_vec(&TopicList {
+            topic_list: broker.system_topics(),
+        })
+        .unwrap_or_default(),
+    );
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
+}
+
+fn handle_get_consumer_running_info(
+    broker: &RocketMqBroker,
+    cmd: &RemotingCommand,
+) -> RemotingCommand {
+    let group = cmd
+        .ext_fields
+        .get("consumerGroup")
+        .map(String::as_str)
+        .unwrap_or("");
+    let client_id = cmd
+        .ext_fields
+        .get("clientId")
+        .map(String::as_str)
+        .unwrap_or("");
+    let Some(state) = broker.consumer_connection(group) else {
+        return RemotingCommand::create_response(
+            cmd,
+            response_code::SUBSCRIPTION_GROUP_NOT_EXIST,
+            Some(format!("consumer group '{group}' is not online")),
+        );
+    };
+    let stats = broker.consume_stats(group, None);
+    let mut mq_table = serde_json::Map::new();
+    for (mq, wrapper) in stats.offset_table {
+        let k = serde_json::to_string(&mq).unwrap_or_default();
+        mq_table.insert(
+            k,
+            serde_json::json!({
+                "cachedMsgMinOffset": 0,
+                "cachedMsgMaxOffset": wrapper.broker_offset,
+                "cachedMsgCount": (wrapper.broker_offset - wrapper.consumer_offset).max(0),
+                "commitOffset": wrapper.consumer_offset,
+                "pullOffset": wrapper.consumer_offset,
+                "lastPullTimestamp": wrapper.last_timestamp,
+            }),
+        );
+    }
+    let subscriptions: Vec<_> = state.subscriptions.values().collect();
+    let payload = serde_json::json!({
+        "properties": {
+            "consumerGroup": group,
+            "clientId": client_id,
+            "consumeType": state.consume_type,
+            "messageModel": state.message_model,
+            "consumeFromWhere": state.consume_from_where,
+        },
+        "subscriptionSet": subscriptions,
+        "mqTable": mq_table,
+        "statusTable": {},
+    });
+    let body = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
+}
+
+fn handle_consume_message_directly(
+    broker: &RocketMqBroker,
+    cmd: &RemotingCommand,
+) -> RemotingCommand {
+    let ext = &cmd.ext_fields;
+    let msg_id = ext.get("msgId").map(String::as_str).unwrap_or("");
+    let topic = ext.get("topic").map(String::as_str);
+    match broker.view_message_by_id(topic, msg_id) {
+        Ok(msg) => {
+            let payload = serde_json::json!({
+                "order": false,
+                "autoCommit": true,
+                "consumeResult": "CR_SUCCESS",
+                "remark": format!("consumed msgId={} topic={}", msg.msg_id(), msg.topic),
+                "spentTimeMills": 0,
+            });
+            let body = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+            RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
+        }
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+fn handle_clone_group_offset(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    let ext = &cmd.ext_fields;
+    let src_group = ext.get("srcGroup").map(String::as_str).unwrap_or("");
+    let dest_group = ext.get("destGroup").map(String::as_str).unwrap_or("");
+    let topic = ext.get("topic").map(String::as_str).unwrap_or("");
+    let is_offline = ext
+        .get("offline")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    match broker.clone_group_offset(src_group, dest_group, topic, is_offline) {
+        Ok(()) => RemotingCommand::create_response(cmd, response_code::SUCCESS, None),
+        Err(e) => error_response(cmd, e),
+    }
+}
+
+fn handle_get_topic_list_from_broker(
+    broker: &RocketMqBroker,
+    cmd: &RemotingCommand,
+) -> RemotingCommand {
+    let topic_list = TopicList {
+        topic_list: broker
+            .all_topics()
+            .into_iter()
+            .map(|t| t.topic_name)
+            .collect(),
+    };
+    let body = Bytes::from(serde_json::to_vec(&topic_list).unwrap_or_default());
+    RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
+}
+
+fn error_response(cmd: &RemotingCommand, err: BrokerError) -> RemotingCommand {
+    let code = match &err {
+        BrokerError::SystemBusy(_) => response_code::SYSTEM_BUSY,
+        BrokerError::TopicNotExist(_) => response_code::TOPIC_NOT_EXIST,
+        BrokerError::NoPermission(_) | BrokerError::AuthFailed(_) => response_code::NO_PERMISSION,
+        BrokerError::QueryNotFound(_) => response_code::QUERY_NOT_FOUND,
+        BrokerError::InvalidArgument(_)
+        | BrokerError::MessageTooLarge(_)
+        | BrokerError::InvalidReceiptHandle(_) => response_code::MESSAGE_ILLEGAL,
+        BrokerError::Internal(_) => response_code::SYSTEM_ERROR,
+    };
+    RemotingCommand::create_response(cmd, code, Some(err.to_string()))
+}

@@ -1,0 +1,25 @@
+[package]
+name = "rustmq-proto-mqtt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+dashmap.workspace = true
+parking_lot.workspace = true
+rustmq-common.workspace = true
+rustmq-core-rmq.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+rustmq-config.workspace = true
+rustmq-storage.workspace = true
+tempfile.workspace = true

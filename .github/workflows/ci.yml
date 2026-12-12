@@ -1,0 +1,93 @@
+name: RustMQ CI & Multi-Language SDK Compatibility
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-workspace:
+    name: Rust Tests, Clippy & Release Single Binary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Strict Clippy Check (0 warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Full 13-Crate Test Suite
+        run: cargo test --workspace
+
+      - name: Build Release Single Binary
+        run: cargo build --release --bin rustmq
+
+      - name: Validate Example Config
+        run: ./target/release/rustmq check-config --config config/rustmq.example.toml
+
+      - name: Upload Release Binary Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustmq-linux-x86_64
+          path: target/release/rustmq
+          retention-days: 1
+
+  multi-lang-sdk-compat:
+    name: Official SDK Compat (${{ matrix.lang }})
+    needs: rust-workspace
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        lang: [go, java, python, node]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rustmq-linux-x86_64
+          path: target/release
+
+      - name: Make binary executable
+        run: chmod +x target/release/rustmq scripts/run-compat-suite.sh
+
+      - uses: actions/setup-go@v5
+        if: matrix.lang == 'go'
+        with:
+          go-version: '1.23'
+          cache-dependency-path: tests/compat/go/go.sum
+
+      - uses: actions/setup-java@v4
+        if: matrix.lang == 'java'
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - uses: actions/setup-python@v5
+        if: matrix.lang == 'python'
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: tests/compat/python/requirements.txt
+
+      - uses: actions/setup-node@v4
+        if: matrix.lang == 'node'
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: tests/compat/node/package.json
+
+      - name: Run Official ${{ matrix.lang }} SDK Compatibility Suite
+        run: ./scripts/run-compat-suite.sh ${{ matrix.lang }}

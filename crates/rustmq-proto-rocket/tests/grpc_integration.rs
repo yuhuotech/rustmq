@@ -1,0 +1,1049 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt;
+use prost_types::Duration as ProtoDuration;
+use rcgen::generate_simple_self_signed;
+use rustmq_common::ByteSize;
+use rustmq_config::{FlushPolicy, RustMqConfig};
+use rustmq_core_rocket::{ClusterBrokerEndpoint, RocketMqBroker};
+use rustmq_proto_rocket::proto::messaging_service_client::MessagingServiceClient;
+use rustmq_proto_rocket::proto::{
+    AckMessageEntry, AckMessageRequest, ChangeInvisibleDurationRequest, ClientType, Code,
+    EndTransactionRequest, FilterExpression, FilterType, ForwardMessageToDeadLetterQueueRequest,
+    HeartbeatRequest, Message, MessageType, NotifyClientTerminationRequest, Publishing,
+    QueryAssignmentRequest, QueryRouteRequest, ReceiveMessageRequest, Resource,
+    SendMessageRequest, Settings, SystemProperties, TelemetryCommand, TransactionResolution,
+    TransactionSource, receive_message_response, settings, telemetry_command,
+};
+use rustmq_proto_rocket::{start_grpc_proxy, start_grpc_proxy_tls};
+use rustmq_storage::StorageHub;
+use tempfile::tempdir;
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::Request;
+use tonic::transport::{Certificate, Channel, ClientTlsConfig};
+
+fn make_cfg(dir: &std::path::Path) -> RustMqConfig {
+    let mut cfg = RustMqConfig::default();
+    cfg.node.data_dir = dir.to_path_buf();
+    cfg.storage.segment_size = ByteSize(1024 * 1024);
+    cfg.storage.group_commit_max_batch_bytes = ByteSize(256 * 1024);
+    cfg.storage.flush_policy = FlushPolicy::Sync;
+    cfg.rabbitmq.enabled = false;
+    cfg.rocketmq.enabled = true;
+    cfg.rocketmq.grpc_proxy_listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.validate().unwrap();
+    cfg
+}
+
+fn with_client_id<T>(msg: T, client_id: &str) -> Request<T> {
+    let mut req = Request::new(msg);
+    req.metadata_mut()
+        .insert("x-mq-client-id", client_id.parse().unwrap());
+    req
+}
+
+#[tokio::test]
+async fn live_grpc_5x_proxy_full_lifecycle() {
+    let dir = tempdir().unwrap();
+    let cfg = make_cfg(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+    broker.set_transaction_timing(Duration::from_millis(80), Duration::from_millis(30));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_addr = listener.local_addr().unwrap();
+    broker.update_cluster_brokers(vec![ClusterBrokerEndpoint {
+        broker_name: broker.broker_name().to_string(),
+        broker_id: 0,
+        broker_addr: "127.0.0.1:10911".to_string(),
+        grpc_addr: grpc_addr.to_string(),
+    }]);
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(start_grpc_proxy(
+        listener,
+        Arc::clone(&broker),
+        shutdown_rx,
+    ));
+
+    let endpoint = format!("http://{grpc_addr}");
+    let mut client = MessagingServiceClient::connect(endpoint).await.unwrap();
+
+    let topic = Resource {
+        resource_namespace: String::new(),
+        name: "grpc-orders".to_string(),
+    };
+    let group = Resource {
+        resource_namespace: String::new(),
+        name: "cg-grpc-orders".to_string(),
+    };
+
+    // 1. QueryRoute
+    let route_resp = client
+        .query_route(with_client_id(
+            QueryRouteRequest {
+                topic: Some(topic.clone()),
+                endpoints: None,
+            },
+            "grpc-prod-1",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(route_resp.status.as_ref().unwrap().code, Code::Ok as i32);
+    assert!(!route_resp.message_queues.is_empty());
+    let mq0 = route_resp.message_queues[0].clone();
+    assert_eq!(
+        mq0.broker
+            .as_ref()
+            .unwrap()
+            .endpoints
+            .as_ref()
+            .unwrap()
+            .addresses[0]
+            .port,
+        i32::from(grpc_addr.port())
+    );
+
+    // 2. Heartbeat & QueryAssignment
+    let hb_resp = client
+        .heartbeat(with_client_id(
+            HeartbeatRequest {
+                group: Some(group.clone()),
+                client_type: ClientType::SimpleConsumer as i32,
+            },
+            "grpc-cons-1",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(hb_resp.status.as_ref().unwrap().code, Code::Ok as i32);
+
+    let assign_resp = client
+        .query_assignment(with_client_id(
+            QueryAssignmentRequest {
+                topic: Some(topic.clone()),
+                group: Some(group.clone()),
+                endpoints: None,
+            },
+            "grpc-cons-1",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(assign_resp.status.as_ref().unwrap().code, Code::Ok as i32);
+    assert!(!assign_resp.assignments.is_empty());
+
+    // 3. SendMessage (2 messages: one matching SQL92, one not)
+    let mut user_props_1 = HashMap::new();
+    user_props_1.insert("tier".to_string(), "gold".to_string());
+    let mut user_props_2 = HashMap::new();
+    user_props_2.insert("tier".to_string(), "bronze".to_string());
+
+    let send_resp = client
+        .send_message(with_client_id(
+            SendMessageRequest {
+                messages: vec![
+                    Message {
+                        topic: Some(topic.clone()),
+                        user_properties: user_props_1,
+                        system_properties: Some(SystemProperties {
+                            tag: Some("TagGold".to_string()),
+                            keys: vec!["k-gold".to_string()],
+                            message_type: MessageType::Normal as i32,
+                            queue_id: 0,
+                            ..Default::default()
+                        }),
+                        body: b"grpc-gold-msg".to_vec(),
+                    },
+                    Message {
+                        topic: Some(topic.clone()),
+                        user_properties: user_props_2,
+                        system_properties: Some(SystemProperties {
+                            tag: Some("TagBronze".to_string()),
+                            keys: vec!["k-bronze".to_string()],
+                            message_type: MessageType::Normal as i32,
+                            queue_id: 0,
+                            ..Default::default()
+                        }),
+                        body: b"grpc-bronze-msg".to_vec(),
+                    },
+                ],
+            },
+            "grpc-prod-1",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(send_resp.status.as_ref().unwrap().code, Code::Ok as i32);
+    assert_eq!(send_resp.entries.len(), 2);
+
+    // 4. ReceiveMessage server stream (Pop + SQL92 filter)
+    let mut recv_stream = client
+        .receive_message(with_client_id(
+            ReceiveMessageRequest {
+                group: Some(group.clone()),
+                message_queue: Some(mq0.clone()),
+                filter_expression: Some(FilterExpression {
+                    r#type: FilterType::Sql as i32,
+                    expression: "tier = 'gold'".to_string(),
+                }),
+                batch_size: 8,
+                invisible_duration: Some(ProtoDuration {
+                    seconds: 10,
+                    nanos: 0,
+                }),
+                auto_renew: false,
+                long_polling_timeout: Some(ProtoDuration {
+                    seconds: 1,
+                    nanos: 0,
+                }),
+                attempt_id: None,
+            },
+            "grpc-cons-1",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+
+    let mut received_msgs = Vec::new();
+    while let Some(item) = recv_stream.next().await {
+        let frame = item.unwrap();
+        if let Some(receive_message_response::Content::Message(m)) = frame.content {
+            received_msgs.push(m);
+        }
+    }
+    assert_eq!(received_msgs.len(), 1);
+    assert_eq!(received_msgs[0].body, b"grpc-gold-msg");
+    let first_handle = received_msgs[0]
+        .system_properties
+        .as_ref()
+        .unwrap()
+        .receipt_handle
+        .clone()
+        .unwrap();
+    let msg_id = received_msgs[0]
+        .system_properties
+        .as_ref()
+        .unwrap()
+        .message_id
+        .clone();
+
+    // 5. ChangeInvisibleDuration (shorten to 90ms) -> DO NOT ACK -> Revive -> Receive again -> Ack!
+    let chg_resp = client
+        .change_invisible_duration(with_client_id(
+            ChangeInvisibleDurationRequest {
+                group: Some(group.clone()),
+                topic: Some(topic.clone()),
+                receipt_handle: first_handle,
+                invisible_duration: Some(ProtoDuration {
+                    seconds: 0,
+                    nanos: 90_000_000,
+                }),
+                message_id: msg_id.clone(),
+            },
+            "grpc-cons-1",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(chg_resp.status.as_ref().unwrap().code, Code::Ok as i32);
+    assert!(!chg_resp.receipt_handle.is_empty());
+
+    // Long-poll ReceiveMessage receives revived message with delivery_attempt == 2
+    let mut revive_stream = client
+        .receive_message(with_client_id(
+            ReceiveMessageRequest {
+                group: Some(group.clone()),
+                message_queue: Some(mq0.clone()),
+                filter_expression: Some(FilterExpression {
+                    r#type: FilterType::Tag as i32,
+                    expression: "*".to_string(),
+                }),
+                batch_size: 4,
+                invisible_duration: Some(ProtoDuration {
+                    seconds: 10,
+                    nanos: 0,
+                }),
+                auto_renew: false,
+                long_polling_timeout: Some(ProtoDuration {
+                    seconds: 2,
+                    nanos: 0,
+                }),
+                attempt_id: None,
+            },
+            "grpc-cons-1",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+
+    let mut revived = Vec::new();
+    while let Some(item) = revive_stream.next().await {
+        if let Some(receive_message_response::Content::Message(m)) = item.unwrap().content {
+            revived.push(m);
+        }
+    }
+    assert_eq!(revived.len(), 1);
+    assert_eq!(revived[0].body, b"grpc-gold-msg");
+    let revived_sys = revived[0].system_properties.as_ref().unwrap();
+    assert_eq!(revived_sys.delivery_attempt, 2);
+
+    // AckMessage
+    let ack_resp = client
+        .ack_message(with_client_id(
+            AckMessageRequest {
+                group: Some(group.clone()),
+                topic: Some(topic.clone()),
+                entries: vec![AckMessageEntry {
+                    message_id: revived_sys.message_id.clone(),
+                    receipt_handle: revived_sys.receipt_handle.clone().unwrap(),
+                }],
+            },
+            "grpc-cons-1",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ack_resp.status.as_ref().unwrap().code, Code::Ok as i32);
+
+    // 6. Telemetry bidirectional stream (Settings sync + orphaned Transaction check -> EndTransaction)
+    let tx_topic = Resource {
+        resource_namespace: String::new(),
+        name: "grpc-tx-topic".to_string(),
+    };
+    let (tele_tx, tele_rx) = mpsc::channel::<TelemetryCommand>(8);
+    let mut tele_resp_stream = client
+        .telemetry(with_client_id(
+            ReceiverStream::new(tele_rx),
+            "grpc-tx-prod-1",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+
+    tele_tx
+        .send(TelemetryCommand {
+            status: None,
+            command: Some(telemetry_command::Command::Settings(Settings {
+                client_type: Some(ClientType::Producer as i32),
+                pub_sub: Some(settings::PubSub::Publishing(Publishing {
+                    topics: vec![tx_topic.clone()],
+                    max_body_size: 0,
+                    validate_message_type: false,
+                })),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+
+    // Receive merged Settings back from server
+    let synced = tokio::time::timeout(Duration::from_secs(2), tele_resp_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(synced.status.as_ref().unwrap().code, Code::Ok as i32);
+    match synced.command {
+        Some(telemetry_command::Command::Settings(s)) => {
+            assert!(s.backoff_policy.is_some());
+            match s.pub_sub {
+                Some(settings::PubSub::Publishing(p)) => assert!(p.max_body_size > 0),
+                other => panic!("expected Publishing settings, got {other:?}"),
+            }
+        }
+        other => panic!("expected Settings reply, got {other:?}"),
+    }
+
+    // Send a 5.x Transaction Half message; broker checks via Telemetry stream
+    let tx_send = client
+        .send_message(with_client_id(
+            SendMessageRequest {
+                messages: vec![Message {
+                    topic: Some(tx_topic.clone()),
+                    user_properties: HashMap::new(),
+                    system_properties: Some(SystemProperties {
+                        message_type: MessageType::Transaction as i32,
+                        queue_id: 0,
+                        ..Default::default()
+                    }),
+                    body: b"grpc-tx-committed".to_vec(),
+                }],
+            },
+            "grpc-tx-prod-1",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(tx_send.status.as_ref().unwrap().code, Code::Ok as i32);
+    let tx_entry = &tx_send.entries[0];
+    assert!(!tx_entry.transaction_id.is_empty());
+    assert_eq!(broker.get_max_offset("grpc-tx-topic", 0), 0);
+
+    // Expect RecoverOrphanedTransactionCommand pushed on Telemetry stream
+    let check_cmd = tokio::time::timeout(Duration::from_secs(2), tele_resp_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let (checked_msg_id, checked_tx_id) = match check_cmd.command {
+        Some(telemetry_command::Command::RecoverOrphanedTransactionCommand(c)) => (
+            c.message.unwrap().system_properties.unwrap().message_id,
+            c.transaction_id,
+        ),
+        other => panic!("expected RecoverOrphanedTransactionCommand, got {other:?}"),
+    };
+    assert_eq!(checked_tx_id, tx_entry.transaction_id);
+
+    // Resolve via EndTransaction (COMMIT)
+    let end_tx_resp = client
+        .end_transaction(with_client_id(
+            EndTransactionRequest {
+                topic: Some(tx_topic.clone()),
+                message_id: checked_msg_id,
+                transaction_id: checked_tx_id,
+                resolution: TransactionResolution::Commit as i32,
+                source: TransactionSource::SourceServerCheck as i32,
+                trace_context: String::new(),
+            },
+            "grpc-tx-prod-1",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(end_tx_resp.status.as_ref().unwrap().code, Code::Ok as i32);
+    assert_eq!(broker.get_max_offset("grpc-tx-topic", 0), 1);
+
+    // 7. ForwardMessageToDeadLetterQueue & NotifyClientTermination & clean shutdown
+    let dlq_seed = client
+        .send_message(with_client_id(
+            SendMessageRequest {
+                messages: vec![Message {
+                    topic: Some(topic.clone()),
+                    user_properties: HashMap::new(),
+                    system_properties: Some(SystemProperties {
+                        tag: Some("ToDlq".to_string()),
+                        message_type: MessageType::Normal as i32,
+                        queue_id: 0,
+                        ..Default::default()
+                    }),
+                    body: b"poison-pill".to_vec(),
+                }],
+            },
+            "grpc-prod-1",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(dlq_seed.status.as_ref().unwrap().code, Code::Ok as i32);
+
+    let mut dlq_recv = client
+        .receive_message(with_client_id(
+            ReceiveMessageRequest {
+                group: Some(group.clone()),
+                message_queue: Some(mq0.clone()),
+                filter_expression: Some(FilterExpression {
+                    r#type: FilterType::Tag as i32,
+                    expression: "ToDlq".to_string(),
+                }),
+                batch_size: 2,
+                invisible_duration: Some(ProtoDuration {
+                    seconds: 10,
+                    nanos: 0,
+                }),
+                auto_renew: false,
+                long_polling_timeout: None,
+                attempt_id: None,
+            },
+            "grpc-cons-1",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut poison_msg = None;
+    while let Some(item) = dlq_recv.next().await {
+        if let Some(receive_message_response::Content::Message(m)) = item.unwrap().content {
+            poison_msg = Some(m);
+        }
+    }
+    let poison_sys = poison_msg.unwrap().system_properties.unwrap();
+    let fwd_resp = client
+        .forward_message_to_dead_letter_queue(with_client_id(
+            ForwardMessageToDeadLetterQueueRequest {
+                group: Some(group.clone()),
+                topic: Some(topic.clone()),
+                receipt_handle: poison_sys.receipt_handle.unwrap(),
+                message_id: poison_sys.message_id,
+                delivery_attempt: 16,
+                max_delivery_attempts: 16,
+            },
+            "grpc-cons-1",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(fwd_resp.status.as_ref().unwrap().code, Code::Ok as i32);
+    assert_eq!(
+        broker.get_max_offset(
+            &rustmq_core_rocket::constants::dlq_topic("cg-grpc-orders"),
+            0
+        ),
+        1
+    );
+
+    let term_resp = client
+        .notify_client_termination(with_client_id(
+            NotifyClientTerminationRequest {
+                group: Some(group),
+            },
+            "grpc-cons-1",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(term_resp.status.as_ref().unwrap().code, Code::Ok as i32);
+
+    drop(tele_tx);
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_grpc_5x_namespace_isolation_and_strict_fifo_pop() {
+    let dir = tempdir().unwrap();
+    let cfg = make_cfg(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_addr = listener.local_addr().unwrap();
+    broker.update_cluster_brokers(vec![ClusterBrokerEndpoint {
+        broker_name: broker.broker_name().to_string(),
+        broker_id: 0,
+        broker_addr: "127.0.0.1:10911".to_string(),
+        grpc_addr: grpc_addr.to_string(),
+    }]);
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(start_grpc_proxy(
+        listener,
+        Arc::clone(&broker),
+        shutdown_rx,
+    ));
+
+    let mut client = MessagingServiceClient::connect(format!("http://{grpc_addr}"))
+        .await
+        .unwrap();
+
+    // 1. Multi-tenant Namespace isolation: nsA vs nsB using identical topic & group names!
+    let topic_a = Resource {
+        resource_namespace: "nsA".into(),
+        name: "shared-orders".into(),
+    };
+    let topic_b = Resource {
+        resource_namespace: "nsB".into(),
+        name: "shared-orders".into(),
+    };
+    let group_a = Resource {
+        resource_namespace: "nsA".into(),
+        name: "cg-shared".into(),
+    };
+    let group_b = Resource {
+        resource_namespace: "nsB".into(),
+        name: "cg-shared".into(),
+    };
+
+    let route_a = client
+        .query_route(with_client_id(
+            QueryRouteRequest {
+                topic: Some(topic_a.clone()),
+                endpoints: None,
+            },
+            "prod-a",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(route_a.status.as_ref().unwrap().code, Code::Ok as i32);
+    let mq_a0 = route_a.message_queues[0].clone();
+
+    let route_b = client
+        .query_route(with_client_id(
+            QueryRouteRequest {
+                topic: Some(topic_b.clone()),
+                endpoints: None,
+            },
+            "prod-b",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(route_b.status.as_ref().unwrap().code, Code::Ok as i32);
+    let mq_b0 = route_b.message_queues[0].clone();
+
+    // Send 1 message to nsA and 1 message to nsB on same topic name.
+    assert_eq!(
+        client
+            .send_message(with_client_id(
+                SendMessageRequest {
+                    messages: vec![Message {
+                        topic: Some(topic_a.clone()),
+                        user_properties: HashMap::new(),
+                        system_properties: Some(SystemProperties {
+                            message_type: MessageType::Normal as i32,
+                            queue_id: 0,
+                            ..Default::default()
+                        }),
+                        body: b"tenant-A-secret".to_vec(),
+                    }],
+                },
+                "prod-a",
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .status
+            .unwrap()
+            .code,
+        Code::Ok as i32
+    );
+    assert_eq!(
+        client
+            .send_message(with_client_id(
+                SendMessageRequest {
+                    messages: vec![Message {
+                        topic: Some(topic_b.clone()),
+                        user_properties: HashMap::new(),
+                        system_properties: Some(SystemProperties {
+                            message_type: MessageType::Normal as i32,
+                            queue_id: 0,
+                            ..Default::default()
+                        }),
+                        body: b"tenant-B-secret".to_vec(),
+                    }],
+                },
+                "prod-b",
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .status
+            .unwrap()
+            .code,
+        Code::Ok as i32
+    );
+
+    // Receive from nsA -> sees ONLY tenant-A-secret with resource_namespace == "nsA".
+    let mut stream_a = client
+        .receive_message(with_client_id(
+            ReceiveMessageRequest {
+                group: Some(group_a.clone()),
+                message_queue: Some(mq_a0.clone()),
+                filter_expression: None,
+                batch_size: 8,
+                invisible_duration: Some(ProtoDuration {
+                    seconds: 10,
+                    nanos: 0,
+                }),
+                auto_renew: false,
+                long_polling_timeout: None,
+                attempt_id: None,
+            },
+            "cons-a",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut msgs_a = Vec::new();
+    while let Some(frame) = stream_a.next().await {
+        if let Some(receive_message_response::Content::Message(m)) = frame.unwrap().content {
+            msgs_a.push(m);
+        }
+    }
+    assert_eq!(msgs_a.len(), 1);
+    assert_eq!(msgs_a[0].body, b"tenant-A-secret");
+    assert_eq!(
+        msgs_a[0].topic.as_ref().unwrap().resource_namespace,
+        "nsA"
+    );
+    assert_eq!(msgs_a[0].topic.as_ref().unwrap().name, "shared-orders");
+
+    // Receive from nsB -> sees ONLY tenant-B-secret with resource_namespace == "nsB".
+    let mut stream_b = client
+        .receive_message(with_client_id(
+            ReceiveMessageRequest {
+                group: Some(group_b.clone()),
+                message_queue: Some(mq_b0.clone()),
+                filter_expression: None,
+                batch_size: 8,
+                invisible_duration: Some(ProtoDuration {
+                    seconds: 10,
+                    nanos: 0,
+                }),
+                auto_renew: false,
+                long_polling_timeout: None,
+                attempt_id: None,
+            },
+            "cons-b",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut msgs_b = Vec::new();
+    while let Some(frame) = stream_b.next().await {
+        if let Some(receive_message_response::Content::Message(m)) = frame.unwrap().content {
+            msgs_b.push(m);
+        }
+    }
+    assert_eq!(msgs_b.len(), 1);
+    assert_eq!(msgs_b[0].body, b"tenant-B-secret");
+    assert_eq!(
+        msgs_b[0].topic.as_ref().unwrap().resource_namespace,
+        "nsB"
+    );
+
+    // Cross-namespace ack MUST fail!
+    let bad_ack = client
+        .ack_message(with_client_id(
+            AckMessageRequest {
+                group: Some(group_a.clone()),
+                topic: Some(topic_a.clone()),
+                entries: vec![AckMessageEntry {
+                    message_id: msgs_b[0]
+                        .system_properties
+                        .as_ref()
+                        .unwrap()
+                        .message_id
+                        .clone(),
+                    receipt_handle: msgs_b[0]
+                        .system_properties
+                        .as_ref()
+                        .unwrap()
+                        .receipt_handle
+                        .clone()
+                        .unwrap(),
+                }],
+            },
+            "cons-a",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(bad_ack.status.unwrap().code, Code::Ok as i32);
+
+    // 2. 5.x Strict FIFO Pop over gRPC ReceiveMessage (same MessageGroup serialized until Ack!).
+    let fifo_topic = Resource {
+        resource_namespace: "nsA".into(),
+        name: "fifo-orders".into(),
+    };
+    let fifo_group = Resource {
+        resource_namespace: "nsA".into(),
+        name: "cg-fifo-grpc".into(),
+    };
+    let fifo_route = client
+        .query_route(with_client_id(
+            QueryRouteRequest {
+                topic: Some(fifo_topic.clone()),
+                endpoints: None,
+            },
+            "prod-fifo",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let fifo_send = client
+        .send_message(with_client_id(
+            SendMessageRequest {
+                messages: vec![
+                    Message {
+                        topic: Some(fifo_topic.clone()),
+                        user_properties: HashMap::new(),
+                        system_properties: Some(SystemProperties {
+                            message_type: MessageType::Fifo as i32,
+                            message_group: Some("mg-alpha".into()),
+                            ..Default::default()
+                        }),
+                        body: b"grpc-fifo-1".to_vec(),
+                    },
+                    Message {
+                        topic: Some(fifo_topic.clone()),
+                        user_properties: HashMap::new(),
+                        system_properties: Some(SystemProperties {
+                            message_type: MessageType::Fifo as i32,
+                            message_group: Some("mg-alpha".into()),
+                            ..Default::default()
+                        }),
+                        body: b"grpc-fifo-2".to_vec(),
+                    },
+                ],
+            },
+            "prod-fifo",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(fifo_send.status.unwrap().code, Code::Ok as i32);
+
+    // Pick wildcard queue (-1) so ReceiveMessage finds the hashed FIFO queue automatically.
+    let mut any_mq = fifo_route.message_queues[0].clone();
+    any_mq.id = -1;
+
+    // 1st ReceiveMessage MUST deliver ONLY grpc-fifo-1.
+    let mut r1 = client
+        .receive_message(with_client_id(
+            ReceiveMessageRequest {
+                group: Some(fifo_group.clone()),
+                message_queue: Some(any_mq.clone()),
+                filter_expression: None,
+                batch_size: 8,
+                invisible_duration: Some(ProtoDuration {
+                    seconds: 10,
+                    nanos: 0,
+                }),
+                auto_renew: false,
+                long_polling_timeout: None,
+                attempt_id: None,
+            },
+            "cons-fifo",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut batch1 = Vec::new();
+    while let Some(frame) = r1.next().await {
+        if let Some(receive_message_response::Content::Message(m)) = frame.unwrap().content {
+            batch1.push(m);
+        }
+    }
+    assert_eq!(batch1.len(), 1);
+    assert_eq!(batch1[0].body, b"grpc-fifo-1");
+
+    // 2nd ReceiveMessage BEFORE Ack MUST deliver 0 messages (grpc-fifo-2 blocked!).
+    let mut r_blocked = client
+        .receive_message(with_client_id(
+            ReceiveMessageRequest {
+                group: Some(fifo_group.clone()),
+                message_queue: Some(any_mq.clone()),
+                filter_expression: None,
+                batch_size: 8,
+                invisible_duration: Some(ProtoDuration {
+                    seconds: 10,
+                    nanos: 0,
+                }),
+                auto_renew: false,
+                long_polling_timeout: None,
+                attempt_id: None,
+            },
+            "cons-fifo",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut blocked_msgs = Vec::new();
+    while let Some(frame) = r_blocked.next().await {
+        if let Some(receive_message_response::Content::Message(m)) = frame.unwrap().content {
+            blocked_msgs.push(m);
+        }
+    }
+    assert!(blocked_msgs.is_empty());
+
+    // Ack grpc-fifo-1 -> next ReceiveMessage delivers grpc-fifo-2!
+    let sys1 = batch1[0].system_properties.as_ref().unwrap();
+    let ack1 = client
+        .ack_message(with_client_id(
+            AckMessageRequest {
+                group: Some(fifo_group.clone()),
+                topic: Some(fifo_topic.clone()),
+                entries: vec![AckMessageEntry {
+                    message_id: sys1.message_id.clone(),
+                    receipt_handle: sys1.receipt_handle.clone().unwrap(),
+                }],
+            },
+            "cons-fifo",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ack1.status.unwrap().code, Code::Ok as i32);
+
+    let mut r2 = client
+        .receive_message(with_client_id(
+            ReceiveMessageRequest {
+                group: Some(fifo_group.clone()),
+                message_queue: Some(any_mq),
+                filter_expression: None,
+                batch_size: 8,
+                invisible_duration: Some(ProtoDuration {
+                    seconds: 10,
+                    nanos: 0,
+                }),
+                auto_renew: false,
+                long_polling_timeout: None,
+                attempt_id: None,
+            },
+            "cons-fifo",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut batch2 = Vec::new();
+    while let Some(frame) = r2.next().await {
+        if let Some(receive_message_response::Content::Message(m)) = frame.unwrap().content {
+            batch2.push(m);
+        }
+    }
+    assert_eq!(batch2.len(), 1);
+    assert_eq!(batch2[0].body, b"grpc-fifo-2");
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_tls_grpc_5x_proxy_roundtrip() {
+    rustmq_common::tls::ensure_crypto_provider();
+    let dir = tempdir().unwrap();
+    let cfg = make_cfg(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    let certified = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_pem = certified.cert.pem().into_bytes();
+    let key_pem = certified.signing_key.serialize_pem().into_bytes();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_addr = listener.local_addr().unwrap();
+    broker.update_cluster_brokers(vec![ClusterBrokerEndpoint {
+        broker_name: broker.broker_name().to_string(),
+        broker_id: 0,
+        broker_addr: "127.0.0.1:10911".to_string(),
+        grpc_addr: grpc_addr.to_string(),
+    }]);
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(start_grpc_proxy_tls(
+        listener,
+        cert_pem.clone(),
+        key_pem,
+        Arc::clone(&broker),
+        shutdown_rx,
+    ));
+
+    let channel = Channel::from_shared(format!("https://127.0.0.1:{}", grpc_addr.port()))
+        .unwrap()
+        .tls_config(
+            ClientTlsConfig::new()
+                .ca_certificate(Certificate::from_pem(&cert_pem))
+                .domain_name("localhost"),
+        )
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = MessagingServiceClient::new(channel);
+
+    let topic = Resource {
+        resource_namespace: "tls-ns".into(),
+        name: "tls-grpc-orders".into(),
+    };
+    let group = Resource {
+        resource_namespace: "tls-ns".into(),
+        name: "cg-tls-grpc".into(),
+    };
+
+    let route = client
+        .query_route(with_client_id(
+            QueryRouteRequest {
+                topic: Some(topic.clone()),
+                endpoints: None,
+            },
+            "tls-client",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(route.status.unwrap().code, Code::Ok as i32);
+    let mq0 = route.message_queues[0].clone();
+
+    let send = client
+        .send_message(with_client_id(
+            SendMessageRequest {
+                messages: vec![Message {
+                    topic: Some(topic.clone()),
+                    user_properties: HashMap::new(),
+                    system_properties: Some(SystemProperties {
+                        message_type: MessageType::Normal as i32,
+                        queue_id: 0,
+                        ..Default::default()
+                    }),
+                    body: b"encrypted-grpc-payload".to_vec(),
+                }],
+            },
+            "tls-client",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(send.status.unwrap().code, Code::Ok as i32);
+
+    let mut recv = client
+        .receive_message(with_client_id(
+            ReceiveMessageRequest {
+                group: Some(group.clone()),
+                message_queue: Some(mq0),
+                filter_expression: None,
+                batch_size: 4,
+                invisible_duration: Some(ProtoDuration {
+                    seconds: 10,
+                    nanos: 0,
+                }),
+                auto_renew: false,
+                long_polling_timeout: None,
+                attempt_id: None,
+            },
+            "tls-client",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut received = Vec::new();
+    while let Some(frame) = recv.next().await {
+        if let Some(receive_message_response::Content::Message(m)) = frame.unwrap().content {
+            received.push(m);
+        }
+    }
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].body, b"encrypted-grpc-payload");
+
+    let sys = received[0].system_properties.as_ref().unwrap();
+    let ack = client
+        .ack_message(with_client_id(
+            AckMessageRequest {
+                group: Some(group),
+                topic: Some(topic),
+                entries: vec![AckMessageEntry {
+                    message_id: sys.message_id.clone(),
+                    receipt_handle: sys.receipt_handle.clone().unwrap(),
+                }],
+            },
+            "tls-client",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ack.status.unwrap().code, Code::Ok as i32);
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

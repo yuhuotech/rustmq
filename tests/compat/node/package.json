@@ -1,0 +1,13 @@
+{
+  "name": "rustmq-compat-node",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node test_compat.mjs"
+  },
+  "dependencies": {
+    "amqplib": "^0.10.5",
+    "mqtt": "^5.10.0"
+  }
+}

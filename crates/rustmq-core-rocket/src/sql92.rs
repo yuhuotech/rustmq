@@ -1,0 +1,852 @@
+//! Recursive-descent SQL92 boolean expression parser & evaluator for RocketMQ message filtering,
+//! plus standard RocketMQ Tag filter matching (`*` or `TAGA || TAGB`).
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use rustmq_common::{Result, RustMqError};
+
+/// Evaluates a standard RocketMQ Tag expression (`*` or `TagA || TagB`) against a message tag.
+pub fn match_tag_expression(expr: &str, msg_tag: Option<&str>) -> bool {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return true;
+    }
+    let Some(tag) = msg_tag else {
+        return false;
+    };
+    if tag.is_empty() {
+        return false;
+    }
+    trimmed.split("||").any(|part| part.trim() == tag)
+}
+
+/// Compiled SQL92 boolean expression AST.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sql92Expr {
+    root: BoolExpr,
+}
+
+impl Sql92Expr {
+    /// Parses a SQL92 boolean filter expression, failing fast on invalid syntax.
+    pub fn parse(input: &str) -> Result<Self> {
+        let tokens = tokenize(input)?;
+        if tokens.is_empty() {
+            return Err(RustMqError::Protocol(
+                "SQL92 filter expression cannot be empty".into(),
+            ));
+        }
+        let mut parser = Parser { tokens, pos: 0 };
+        let root = parser.parse_or()?;
+        if parser.pos < parser.tokens.len() {
+            return Err(RustMqError::Protocol(format!(
+                "unexpected trailing token {:?} in SQL92 expression",
+                parser.tokens[parser.pos]
+            )));
+        }
+        Ok(Self { root })
+    }
+
+    /// Evaluates the expression against message properties (standard SQL92 3-valued logic;
+    /// only `TriBool::True` matches).
+    pub fn evaluate(&self, props: &BTreeMap<String, String>) -> bool {
+        eval_bool(&self.root, props) == TriBool::True
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriBool {
+    True,
+    False,
+    Unknown,
+}
+
+impl TriBool {
+    fn not(self) -> Self {
+        match self {
+            Self::True => Self::False,
+            Self::False => Self::True,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+
+    fn and(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::False, _) | (_, Self::False) => Self::False,
+            (Self::True, Self::True) => Self::True,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn or(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::True, _) | (_, Self::True) => Self::True,
+            (Self::False, Self::False) => Self::False,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum BoolExpr {
+    Literal(bool),
+    Not(Box<BoolExpr>),
+    And(Box<BoolExpr>, Box<BoolExpr>),
+    Or(Box<BoolExpr>, Box<BoolExpr>),
+    Compare {
+        left: ValueExpr,
+        op: CompOp,
+        right: ValueExpr,
+    },
+    Between {
+        expr: ValueExpr,
+        low: ValueExpr,
+        high: ValueExpr,
+        negated: bool,
+    },
+    InList {
+        expr: ValueExpr,
+        list: Vec<ValueExpr>,
+        negated: bool,
+    },
+    IsNull {
+        expr: ValueExpr,
+        negated: bool,
+    },
+    /// Bare boolean property identifier (e.g. `isVip` or `NOT isVip`).
+    BoolIdent(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum ValueExpr {
+    Ident(String),
+    Str(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Token {
+    And,
+    Or,
+    Not,
+    Between,
+    In,
+    Is,
+    Null,
+    True,
+    False,
+    LParen,
+    RParen,
+    Comma,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Ident(String),
+    Str(String),
+    Int(i64),
+    Float(f64),
+}
+
+fn tokenize(input: &str) -> Result<Vec<Token>> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    let mut tokens = Vec::new();
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        match ch {
+            '(' => {
+                tokens.push(Token::LParen);
+                i += 1;
+            }
+            ')' => {
+                tokens.push(Token::RParen);
+                i += 1;
+            }
+            ',' => {
+                tokens.push(Token::Comma);
+                i += 1;
+            }
+            '=' => {
+                tokens.push(Token::Eq);
+                i += 1;
+            }
+            '!' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    tokens.push(Token::Ne);
+                    i += 2;
+                } else {
+                    return Err(RustMqError::Protocol(format!(
+                        "unexpected '!' at position {i} in SQL92 expression"
+                    )));
+                }
+            }
+            '<' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    tokens.push(Token::Le);
+                    i += 2;
+                } else if i + 1 < chars.len() && chars[i + 1] == '>' {
+                    tokens.push(Token::Ne);
+                    i += 2;
+                } else {
+                    tokens.push(Token::Lt);
+                    i += 1;
+                }
+            }
+            '>' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    tokens.push(Token::Ge);
+                    i += 2;
+                } else {
+                    tokens.push(Token::Gt);
+                    i += 1;
+                }
+            }
+            '\'' => {
+                i += 1;
+                let mut s = String::new();
+                let mut closed = false;
+                while i < chars.len() {
+                    if chars[i] == '\'' {
+                        if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                            s.push('\'');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        s.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return Err(RustMqError::Protocol(
+                        "unterminated string literal in SQL92 expression".into(),
+                    ));
+                }
+                tokens.push(Token::Str(s));
+            }
+            '"' => {
+                i += 1;
+                let mut ident = String::new();
+                let mut closed = false;
+                while i < chars.len() {
+                    if chars[i] == '"' {
+                        if i + 1 < chars.len() && chars[i + 1] == '"' {
+                            ident.push('"');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        ident.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                if !closed || ident.is_empty() {
+                    return Err(RustMqError::Protocol(
+                        "unterminated or empty quoted identifier in SQL92 expression".into(),
+                    ));
+                }
+                tokens.push(Token::Ident(ident));
+            }
+            c if c.is_ascii_digit()
+                || ((c == '-' || c == '+')
+                    && i + 1 < chars.len()
+                    && chars[i + 1].is_ascii_digit()) =>
+            {
+                let start = i;
+                if c == '-' || c == '+' {
+                    i += 1;
+                }
+                let mut is_float = false;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i < chars.len() && chars[i] == '.' {
+                    is_float = true;
+                    i += 1;
+                    let frac_start = i;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i == frac_start {
+                        return Err(RustMqError::Protocol(
+                            "malformed float literal in SQL92 expression".into(),
+                        ));
+                    }
+                }
+                if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
+                    is_float = true;
+                    i += 1;
+                    if i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
+                        i += 1;
+                    }
+                    let exp_start = i;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i == exp_start {
+                        return Err(RustMqError::Protocol(
+                            "malformed exponent in SQL92 float literal".into(),
+                        ));
+                    }
+                }
+                let raw: String = chars[start..i].iter().collect();
+                if is_float {
+                    let v: f64 = raw.parse().map_err(|e| {
+                        RustMqError::Protocol(format!("invalid float '{raw}': {e}"))
+                    })?;
+                    tokens.push(Token::Float(v));
+                } else {
+                    let v: i64 = raw.parse().map_err(|e| {
+                        RustMqError::Protocol(format!("invalid integer '{raw}': {e}"))
+                    })?;
+                    tokens.push(Token::Int(v));
+                }
+            }
+            c if c.is_ascii_alphabetic() || c == '_' || c == '$' => {
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric()
+                        || chars[i] == '_'
+                        || chars[i] == '$'
+                        || chars[i] == '.')
+                {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().collect();
+                let tok = match word.to_ascii_uppercase().as_str() {
+                    "AND" => Token::And,
+                    "OR" => Token::Or,
+                    "NOT" => Token::Not,
+                    "BETWEEN" => Token::Between,
+                    "IN" => Token::In,
+                    "IS" => Token::Is,
+                    "NULL" => Token::Null,
+                    "TRUE" => Token::True,
+                    "FALSE" => Token::False,
+                    _ => Token::Ident(word),
+                };
+                tokens.push(tok);
+            }
+            other => {
+                return Err(RustMqError::Protocol(format!(
+                    "unexpected character '{other}' at position {i} in SQL92 expression"
+                )));
+            }
+        }
+    }
+
+    Ok(tokens)
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn next(&mut self) -> Option<Token> {
+        if self.pos < self.tokens.len() {
+            let tok = self.tokens[self.pos].clone();
+            self.pos += 1;
+            Some(tok)
+        } else {
+            None
+        }
+    }
+
+    fn parse_or(&mut self) -> Result<BoolExpr> {
+        let mut left = self.parse_and()?;
+        while matches!(self.peek(), Some(Token::Or)) {
+            self.next();
+            let right = self.parse_and()?;
+            left = BoolExpr::Or(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> Result<BoolExpr> {
+        let mut left = self.parse_not()?;
+        while matches!(self.peek(), Some(Token::And)) {
+            self.next();
+            let right = self.parse_not()?;
+            left = BoolExpr::And(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_not(&mut self) -> Result<BoolExpr> {
+        if matches!(self.peek(), Some(Token::Not)) {
+            self.next();
+            let inner = self.parse_not()?;
+            return Ok(BoolExpr::Not(Box::new(inner)));
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Result<BoolExpr> {
+        if matches!(self.peek(), Some(Token::LParen)) {
+            self.next();
+            let inner = self.parse_or()?;
+            if !matches!(self.next(), Some(Token::RParen)) {
+                return Err(RustMqError::Protocol(
+                    "missing closing ')' in SQL92 expression".into(),
+                ));
+            }
+            return Ok(inner);
+        }
+
+        let left = self.parse_value()?;
+        self.parse_predicate_tail(left)
+    }
+
+    fn parse_predicate_tail(&mut self, left: ValueExpr) -> Result<BoolExpr> {
+        match self.peek() {
+            Some(Token::Eq) => {
+                self.next();
+                let right = self.parse_value()?;
+                Ok(BoolExpr::Compare {
+                    left,
+                    op: CompOp::Eq,
+                    right,
+                })
+            }
+            Some(Token::Ne) => {
+                self.next();
+                let right = self.parse_value()?;
+                Ok(BoolExpr::Compare {
+                    left,
+                    op: CompOp::Ne,
+                    right,
+                })
+            }
+            Some(Token::Lt) => {
+                self.next();
+                let right = self.parse_value()?;
+                Ok(BoolExpr::Compare {
+                    left,
+                    op: CompOp::Lt,
+                    right,
+                })
+            }
+            Some(Token::Le) => {
+                self.next();
+                let right = self.parse_value()?;
+                Ok(BoolExpr::Compare {
+                    left,
+                    op: CompOp::Le,
+                    right,
+                })
+            }
+            Some(Token::Gt) => {
+                self.next();
+                let right = self.parse_value()?;
+                Ok(BoolExpr::Compare {
+                    left,
+                    op: CompOp::Gt,
+                    right,
+                })
+            }
+            Some(Token::Ge) => {
+                self.next();
+                let right = self.parse_value()?;
+                Ok(BoolExpr::Compare {
+                    left,
+                    op: CompOp::Ge,
+                    right,
+                })
+            }
+            Some(Token::Is) => {
+                self.next();
+                let negated = if matches!(self.peek(), Some(Token::Not)) {
+                    self.next();
+                    true
+                } else {
+                    false
+                };
+                if !matches!(self.next(), Some(Token::Null)) {
+                    return Err(RustMqError::Protocol(
+                        "expected NULL after IS [NOT] in SQL92 expression".into(),
+                    ));
+                }
+                Ok(BoolExpr::IsNull {
+                    expr: left,
+                    negated,
+                })
+            }
+            Some(Token::Between) => {
+                self.next();
+                self.parse_between(left, false)
+            }
+            Some(Token::In) => {
+                self.next();
+                self.parse_in_list(left, false)
+            }
+            Some(Token::Not) => {
+                self.next();
+                match self.next() {
+                    Some(Token::Between) => self.parse_between(left, true),
+                    Some(Token::In) => self.parse_in_list(left, true),
+                    other => Err(RustMqError::Protocol(format!(
+                        "expected BETWEEN or IN after NOT, got {other:?}"
+                    ))),
+                }
+            }
+            _ => match left {
+                ValueExpr::Bool(b) => Ok(BoolExpr::Literal(b)),
+                ValueExpr::Ident(name) => Ok(BoolExpr::BoolIdent(name)),
+                other => Err(RustMqError::Protocol(format!(
+                    "expected comparison operator after {other:?} in SQL92 expression"
+                ))),
+            },
+        }
+    }
+
+    fn parse_between(&mut self, expr: ValueExpr, negated: bool) -> Result<BoolExpr> {
+        let low = self.parse_value()?;
+        if !matches!(self.next(), Some(Token::And)) {
+            return Err(RustMqError::Protocol(
+                "expected AND in BETWEEN ... AND ... expression".into(),
+            ));
+        }
+        let high = self.parse_value()?;
+        Ok(BoolExpr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        })
+    }
+
+    fn parse_in_list(&mut self, expr: ValueExpr, negated: bool) -> Result<BoolExpr> {
+        if !matches!(self.next(), Some(Token::LParen)) {
+            return Err(RustMqError::Protocol(
+                "expected '(' after IN in SQL92 expression".into(),
+            ));
+        }
+        let mut list = Vec::new();
+        loop {
+            list.push(self.parse_value()?);
+            match self.peek() {
+                Some(Token::Comma) => {
+                    self.next();
+                }
+                Some(Token::RParen) => {
+                    self.next();
+                    break;
+                }
+                other => {
+                    return Err(RustMqError::Protocol(format!(
+                        "expected ',' or ')' in IN list, got {other:?}"
+                    )));
+                }
+            }
+        }
+        if list.is_empty() {
+            return Err(RustMqError::Protocol(
+                "IN (...) list cannot be empty in SQL92 expression".into(),
+            ));
+        }
+        Ok(BoolExpr::InList {
+            expr,
+            list,
+            negated,
+        })
+    }
+
+    fn parse_value(&mut self) -> Result<ValueExpr> {
+        match self.next() {
+            Some(Token::Ident(s)) => Ok(ValueExpr::Ident(s)),
+            Some(Token::Str(s)) => Ok(ValueExpr::Str(s)),
+            Some(Token::Int(v)) => Ok(ValueExpr::Int(v)),
+            Some(Token::Float(v)) => Ok(ValueExpr::Float(v)),
+            Some(Token::True) => Ok(ValueExpr::Bool(true)),
+            Some(Token::False) => Ok(ValueExpr::Bool(false)),
+            other => Err(RustMqError::Protocol(format!(
+                "expected value or identifier in SQL92 expression, got {other:?}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum RuntimeVal<'a> {
+    Null,
+    Prop(&'a str),
+    Str(&'a str),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+}
+
+fn eval_value<'a>(expr: &'a ValueExpr, props: &'a BTreeMap<String, String>) -> RuntimeVal<'a> {
+    match expr {
+        ValueExpr::Ident(name) => match props.get(name) {
+            Some(v) => RuntimeVal::Prop(v.as_str()),
+            None => RuntimeVal::Null,
+        },
+        ValueExpr::Str(s) => RuntimeVal::Str(s.as_str()),
+        ValueExpr::Int(v) => RuntimeVal::Int(*v),
+        ValueExpr::Float(v) => RuntimeVal::Float(*v),
+        ValueExpr::Bool(b) => RuntimeVal::Bool(*b),
+    }
+}
+
+fn eval_bool(expr: &BoolExpr, props: &BTreeMap<String, String>) -> TriBool {
+    match expr {
+        BoolExpr::Literal(b) => {
+            if *b {
+                TriBool::True
+            } else {
+                TriBool::False
+            }
+        }
+        BoolExpr::BoolIdent(name) => match props.get(name) {
+            Some(v) if v.eq_ignore_ascii_case("true") => TriBool::True,
+            Some(v) if v.eq_ignore_ascii_case("false") => TriBool::False,
+            _ => TriBool::Unknown,
+        },
+        BoolExpr::Not(inner) => eval_bool(inner, props).not(),
+        BoolExpr::And(l, r) => eval_bool(l, props).and(eval_bool(r, props)),
+        BoolExpr::Or(l, r) => eval_bool(l, props).or(eval_bool(r, props)),
+        BoolExpr::IsNull { expr, negated } => {
+            let is_null = matches!(eval_value(expr, props), RuntimeVal::Null);
+            let res = if *negated { !is_null } else { is_null };
+            if res { TriBool::True } else { TriBool::False }
+        }
+        BoolExpr::Compare { left, op, right } => {
+            let lv = eval_value(left, props);
+            let rv = eval_value(right, props);
+            compare_values(&lv, &rv, *op)
+        }
+        BoolExpr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => {
+            let v = eval_value(expr, props);
+            let lo = eval_value(low, props);
+            let hi = eval_value(high, props);
+            let ge_lo = compare_values(&v, &lo, CompOp::Ge);
+            let le_hi = compare_values(&v, &hi, CompOp::Le);
+            let within = ge_lo.and(le_hi);
+            if *negated { within.not() } else { within }
+        }
+        BoolExpr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let v = eval_value(expr, props);
+            if matches!(v, RuntimeVal::Null) {
+                return TriBool::Unknown;
+            }
+            let mut acc = TriBool::False;
+            for item in list {
+                let iv = eval_value(item, props);
+                acc = acc.or(compare_values(&v, &iv, CompOp::Eq));
+                if acc == TriBool::True {
+                    break;
+                }
+            }
+            if *negated { acc.not() } else { acc }
+        }
+    }
+}
+
+fn compare_values(left: &RuntimeVal<'_>, right: &RuntimeVal<'_>, op: CompOp) -> TriBool {
+    if matches!(left, RuntimeVal::Null) || matches!(right, RuntimeVal::Null) {
+        return TriBool::Unknown;
+    }
+
+    // Check boolean comparisons first when either side is a boolean literal.
+    if let (Some(lb), Some(rb)) = (as_bool_if_targeted(left, right), as_bool_if_targeted(right, left))
+    {
+        let matched = match op {
+            CompOp::Eq => lb == rb,
+            CompOp::Ne => lb != rb,
+            _ => return TriBool::Unknown,
+        };
+        return if matched { TriBool::True } else { TriBool::False };
+    }
+
+    // Numeric comparison when either side is an Int/Float literal (or both props parse as numbers for ordering).
+    let numeric_targeted = matches!(left, RuntimeVal::Int(_) | RuntimeVal::Float(_))
+        || matches!(right, RuntimeVal::Int(_) | RuntimeVal::Float(_));
+    if numeric_targeted {
+        let ord = match (to_int(left), to_int(right)) {
+            (Some(li), Some(ri)) => Some(li.cmp(&ri)),
+            _ => match (to_f64(left), to_f64(right)) {
+                (Some(lf), Some(rf)) => lf.partial_cmp(&rf),
+                _ => None,
+            },
+        };
+        return match ord {
+            Some(o) => apply_ordering(o, op),
+            None => TriBool::Unknown,
+        };
+    }
+
+    // String comparison
+    match (as_str(left), as_str(right)) {
+        (Some(ls), Some(rs)) => apply_ordering(ls.cmp(rs), op),
+        _ => TriBool::Unknown,
+    }
+}
+
+fn as_bool_if_targeted(val: &RuntimeVal<'_>, other: &RuntimeVal<'_>) -> Option<bool> {
+    if !matches!(val, RuntimeVal::Bool(_)) && !matches!(other, RuntimeVal::Bool(_)) {
+        return None;
+    }
+    match val {
+        RuntimeVal::Bool(b) => Some(*b),
+        RuntimeVal::Prop(s) | RuntimeVal::Str(s) => {
+            if s.eq_ignore_ascii_case("true") {
+                Some(true)
+            } else if s.eq_ignore_ascii_case("false") {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn to_int(val: &RuntimeVal<'_>) -> Option<i64> {
+    match val {
+        RuntimeVal::Int(i) => Some(*i),
+        RuntimeVal::Prop(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn to_f64(val: &RuntimeVal<'_>) -> Option<f64> {
+    match val {
+        RuntimeVal::Int(i) => Some(*i as f64),
+        RuntimeVal::Float(f) => Some(*f),
+        RuntimeVal::Prop(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn as_str<'a>(val: &'a RuntimeVal<'a>) -> Option<&'a str> {
+    match val {
+        RuntimeVal::Prop(s) | RuntimeVal::Str(s) => Some(s),
+        _ => None,
+    }
+}
+
+fn apply_ordering(ord: Ordering, op: CompOp) -> TriBool {
+    let matched = match op {
+        CompOp::Eq => ord == Ordering::Equal,
+        CompOp::Ne => ord != Ordering::Equal,
+        CompOp::Lt => ord == Ordering::Less,
+        CompOp::Le => ord != Ordering::Greater,
+        CompOp::Gt => ord == Ordering::Greater,
+        CompOp::Ge => ord != Ordering::Less,
+    };
+    if matched {
+        TriBool::True
+    } else {
+        TriBool::False
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{Sql92Expr, match_tag_expression};
+
+    fn sample_props() -> BTreeMap<String, String> {
+        let mut p = BTreeMap::new();
+        p.insert("TAGS".into(), "OrderCreated".into());
+        p.insert("region".into(), "us-east".into());
+        p.insert("amount".into(), "150".into());
+        p.insert("score".into(), "98.5".into());
+        p.insert("vip".into(), "true".into());
+        p
+    }
+
+    #[test]
+    fn tag_filter_matching() {
+        assert!(match_tag_expression("*", Some("A")));
+        assert!(match_tag_expression("*", None));
+        assert!(match_tag_expression("TagA || TagB", Some("TagB")));
+        assert!(!match_tag_expression("TagA || TagB", Some("TagC")));
+        assert!(!match_tag_expression("TagA", None));
+    }
+
+    #[test]
+    fn sql92_complex_expressions_evaluate_correctly() {
+        let props = sample_props();
+
+        let e1 = Sql92Expr::parse(
+            "(region IN ('us-east', 'eu-west') AND amount BETWEEN 100 AND 200) AND score >= 98.5",
+        )
+        .unwrap();
+        assert!(e1.evaluate(&props));
+
+        let e2 = Sql92Expr::parse("NOT (amount < 100 OR region <> 'us-east') AND vip = TRUE")
+            .unwrap();
+        assert!(e2.evaluate(&props));
+
+        let e3 = Sql92Expr::parse("missing_prop IS NULL AND region IS NOT NULL").unwrap();
+        assert!(e3.evaluate(&props));
+
+        let e4 = Sql92Expr::parse("amount NOT BETWEEN 10 AND 50 AND region NOT IN ('ap', 'cn')")
+            .unwrap();
+        assert!(e4.evaluate(&props));
+
+        let e5 = Sql92Expr::parse("amount != 150 OR score < 90").unwrap();
+        assert!(!e5.evaluate(&props));
+
+        // Three-valued logic: NULL comparison is UNKNOWN, NOT UNKNOWN is UNKNOWN -> false
+        let e6 = Sql92Expr::parse("NOT (missing_prop = 1)").unwrap();
+        assert!(!e6.evaluate(&props));
+        let e7 = Sql92Expr::parse("missing_prop = 1 OR amount = 150").unwrap();
+        assert!(e7.evaluate(&props));
+    }
+
+    #[test]
+    fn sql92_rejects_malformed_syntax_fail_fast() {
+        assert!(Sql92Expr::parse("").is_err());
+        assert!(Sql92Expr::parse("(a = 1").is_err());
+        assert!(Sql92Expr::parse("a = 'unterminated").is_err());
+        assert!(Sql92Expr::parse("a IN ()").is_err());
+        assert!(Sql92Expr::parse("a BETWEEN 1 OR 2").is_err());
+        assert!(Sql92Expr::parse("a = 1 GARBAGE").is_err());
+        assert!(Sql92Expr::parse("a IS 123").is_err());
+    }
+}

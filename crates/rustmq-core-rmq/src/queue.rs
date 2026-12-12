@@ -1,0 +1,525 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use rustmq_common::now_millis;
+use serde_json::Value as JsonValue;
+
+use crate::types::{
+    BasicProperties, FieldTable, FieldValue, OverflowBehavior, PolicyMeta, QueueMeta,
+};
+
+#[derive(Debug, Clone)]
+pub struct InMemoryPayload {
+    pub properties: BasicProperties,
+    pub body: Bytes,
+}
+
+/// Either an on-disk `SegmentLog` reference (no payload pinned in RAM) or an in-memory payload.
+#[derive(Debug, Clone)]
+pub enum MessageStorage {
+    Disk {
+        log_offset: u64,
+        log_bytes: u32,
+        body_len: usize,
+    },
+    Memory(Arc<InMemoryPayload>),
+}
+
+impl MessageStorage {
+    pub fn body_len(&self) -> usize {
+        match self {
+            Self::Disk { body_len, .. } => *body_len,
+            Self::Memory(m) => m.body.len(),
+        }
+    }
+
+    pub fn is_disk(&self) -> bool {
+        matches!(self, Self::Disk { .. })
+    }
+}
+
+/// An item residing inside a queue (or held unacked on a channel).
+#[derive(Debug, Clone)]
+pub struct QueueItem {
+    pub msg_id: u64,
+    pub exchange: String,
+    pub routing_key: String,
+    pub priority: u8,
+    pub redelivered: bool,
+    pub delivery_count: u64,
+    pub origin_connection_id: Option<u64>,
+    pub enqueue_ts_ms: u64,
+    pub expire_at_ms: Option<u64>,
+    pub persisted_in_kv: bool,
+    pub storage: MessageStorage,
+}
+
+/// Active consumer registered on a queue.
+#[derive(Debug, Clone)]
+pub struct ConsumerEntry {
+    pub consumer_tag: String,
+    pub connection_id: u64,
+    pub channel_id: u16,
+    pub no_local: bool,
+    pub no_ack: bool,
+    pub exclusive: bool,
+    pub priority: i32,
+    pub prefetch_count: u16,
+    pub prefetch_size: u32,
+    pub arguments: FieldTable,
+    /// Independent non-destructive read cursor for `QueueType::Stream` consumers.
+    pub stream_offset: Option<u64>,
+}
+
+/// Effective queue policy/argument parameters merged from queue arguments and matching policies.
+#[derive(Debug, Clone, Default)]
+pub struct EffectiveQueueLimits {
+    pub max_priority: u8,
+    pub message_ttl_ms: Option<u64>,
+    pub expires_ms: Option<u64>,
+    pub max_length: Option<usize>,
+    pub max_length_bytes: Option<usize>,
+    pub delivery_limit: Option<u64>,
+    pub single_active_consumer: bool,
+    pub overflow: OverflowBehavior,
+    pub dlx: Option<String>,
+    pub dlx_routing_key: Option<String>,
+}
+
+impl EffectiveQueueLimits {
+    pub fn compute(meta: &QueueMeta, policy: Option<&PolicyMeta>) -> Self {
+        let arg_u64 = |k: &str| meta.arguments.get(k).and_then(FieldValue::as_u64);
+        let arg_str = |k: &str| meta.arguments.get(k).and_then(FieldValue::as_str);
+
+        let pol_u64 = |k: &str| {
+            policy
+                .and_then(|p| p.definition.get(k))
+                .and_then(JsonValue::as_u64)
+        };
+        let pol_str = |k: &str| {
+            policy
+                .and_then(|p| p.definition.get(k))
+                .and_then(JsonValue::as_str)
+        };
+
+        let max_priority = arg_u64("x-max-priority")
+            .or_else(|| pol_u64("max-priority"))
+            .unwrap_or(0)
+            .min(255) as u8;
+
+        // Per RabbitMQ spec: when both queue arg and policy specify numeric limit, the smaller wins.
+        let min_opt = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        };
+
+        let message_ttl_ms = min_opt(arg_u64("x-message-ttl"), pol_u64("message-ttl"));
+        let expires_ms = min_opt(arg_u64("x-expires"), pol_u64("expires"));
+        let max_length = min_opt(arg_u64("x-max-length"), pol_u64("max-length"))
+            .map(|v| usize::try_from(v).unwrap_or(usize::MAX));
+        let max_length_bytes =
+            min_opt(arg_u64("x-max-length-bytes"), pol_u64("max-length-bytes"))
+                .map(|v| usize::try_from(v).unwrap_or(usize::MAX));
+        let delivery_limit = min_opt(arg_u64("x-delivery-limit"), pol_u64("delivery-limit"));
+        let single_active_consumer = meta
+            .arguments
+            .get("x-single-active-consumer")
+            .and_then(FieldValue::as_bool)
+            .unwrap_or(false);
+
+        let overflow = arg_str("x-overflow")
+            .or_else(|| pol_str("overflow"))
+            .and_then(OverflowBehavior::parse)
+            .unwrap_or(OverflowBehavior::DropHead);
+
+        let dlx = arg_str("x-dead-letter-exchange")
+            .or_else(|| pol_str("dead-letter-exchange"))
+            .map(ToOwned::to_owned);
+
+        let dlx_routing_key = arg_str("x-dead-letter-routing-key")
+            .or_else(|| pol_str("dead-letter-routing-key"))
+            .map(ToOwned::to_owned);
+
+        Self {
+            max_priority,
+            message_ttl_ms,
+            expires_ms,
+            max_length,
+            max_length_bytes,
+            delivery_limit,
+            single_active_consumer,
+            overflow,
+            dlx,
+            dlx_routing_key,
+        }
+    }
+}
+
+/// Priority-aware FIFO message buffer for a queue.
+///
+/// Uses a single `VecDeque` when `max_priority == 0`, and priority-bucketed `BTreeMap`
+/// when `max_priority > 0` so high-priority messages are dispatched first in O(1)/O(log P).
+#[derive(Debug, Default)]
+pub struct PriorityMessageStore {
+    fifo: VecDeque<QueueItem>,
+    buckets: BTreeMap<u8, VecDeque<QueueItem>>,
+    len: usize,
+    total_bytes: usize,
+}
+
+impl PriorityMessageStore {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn push_back(&mut self, item: QueueItem, max_priority: u8) {
+        self.len += 1;
+        self.total_bytes += item.storage.body_len();
+        if max_priority == 0 {
+            self.fifo.push_back(item);
+        } else {
+            let prio = item.priority.min(max_priority);
+            self.buckets.entry(prio).or_default().push_back(item);
+        }
+    }
+
+    pub fn push_front(&mut self, item: QueueItem, max_priority: u8) {
+        self.len += 1;
+        self.total_bytes += item.storage.body_len();
+        if max_priority == 0 {
+            self.fifo.push_front(item);
+        } else {
+            let prio = item.priority.min(max_priority);
+            self.buckets.entry(prio).or_default().push_front(item);
+        }
+    }
+
+    /// Pop highest-priority (and oldest within that priority) message.
+    pub fn pop_front(&mut self) -> Option<QueueItem> {
+        if self.len == 0 {
+            return None;
+        }
+        if let Some(item) = self.fifo.pop_front() {
+            self.len -= 1;
+            self.total_bytes = self.total_bytes.saturating_sub(item.storage.body_len());
+            return Some(item);
+        }
+        let highest_prio = *self.buckets.keys().next_back()?;
+        let item = self.buckets.get_mut(&highest_prio)?.pop_front()?;
+        if self
+            .buckets
+            .get(&highest_prio)
+            .is_some_and(VecDeque::is_empty)
+        {
+            self.buckets.remove(&highest_prio);
+        }
+        self.len -= 1;
+        self.total_bytes = self.total_bytes.saturating_sub(item.storage.body_len());
+        Some(item)
+    }
+
+    /// Pop the globally oldest message by `msg_id` (used for `x-overflow = drop-head`).
+    pub fn pop_oldest(&mut self) -> Option<QueueItem> {
+        if self.len == 0 {
+            return None;
+        }
+        if !self.fifo.is_empty() {
+            return self.pop_front();
+        }
+        // Find bucket whose front item has the smallest msg_id (oldest).
+        let oldest_prio = self
+            .buckets
+            .iter()
+            .filter_map(|(&p, q)| q.front().map(|it| (it.msg_id, p)))
+            .min_by_key(|&(id, _)| id)
+            .map(|(_, p)| p)?;
+        let item = self.buckets.get_mut(&oldest_prio)?.pop_front()?;
+        if self
+            .buckets
+            .get(&oldest_prio)
+            .is_some_and(VecDeque::is_empty)
+        {
+            self.buckets.remove(&oldest_prio);
+        }
+        self.len -= 1;
+        self.total_bytes = self.total_bytes.saturating_sub(item.storage.body_len());
+        Some(item)
+    }
+
+    /// Drain all messages whose `expire_at_ms <= now_ms`.
+    pub fn drain_expired(&mut self, now_ms: u64) -> Vec<QueueItem> {
+        let mut expired = Vec::new();
+        if !self.fifo.is_empty() {
+            let mut kept = VecDeque::with_capacity(self.fifo.len());
+            while let Some(item) = self.fifo.pop_front() {
+                if item.expire_at_ms.is_some_and(|exp| exp <= now_ms) {
+                    self.len -= 1;
+                    self.total_bytes = self.total_bytes.saturating_sub(item.storage.body_len());
+                    expired.push(item);
+                } else {
+                    kept.push_back(item);
+                }
+            }
+            self.fifo = kept;
+        }
+        if !self.buckets.is_empty() {
+            let mut empty_keys = Vec::new();
+            for (&prio, q) in &mut self.buckets {
+                let mut kept = VecDeque::with_capacity(q.len());
+                while let Some(item) = q.pop_front() {
+                    if item.expire_at_ms.is_some_and(|exp| exp <= now_ms) {
+                        self.len -= 1;
+                        self.total_bytes =
+                            self.total_bytes.saturating_sub(item.storage.body_len());
+                        expired.push(item);
+                    } else {
+                        kept.push_back(item);
+                    }
+                }
+                *q = kept;
+                if q.is_empty() {
+                    empty_keys.push(prio);
+                }
+            }
+            for k in empty_keys {
+                self.buckets.remove(&k);
+            }
+        }
+        expired
+    }
+
+    pub fn drain_all(&mut self) -> Vec<QueueItem> {
+        let mut all = Vec::with_capacity(self.len);
+        while let Some(item) = self.pop_front() {
+            all.push(item);
+        }
+        all
+    }
+
+    /// Returns the minimum on-disk `SegmentLog` offset referenced by ready items in this store.
+    pub fn min_disk_offset(&self) -> Option<u64> {
+        let mut min_off: Option<u64> = None;
+        for item in &self.fifo {
+            if let MessageStorage::Disk { log_offset, .. } = item.storage {
+                min_off = Some(min_off.map_or(log_offset, |m| m.min(log_offset)));
+            }
+        }
+        for q in self.buckets.values() {
+            for item in q {
+                if let MessageStorage::Disk { log_offset, .. } = item.storage {
+                    min_off = Some(min_off.map_or(log_offset, |m| m.min(log_offset)));
+                }
+            }
+        }
+        min_off
+    }
+
+    /// Pop the first item in priority-FIFO order matching `pred` (used when `no_local` consumers
+    /// must skip messages published on their own connection without blocking messages from peers).
+    pub fn pop_first_matching<F>(&mut self, mut pred: F) -> Option<QueueItem>
+    where
+        F: FnMut(&QueueItem) -> bool,
+    {
+        if self.len == 0 {
+            return None;
+        }
+        if !self.fifo.is_empty() {
+            let pos = self.fifo.iter().position(&mut pred)?;
+            let item = self.fifo.remove(pos)?;
+            self.len -= 1;
+            self.total_bytes = self.total_bytes.saturating_sub(item.storage.body_len());
+            return Some(item);
+        }
+
+        let mut matched_key: Option<(u8, usize)> = None;
+        for (&prio, q) in self.buckets.iter().rev() {
+            if let Some(pos) = q.iter().position(&mut pred) {
+                matched_key = Some((prio, pos));
+                break;
+            }
+        }
+        let (prio, pos) = matched_key?;
+        let item = self.buckets.get_mut(&prio)?.remove(pos)?;
+        if self.buckets.get(&prio).is_some_and(VecDeque::is_empty) {
+            self.buckets.remove(&prio);
+        }
+        self.len -= 1;
+        self.total_bytes = self.total_bytes.saturating_sub(item.storage.body_len());
+        Some(item)
+    }
+}
+
+/// Live runtime state of a RabbitMQ queue.
+#[derive(Debug)]
+pub struct QueueRuntime {
+    pub meta: QueueMeta,
+    pub store: PriorityMessageStore,
+    pub unacked_count: usize,
+    pub consumers: Vec<ConsumerEntry>,
+    pub next_consumer_idx: usize,
+    pub had_consumers: bool,
+    pub exclusive_consumer: Option<(u64, u16, String)>,
+    /// Currently active consumer `(conn_id, channel_id, consumer_tag)` when `x-single-active-consumer = true`.
+    pub active_consumer: Option<(u64, u16, String)>,
+    pub last_activity_ms: u64,
+    pub messages_published: u64,
+    pub messages_delivered: u64,
+    pub messages_acked: u64,
+    pub messages_redelivered: u64,
+    pub messages_get: u64,
+}
+
+impl QueueRuntime {
+    pub fn new(meta: QueueMeta) -> Self {
+        Self {
+            meta,
+            store: PriorityMessageStore::default(),
+            unacked_count: 0,
+            consumers: Vec::new(),
+            next_consumer_idx: 0,
+            had_consumers: false,
+            exclusive_consumer: None,
+            active_consumer: None,
+            last_activity_ms: now_millis(),
+            messages_published: 0,
+            messages_delivered: 0,
+            messages_acked: 0,
+            messages_redelivered: 0,
+            messages_get: 0,
+        }
+    }
+
+    pub fn touch(&mut self) {
+        self.last_activity_ms = now_millis();
+    }
+}
+
+/// Prepare properties for dead-lettering according to RabbitMQ DLX specification.
+///
+/// Returns `None` if an infinite automatic dead-letter cycle is detected (message should be dropped).
+pub fn prepare_dead_letter_properties(
+    props: &BasicProperties,
+    source_queue: &str,
+    original_exchange: &str,
+    original_routing_key: &str,
+    reason: &str,
+    now_ms: u64,
+) -> Option<BasicProperties> {
+    let mut new_props = props.clone();
+    let original_expiration = new_props.expiration.take();
+
+    let headers = new_props.headers.get_or_insert_with(FieldTable::new);
+
+    let mut existing_deaths: Vec<FieldValue> = match headers.get("x-death") {
+        Some(FieldValue::FieldArray(arr)) => arr.clone(),
+        _ => Vec::new(),
+    };
+
+    // Infinite dead-letter loop detection (matches RabbitMQ spec):
+    // If all deaths since the previous death in `source_queue` (including the current one)
+    // were automatic (`expired`, `maxlen`, or `delivery_limit`), drop the message to prevent an infinite cycle.
+    let is_auto = matches!(reason, "expired" | "maxlen" | "delivery_limit");
+    if is_auto {
+        let mut all_auto_so_far = true;
+        for entry in &existing_deaths {
+            if let FieldValue::FieldTable(tbl) = entry {
+                let prev_q = tbl.get("queue").and_then(FieldValue::as_str);
+                let prev_r = tbl.get("reason").and_then(FieldValue::as_str);
+                if prev_q == Some(source_queue) && all_auto_so_far {
+                    return None;
+                }
+                if !matches!(prev_r, Some("expired" | "maxlen" | "delivery_limit")) {
+                    all_auto_so_far = false;
+                }
+            }
+        }
+    }
+
+    // Check whether an entry with same (queue, reason, exchange) already exists.
+    let mut prev_count: i64 = 0;
+    let mut match_idx: Option<usize> = None;
+    for (idx, entry) in existing_deaths.iter().enumerate() {
+        if let FieldValue::FieldTable(tbl) = entry {
+            let q = tbl.get("queue").and_then(FieldValue::as_str);
+            let r = tbl.get("reason").and_then(FieldValue::as_str);
+            let ex = tbl.get("exchange").and_then(FieldValue::as_str);
+            if q == Some(source_queue) && r == Some(reason) && ex == Some(original_exchange) {
+                prev_count = tbl.get("count").and_then(FieldValue::as_i64).unwrap_or(1);
+                match_idx = Some(idx);
+                break;
+            }
+        }
+    }
+
+    if let Some(idx) = match_idx {
+        existing_deaths.remove(idx);
+    }
+
+    let mut routing_keys = vec![FieldValue::LongString(original_routing_key.to_owned())];
+    if let Some(FieldValue::FieldArray(cc)) = headers.get("CC") {
+        for k in cc {
+            if let Some(s) = k.as_str() {
+                routing_keys.push(FieldValue::LongString(s.to_owned()));
+            }
+        }
+    }
+
+    let mut death_entry = FieldTable::new();
+    death_entry.insert("count".into(), FieldValue::LongLongInt(prev_count + 1));
+    death_entry.insert(
+        "exchange".into(),
+        FieldValue::LongString(original_exchange.to_owned()),
+    );
+    death_entry.insert(
+        "queue".into(),
+        FieldValue::LongString(source_queue.to_owned()),
+    );
+    death_entry.insert("reason".into(), FieldValue::LongString(reason.to_owned()));
+    death_entry.insert(
+        "routing-keys".into(),
+        FieldValue::FieldArray(routing_keys),
+    );
+    death_entry.insert("time".into(), FieldValue::Timestamp(now_ms / 1000));
+    if let Some(exp) = original_expiration {
+        death_entry.insert("original-expiration".into(), FieldValue::LongString(exp));
+    }
+
+    existing_deaths.insert(0, FieldValue::FieldTable(death_entry));
+    headers.insert("x-death".into(), FieldValue::FieldArray(existing_deaths));
+
+    headers
+        .entry("x-first-death-exchange".into())
+        .or_insert_with(|| FieldValue::LongString(original_exchange.to_owned()));
+    headers
+        .entry("x-first-death-queue".into())
+        .or_insert_with(|| FieldValue::LongString(source_queue.to_owned()));
+    headers
+        .entry("x-first-death-reason".into())
+        .or_insert_with(|| FieldValue::LongString(reason.to_owned()));
+
+    headers.insert(
+        "x-last-death-exchange".into(),
+        FieldValue::LongString(original_exchange.to_owned()),
+    );
+    headers.insert(
+        "x-last-death-queue".into(),
+        FieldValue::LongString(source_queue.to_owned()),
+    );
+    headers.insert(
+        "x-last-death-reason".into(),
+        FieldValue::LongString(reason.to_owned()),
+    );
+
+    Some(new_props)
+}

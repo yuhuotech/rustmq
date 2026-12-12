@@ -1,0 +1,1774 @@
+//! MQTT 3.1 / 3.1.1 / 5.0 TCP server backed directly by `RabbitMqBroker` (RabbitMQ MQTT semantics).
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use dashmap::DashMap;
+use rustmq_common::{Result, RustMqError};
+use rustmq_core_rmq::{
+    BasicProperties, ChannelEvent, ConnectionRegistration, ConsumeOptions, DeliveredMessage,
+    FieldTable, FieldValue, PublishRequest, QueueDeclareOptions, RabbitMqBroker,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+use crate::codec::{
+    ConnAckPacket, ConnectDecodeError, ConnectPacket, DisconnectPacket, LastWill, MqttPacket,
+    MqttProperties, ProtocolVersion, PubAckLike, PublishPacket, QoS, SUBACK_FAILURE, SubAckPacket,
+    SubscribePacket, UnsubAckPacket, UnsubscribePacket, connack_v3, encode_packet_to_bytes,
+    reason_v5, try_decode_connect, try_decode_packet,
+};
+use crate::topic::{
+    amqp_routing_key_to_mqtt_topic, is_valid_topic_filter, is_valid_topic_name,
+    mqtt_filter_to_amqp_binding_key, mqtt_topic_matches, mqtt_topic_to_amqp_routing_key,
+};
+
+/// Built-in RabbitMQ topic exchange used by the MQTT protocol adapter.
+pub const MQTT_EXCHANGE: &str = "amq.topic";
+
+const CHANNEL_ID: u16 = 1;
+const QOS0_CONSUMER_TAG: &str = "mqtt-qos0";
+const QOS1_CONSUMER_TAG: &str = "mqtt-qos1";
+const CONNECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+const HDR_MQTT_QOS: &str = "x-mqtt-qos";
+const HDR_MQTT_TOPIC: &str = "x-mqtt-topic";
+const HDR_MQTT_ORIGIN_CONN: &str = "x-mqtt-origin-conn";
+const HDR_MQTT_RETAIN: &str = "x-mqtt-retain";
+const HDR_MQTT_PAYLOAD_FORMAT: &str = "x-mqtt-payload-format";
+const HDR_MQTT_CORRELATION_DATA: &str = "x-mqtt-correlation-data";
+const HDR_MQTT_USER_PROPS: &str = "x-mqtt-user-properties";
+
+/// A retained MQTT message stored per `(vhost, mqtt_topic)`.
+#[derive(Debug, Clone)]
+pub struct RetainedMessage {
+    pub topic: String,
+    pub payload: Bytes,
+    pub qos: QoS,
+    pub properties: MqttProperties,
+}
+
+#[derive(Debug, Clone)]
+struct SubscriptionEntry {
+    qos: QoS,
+    no_local: bool,
+    retain_as_published: bool,
+    subscription_id: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingInboundQos2 {
+    topic: String,
+    payload: Bytes,
+    retain: bool,
+    properties: MqttProperties,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum OutboundQos2State {
+    /// `PUBLISH(qos=2)` sent, awaiting client's `PUBREC`.
+    AwaitPubRec { delivery_tag: Option<u64> },
+    /// `PUBREL` sent after `PUBREC`, awaiting client's `PUBCOMP`.
+    AwaitPubComp { delivery_tag: Option<u64> },
+}
+
+#[derive(Debug, Clone, Default)]
+struct PersistentSession {
+    subscriptions: HashMap<String, SubscriptionEntry>,
+    inbound_qos2: HashMap<u16, PendingInboundQos2>,
+}
+
+struct ActiveClientEntry {
+    token: u64,
+    kick_tx: watch::Sender<bool>,
+}
+
+/// Shared broker-scoped MQTT runtime state (retained messages, persistent sessions, active clients).
+#[derive(Default)]
+pub struct MqttServerState {
+    /// Keyed by `(vhost, mqtt_topic)`.
+    retained: DashMap<(String, String), RetainedMessage>,
+    /// Keyed by `(vhost, client_id)` for persistent (`clean_session = false`) sessions.
+    sessions: DashMap<(String, String), PersistentSession>,
+    /// Keyed by `(vhost, client_id)` for duplicate-client takeover coordination.
+    active_clients: DashMap<(String, String), ActiveClientEntry>,
+    next_session_token: AtomicU64,
+}
+
+impl MqttServerState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Look up a retained message for `(vhost, topic)`.
+    pub fn get_retained(&self, vhost: &str, topic: &str) -> Option<RetainedMessage> {
+        self.retained
+            .get(&(vhost.to_owned(), topic.to_owned()))
+            .map(|entry| entry.value().clone())
+    }
+
+    /// Count retained messages currently stored in `vhost`.
+    pub fn retained_count(&self, vhost: &str) -> usize {
+        self.retained
+            .iter()
+            .filter(|entry| entry.key().0 == vhost)
+            .count()
+    }
+
+    fn set_retained(&self, vhost: &str, msg: RetainedMessage) {
+        let key = (vhost.to_owned(), msg.topic.clone());
+        if msg.payload.is_empty() {
+            self.retained.remove(&key);
+        } else {
+            self.retained.insert(key, msg);
+        }
+    }
+
+    fn matching_retained(&self, vhost: &str, filter: &str) -> Vec<RetainedMessage> {
+        let mut out = Vec::new();
+        for entry in self.retained.iter() {
+            let (entry_vhost, entry_topic) = entry.key();
+            if entry_vhost == vhost && mqtt_topic_matches(filter, entry_topic) {
+                out.push(entry.value().clone());
+            }
+        }
+        out.sort_by(|a, b| a.topic.cmp(&b.topic));
+        out
+    }
+
+    fn register_active_client(
+        &self,
+        vhost: &str,
+        client_id: &str,
+    ) -> (u64, watch::Receiver<bool>) {
+        let token = self.next_session_token.fetch_add(1, Ordering::Relaxed) + 1;
+        let (kick_tx, kick_rx) = watch::channel(false);
+        let key = (vhost.to_owned(), client_id.to_owned());
+        if let Some(prev) = self
+            .active_clients
+            .insert(key, ActiveClientEntry { token, kick_tx })
+        {
+            let _ = prev.kick_tx.send(true);
+        }
+        (token, kick_rx)
+    }
+
+    /// Remove our active entry only if no newer connection replaced it.
+    /// Returns `true` if this connection was still the active owner of `(vhost, client_id)`.
+    fn unregister_active_client(&self, vhost: &str, client_id: &str, token: u64) -> bool {
+        let key = (vhost.to_owned(), client_id.to_owned());
+        self.active_clients
+            .remove_if(&key, |_, entry| entry.token == token)
+            .is_some()
+    }
+}
+
+/// Parse RabbitMQ MQTT plugin credentials: `"vhost:username"` or plain `"username"` (uses `default_vhost`).
+pub fn parse_mqtt_credentials(
+    raw_username: Option<&str>,
+    default_vhost: &str,
+) -> Option<(String, String)> {
+    let raw = raw_username?;
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some((vhost, user)) = raw.split_once(':') {
+        if vhost.is_empty() || user.is_empty() {
+            return None;
+        }
+        return Some((vhost.to_owned(), user.to_owned()));
+    }
+    Some((default_vhost.to_owned(), raw.to_owned()))
+}
+
+/// Compute the RabbitMQ MQTT session queue name (`mqtt-subscription-{client_id}qos{0|1}`).
+pub fn mqtt_queue_name(client_id: &str, qos_tier: u8) -> String {
+    format!("mqtt-subscription-{client_id}qos{qos_tier}")
+}
+
+/// Start the MQTT 3.1.1 & MQTT 5.0 TCP server (default port `1883`) until `shutdown` signals `true`.
+pub async fn start_mqtt_server(
+    listener: TcpListener,
+    broker: Arc<RabbitMqBroker>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let state = Arc::new(MqttServerState::new());
+    start_mqtt_server_with_state(listener, broker, state, shutdown).await
+}
+
+/// Start the MQTT TCP server with a caller-provided `MqttServerState`.
+pub async fn start_mqtt_server_with_state(
+    listener: TcpListener,
+    broker: Arc<RabbitMqBroker>,
+    state: Arc<MqttServerState>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let local_addr = listener.local_addr()?;
+    info!(addr = %local_addr, "MQTT 3.1.1 / 5.0 TCP listener started");
+    let mut conns = tokio::task::JoinSet::new();
+
+    loop {
+        while conns.try_join_next().is_some() {}
+        tokio::select! {
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, peer_addr)) => {
+                        let _ = stream.set_nodelay(true);
+                        let broker_ref = Arc::clone(&broker);
+                        let state_ref = Arc::clone(&state);
+                        let conn_shutdown = shutdown.clone();
+                        conns.spawn(async move {
+                            if let Err(e) = handle_mqtt_stream(
+                                stream,
+                                peer_addr,
+                                broker_ref,
+                                state_ref,
+                                conn_shutdown,
+                            ).await {
+                                debug!(peer = %peer_addr, error = %e, "MQTT connection ended");
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "MQTT accept failed");
+                    }
+                }
+            }
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    info!(addr = %local_addr, "MQTT listener shutting down");
+                    break;
+                }
+            }
+        }
+    }
+
+    let drain = async { while conns.join_next().await.is_some() {} };
+    if tokio::time::timeout(Duration::from_millis(500), drain)
+        .await
+        .is_err()
+    {
+        conns.abort_all();
+        while conns.join_next().await.is_some() {}
+    }
+
+    Ok(())
+}
+
+/// Handle a single MQTT stream (TCP or TLS) end-to-end.
+pub async fn handle_mqtt_stream<S>(
+    mut stream: S,
+    peer_addr: SocketAddr,
+    broker: Arc<RabbitMqBroker>,
+    state: Arc<MqttServerState>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let mut read_buf = BytesMut::with_capacity(4096);
+
+    // 1. Read and decode the initial CONNECT packet with handshake timeout.
+    let connect = match read_connect_handshake(&mut stream, &mut read_buf, &mut shutdown).await? {
+        HandshakeOutcome::Connected(pkt) => pkt,
+        HandshakeOutcome::UnsupportedProtocol { name, level } => {
+            let (resp_ver, code) = if name == "MQTT" && level >= 5 {
+                (ProtocolVersion::V5, reason_v5::UNSUPPORTED_PROTOCOL_VERSION)
+            } else {
+                (
+                    ProtocolVersion::V311,
+                    connack_v3::UNACCEPTABLE_PROTOCOL_VERSION,
+                )
+            };
+            let _ = send_connack(&mut stream, resp_ver, false, code, MqttProperties::default()).await;
+            return Ok(());
+        }
+        HandshakeOutcome::Closed => return Ok(()),
+    };
+
+    let version = connect.version;
+
+    // 2. Validate Client Identifier (assign one when empty if allowed).
+    let (client_id, assigned_client_id) = if connect.client_id.is_empty() {
+        if !version.is_v5() && !connect.clean_session {
+            let _ = send_connack(
+                &mut stream,
+                version,
+                false,
+                connack_v3::IDENTIFIER_REJECTED,
+                MqttProperties::default(),
+            )
+            .await;
+            return Ok(());
+        }
+        let generated = format!("mqtt-client-{}", Uuid::new_v4().simple());
+        (generated.clone(), Some(generated))
+    } else {
+        (connect.client_id.clone(), None)
+    };
+
+    // Validate Will topic if provided.
+    if let Some(ref will) = connect.will
+        && !is_valid_topic_name(&will.topic)
+    {
+        let code = if version.is_v5() {
+            reason_v5::TOPIC_NAME_INVALID
+        } else {
+            connack_v3::NOT_AUTHORIZED
+        };
+        let _ = send_connack(&mut stream, version, false, code, MqttProperties::default()).await;
+        return Ok(());
+    }
+
+    // 3. Authenticate via RabbitMqBroker (supports "username" and "vhost:username").
+    let default_vhost = broker.config().default_vhost.as_str();
+    let Some((vhost, raw_user)) =
+        parse_mqtt_credentials(connect.username.as_deref(), default_vhost)
+    else {
+        let code = if version.is_v5() {
+            reason_v5::BAD_USER_NAME_OR_PASSWORD
+        } else {
+            connack_v3::BAD_USERNAME_OR_PASSWORD
+        };
+        let _ = send_connack(&mut stream, version, false, code, MqttProperties::default()).await;
+        return Ok(());
+    };
+
+    let password_str = match connect.password.as_deref() {
+        Some(raw) => match std::str::from_utf8(raw) {
+            Ok(s) => s,
+            Err(_) => {
+                let code = if version.is_v5() {
+                    reason_v5::BAD_USER_NAME_OR_PASSWORD
+                } else {
+                    connack_v3::BAD_USERNAME_OR_PASSWORD
+                };
+                let _ = send_connack(&mut stream, version, false, code, MqttProperties::default())
+                    .await;
+                return Ok(());
+            }
+        },
+        None => "",
+    };
+
+    let Some(user_meta) = broker.authenticate(&raw_user, password_str) else {
+        let code = if version.is_v5() {
+            reason_v5::BAD_USER_NAME_OR_PASSWORD
+        } else {
+            connack_v3::BAD_USERNAME_OR_PASSWORD
+        };
+        let _ = send_connack(&mut stream, version, false, code, MqttProperties::default()).await;
+        return Ok(());
+    };
+
+    let username = user_meta.name;
+    if broker.user_has_vhost_access(&username, &vhost).is_err() {
+        let code = if version.is_v5() {
+            reason_v5::NOT_AUTHORIZED
+        } else {
+            connack_v3::NOT_AUTHORIZED
+        };
+        let _ = send_connack(&mut stream, version, false, code, MqttProperties::default()).await;
+        return Ok(());
+    }
+
+    // 4. Register active client (triggers takeover kick if same client_id is already connected).
+    let (session_token, mut kick_rx) = state.register_active_client(&vhost, &client_id);
+
+    // Register connection & channel 1 inside RabbitMqBroker.
+    let mut client_props = FieldTable::new();
+    client_props.insert(
+        "protocol".into(),
+        FieldValue::LongString(version.label().into()),
+    );
+    client_props.insert(
+        "client_id".into(),
+        FieldValue::LongString(client_id.clone()),
+    );
+    let conn_id = broker.register_connection(ConnectionRegistration {
+        vhost: vhost.clone(),
+        user: username.clone(),
+        peer_host: peer_addr.ip().to_string(),
+        peer_port: peer_addr.port(),
+        client_properties: client_props,
+        frame_max: 131_072,
+        heartbeat: connect.keep_alive,
+    });
+
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    if let Err(e) = broker.open_channel(conn_id, CHANNEL_ID, event_tx) {
+        broker.close_connection(conn_id);
+        state.unregister_active_client(&vhost, &client_id, session_token);
+        let code = if version.is_v5() {
+            reason_v5::SERVER_UNAVAILABLE
+        } else {
+            connack_v3::SERVER_UNAVAILABLE
+        };
+        let _ = send_connack(&mut stream, version, false, code, MqttProperties::default()).await;
+        return Err(RustMqError::Protocol(e.to_string()));
+    }
+    let mut force_close_rx = broker.subscribe_connection_close(conn_id);
+
+    // 5. Session persistence setup (clean_session vs persistent durable queue).
+    let qos0_queue = mqtt_queue_name(&client_id, 0);
+    let qos1_queue = mqtt_queue_name(&client_id, 1);
+
+    let mut persist_session = if version.is_v5() {
+        match connect.properties.session_expiry_interval {
+            Some(0) => false,
+            Some(_) => true,
+            None => !connect.clean_session,
+        }
+    } else {
+        !connect.clean_session
+    };
+
+    let mut subscriptions: HashMap<String, SubscriptionEntry> = HashMap::new();
+    let mut inbound_qos2: HashMap<u16, PendingInboundQos2> = HashMap::new();
+    let mut session_present = false;
+    let mut restore_qos1_queue = false;
+
+    if connect.clean_session {
+        state.sessions.remove(&(vhost.clone(), client_id.clone()));
+        let _ = broker.delete_queue(
+            Some(conn_id),
+            Some(&username),
+            &vhost,
+            &qos0_queue,
+            false,
+            false,
+            false,
+        );
+        let _ = broker.delete_queue(
+            Some(conn_id),
+            Some(&username),
+            &vhost,
+            &qos1_queue,
+            false,
+            false,
+            false,
+        );
+    } else {
+        if let Some(saved) = state.sessions.get(&(vhost.clone(), client_id.clone())) {
+            session_present = true;
+            subscriptions = saved.subscriptions.clone();
+            inbound_qos2 = saved.inbound_qos2.clone();
+        }
+        if broker.get_queue_stats(&vhost, &qos1_queue).is_some() {
+            session_present = true;
+            restore_qos1_queue = true;
+            if subscriptions.is_empty() {
+                for binding in broker.list_queue_bindings(&vhost, &qos1_queue) {
+                    if binding.source == MQTT_EXCHANGE && !binding.routing_key.is_empty() {
+                        let filter = binding
+                            .routing_key
+                            .split('.')
+                            .map(|w| if w == "*" { "+" } else { w })
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        subscriptions.insert(
+                            filter,
+                            SubscriptionEntry {
+                                qos: QoS::AtLeastOnce,
+                                no_local: false,
+                                retain_as_published: false,
+                                subscription_id: None,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Send CONNACK (for MQTT 5.0, include AssignedClientIdentifier only if generated;
+    // otherwise properties are empty -> single 0x00 property-length byte!).
+    let mut connack_props = MqttProperties::default();
+    if version.is_v5()
+        && let Some(assigned) = assigned_client_id
+    {
+        connack_props.assigned_client_identifier = Some(assigned);
+    }
+    let ok_code = if version.is_v5() {
+        reason_v5::SUCCESS
+    } else {
+        connack_v3::ACCEPTED
+    };
+    if let Err(e) = send_connack(&mut stream, version, session_present, ok_code, connack_props).await
+    {
+        broker.close_connection(conn_id);
+        state.unregister_active_client(&vhost, &client_id, session_token);
+        return Err(e);
+    }
+
+    let mut session = MqttSession {
+        version,
+        vhost: vhost.clone(),
+        username: username.clone(),
+        client_id: client_id.clone(),
+        conn_id,
+        persist_session,
+        qos0_queue: qos0_queue.clone(),
+        qos1_queue: qos1_queue.clone(),
+        qos0_declared: false,
+        qos1_declared: false,
+        qos0_consuming: false,
+        qos1_consuming: false,
+        subscriptions,
+        inbound_qos2,
+        outbound_qos1: HashMap::new(),
+        outbound_qos2: HashMap::new(),
+        next_packet_id: 1,
+        will: connect.will,
+        broker: Arc::clone(&broker),
+        state: Arc::clone(&state),
+    };
+
+    // Re-attach durable QoS 1/2 consumer AFTER CONNACK so queued offline messages
+    // arrive strictly after CONNACK!
+    if (restore_qos1_queue
+        || session
+            .subscriptions
+            .values()
+            .any(|s| s.qos >= QoS::AtLeastOnce))
+        && let Err(e) = session.ensure_qos1_queue_and_consumer()
+    {
+        warn!(
+            client_id = %client_id,
+            error = %e,
+            "failed to re-attach persistent MQTT qos1 queue"
+        );
+    }
+
+    // 7. Main event loop (client packets, broker deliveries, keepalive watchdog, shutdown, takeover).
+    let keep_alive_secs = connect.keep_alive;
+    let keep_alive_timeout = Duration::from_millis(u64::from(keep_alive_secs) * 1500);
+    let keep_alive_sleep = tokio::time::sleep(if keep_alive_secs > 0 {
+        keep_alive_timeout
+    } else {
+        Duration::from_secs(3600)
+    });
+    tokio::pin!(keep_alive_sleep);
+
+    let mut graceful_disconnect = false;
+    let mut publish_will_on_exit = true;
+
+    'session_loop: loop {
+        // First drain any already-buffered complete packets in read_buf.
+        loop {
+            match try_decode_packet(&mut read_buf, version) {
+                Ok(Some(packet)) => {
+                    if keep_alive_secs > 0 {
+                        keep_alive_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + keep_alive_timeout);
+                    }
+                    match session.handle_client_packet(packet, &mut stream).await {
+                        Ok(ClientAction::Continue) => {}
+                        Ok(ClientAction::Disconnect {
+                            suppress_will,
+                            session_expiry_override,
+                        }) => {
+                            graceful_disconnect = true;
+                            publish_will_on_exit = !suppress_will;
+                            if let Some(exp) = session_expiry_override {
+                                persist_session = exp > 0;
+                                session.persist_session = persist_session;
+                            }
+                            break 'session_loop;
+                        }
+                        Err(e) => {
+                            debug!(
+                                client_id = %client_id,
+                                error = %e,
+                                "closing MQTT session due to packet handling error"
+                            );
+                            break 'session_loop;
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    debug!(
+                        client_id = %client_id,
+                        error = %e,
+                        "closing MQTT session due to malformed packet"
+                    );
+                    if version.is_v5() {
+                        let _ = write_packet_out(
+                            &mut stream,
+                            &MqttPacket::Disconnect(DisconnectPacket {
+                                reason_code: reason_v5::MALFORMED_PACKET,
+                                properties: MqttProperties::default(),
+                            }),
+                            version,
+                        )
+                        .await;
+                    }
+                    break 'session_loop;
+                }
+            }
+        }
+
+        tokio::select! {
+            read_res = stream.read_buf(&mut read_buf) => {
+                match read_res {
+                    Ok(0) => {
+                        // Peer closed TCP stream without sending DISCONNECT -> abnormal!
+                        break 'session_loop;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        debug!(client_id = %client_id, error = %e, "MQTT read error");
+                        break 'session_loop;
+                    }
+                }
+            }
+            ev = event_rx.recv() => {
+                match ev {
+                    Some((_ch, ChannelEvent::Deliver(delivered))) => {
+                        if let Err(e) = session.handle_broker_delivery(delivered, &mut stream).await {
+                            debug!(client_id = %client_id, error = %e, "MQTT delivery write failed");
+                            break 'session_loop;
+                        }
+                    }
+                    Some(_) => {}
+                    None => break 'session_loop,
+                }
+            }
+            () = &mut keep_alive_sleep, if keep_alive_secs > 0 => {
+                warn!(
+                    client_id = %client_id,
+                    keep_alive = keep_alive_secs,
+                    "MQTT keep-alive timeout exceeded"
+                );
+                if version.is_v5() {
+                    let _ = write_packet_out(
+                        &mut stream,
+                        &MqttPacket::Disconnect(DisconnectPacket {
+                            reason_code: reason_v5::KEEP_ALIVE_TIMEOUT,
+                            properties: MqttProperties::default(),
+                        }),
+                        version,
+                    ).await;
+                }
+                break 'session_loop;
+            }
+            res = kick_rx.changed() => {
+                if res.is_ok() && *kick_rx.borrow() {
+                    debug!(client_id = %client_id, "MQTT client taken over by newer connection");
+                    if version.is_v5() {
+                        let _ = write_packet_out(
+                            &mut stream,
+                            &MqttPacket::Disconnect(DisconnectPacket {
+                                reason_code: reason_v5::SESSION_TAKEN_OVER,
+                                properties: MqttProperties::default(),
+                            }),
+                            version,
+                        ).await;
+                    }
+                    break 'session_loop;
+                }
+            }
+            res = async {
+                match force_close_rx.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if res.is_ok() && force_close_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                    debug!(client_id = %client_id, "MQTT connection force-closed by broker");
+                    break 'session_loop;
+                }
+            }
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    if version.is_v5() {
+                        let _ = write_packet_out(
+                            &mut stream,
+                            &MqttPacket::Disconnect(DisconnectPacket {
+                                reason_code: reason_v5::SERVER_SHUTTING_DOWN,
+                                properties: MqttProperties::default(),
+                            }),
+                            version,
+                        ).await;
+                    }
+                    // Server shutdown is not an abnormal client crash; suppress LWT.
+                    publish_will_on_exit = false;
+                    break 'session_loop;
+                }
+            }
+        }
+    }
+
+    // 8. Publish Last Will and Testament (LWT) on abnormal disconnect (or v5 code 0x04).
+    if publish_will_on_exit
+        && let Some(will) = session.will.take()
+    {
+        debug!(
+            client_id = %client_id,
+            will_topic = %will.topic,
+            will_qos = will.qos.as_u8(),
+            will_retain = will.retain,
+            "publishing MQTT Last Will and Testament"
+        );
+        if let Err(e) = session
+            .publish_to_broker(
+                &will.topic,
+                will.payload,
+                will.qos,
+                will.retain,
+                will.properties,
+                false,
+            )
+            .await
+        {
+            warn!(client_id = %client_id, error = %e, "failed to publish MQTT Will message");
+        }
+    }
+
+    // 9. Clean up broker connection, session state, and transient queues.
+    let still_owner = state.unregister_active_client(&vhost, &client_id, session_token);
+    broker.close_connection(conn_id);
+
+    if still_owner {
+        if session.persist_session {
+            // Keep only QoS 1/2 subscriptions for durable reconnects (QoS 0 queue is transient).
+            let durable_subs: HashMap<String, SubscriptionEntry> = session
+                .subscriptions
+                .into_iter()
+                .filter(|(_, entry)| entry.qos >= QoS::AtLeastOnce)
+                .collect();
+            state.sessions.insert(
+                (vhost.clone(), client_id.clone()),
+                PersistentSession {
+                    subscriptions: durable_subs,
+                    inbound_qos2: session.inbound_qos2,
+                },
+            );
+        } else {
+            state.sessions.remove(&(vhost.clone(), client_id.clone()));
+            if session.qos0_declared {
+                let _ = broker.delete_queue(
+                    None,
+                    Some(&username),
+                    &vhost,
+                    &qos0_queue,
+                    false,
+                    false,
+                    false,
+                );
+            }
+            if session.qos1_declared {
+                let _ = broker.delete_queue(
+                    None,
+                    Some(&username),
+                    &vhost,
+                    &qos1_queue,
+                    false,
+                    false,
+                    false,
+                );
+            }
+        }
+    }
+
+    let _ = graceful_disconnect;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+enum HandshakeOutcome {
+    Connected(Box<ConnectPacket>),
+    UnsupportedProtocol { name: String, level: u8 },
+    Closed,
+}
+
+async fn read_connect_handshake<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    read_buf: &mut BytesMut,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<HandshakeOutcome> {
+    let deadline = tokio::time::sleep(CONNECT_HANDSHAKE_TIMEOUT);
+    tokio::pin!(deadline);
+
+    loop {
+        match try_decode_connect(read_buf) {
+            Ok(Some(pkt)) => return Ok(HandshakeOutcome::Connected(Box::new(pkt))),
+            Ok(None) => {}
+            Err(ConnectDecodeError::UnsupportedProtocol { name, level }) => {
+                return Ok(HandshakeOutcome::UnsupportedProtocol { name, level });
+            }
+            Err(ConnectDecodeError::Other(e)) => return Err(e),
+        }
+
+        tokio::select! {
+            res = stream.read_buf(read_buf) => {
+                match res {
+                    Ok(0) => return Ok(HandshakeOutcome::Closed),
+                    Ok(_) => {}
+                    Err(e) => return Err(RustMqError::Io(e)),
+                }
+            }
+            () = &mut deadline => {
+                return Err(RustMqError::Protocol("MQTT CONNECT handshake timed out".into()));
+            }
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    return Ok(HandshakeOutcome::Closed);
+                }
+            }
+        }
+    }
+}
+
+enum ClientAction {
+    Continue,
+    Disconnect {
+        suppress_will: bool,
+        session_expiry_override: Option<u32>,
+    },
+}
+
+struct MqttSession {
+    version: ProtocolVersion,
+    vhost: String,
+    username: String,
+    client_id: String,
+    conn_id: u64,
+    persist_session: bool,
+    qos0_queue: String,
+    qos1_queue: String,
+    qos0_declared: bool,
+    qos1_declared: bool,
+    qos0_consuming: bool,
+    qos1_consuming: bool,
+    subscriptions: HashMap<String, SubscriptionEntry>,
+    inbound_qos2: HashMap<u16, PendingInboundQos2>,
+    outbound_qos1: HashMap<u16, Option<u64>>,
+    outbound_qos2: HashMap<u16, OutboundQos2State>,
+    next_packet_id: u16,
+    will: Option<LastWill>,
+    broker: Arc<RabbitMqBroker>,
+    state: Arc<MqttServerState>,
+}
+
+impl MqttSession {
+    fn alloc_packet_id(&mut self) -> Result<u16> {
+        for _ in 0..u16::MAX {
+            let candidate = self.next_packet_id;
+            self.next_packet_id = if self.next_packet_id == u16::MAX {
+                1
+            } else {
+                self.next_packet_id + 1
+            };
+            if !self.outbound_qos1.contains_key(&candidate)
+                && !self.outbound_qos2.contains_key(&candidate)
+            {
+                return Ok(candidate);
+            }
+        }
+        Err(RustMqError::Capacity(
+            "exhausted all 65535 in-flight MQTT packet identifiers".into(),
+        ))
+    }
+
+    fn ensure_qos0_queue(&mut self) -> Result<()> {
+        if !self.qos0_declared {
+            self.broker
+                .declare_queue(
+                    Some(self.conn_id),
+                    Some(&self.username),
+                    &self.vhost,
+                    &self.qos0_queue,
+                    QueueDeclareOptions {
+                        passive: false,
+                        durable: false,
+                        exclusive: false,
+                        auto_delete: true,
+                        arguments: FieldTable::new(),
+                    },
+                )
+                .map_err(|e| RustMqError::Protocol(e.to_string()))?;
+            self.qos0_declared = true;
+        }
+        Ok(())
+    }
+
+    fn ensure_qos0_consumer(&mut self) -> Result<()> {
+        if !self.qos0_consuming {
+            self.broker
+                .basic_consume(
+                    self.conn_id,
+                    CHANNEL_ID,
+                    ConsumeOptions {
+                        queue: self.qos0_queue.clone(),
+                        consumer_tag: QOS0_CONSUMER_TAG.into(),
+                        no_local: false,
+                        no_ack: true,
+                        exclusive: false,
+                        arguments: FieldTable::new(),
+                    },
+                )
+                .map_err(|e| RustMqError::Protocol(e.to_string()))?;
+            self.qos0_consuming = true;
+        }
+        Ok(())
+    }
+
+    fn ensure_qos1_queue(&mut self) -> Result<()> {
+        if !self.qos1_declared {
+            self.broker
+                .declare_queue(
+                    Some(self.conn_id),
+                    Some(&self.username),
+                    &self.vhost,
+                    &self.qos1_queue,
+                    QueueDeclareOptions {
+                        passive: false,
+                        durable: self.persist_session,
+                        exclusive: false,
+                        auto_delete: !self.persist_session,
+                        arguments: FieldTable::new(),
+                    },
+                )
+                .map_err(|e| RustMqError::Protocol(e.to_string()))?;
+            self.qos1_declared = true;
+        }
+        Ok(())
+    }
+
+    fn ensure_qos1_consumer(&mut self) -> Result<()> {
+        if !self.qos1_consuming {
+            self.broker
+                .basic_consume(
+                    self.conn_id,
+                    CHANNEL_ID,
+                    ConsumeOptions {
+                        queue: self.qos1_queue.clone(),
+                        consumer_tag: QOS1_CONSUMER_TAG.into(),
+                        no_local: false,
+                        no_ack: false,
+                        exclusive: false,
+                        arguments: FieldTable::new(),
+                    },
+                )
+                .map_err(|e| RustMqError::Protocol(e.to_string()))?;
+            self.qos1_consuming = true;
+        }
+        Ok(())
+    }
+
+    fn ensure_qos1_queue_and_consumer(&mut self) -> Result<()> {
+        self.ensure_qos1_queue()?;
+        self.ensure_qos1_consumer()
+    }
+
+    async fn handle_client_packet<W: AsyncWrite + Unpin>(
+        &mut self,
+        packet: MqttPacket,
+        writer: &mut W,
+    ) -> Result<ClientAction> {
+        match packet {
+            MqttPacket::Connect(_) => Err(RustMqError::Protocol(
+                "duplicate CONNECT packet received on active MQTT session".into(),
+            )),
+            MqttPacket::Publish(pub_pkt) => {
+                self.handle_inbound_publish(pub_pkt, writer).await?;
+                Ok(ClientAction::Continue)
+            }
+            MqttPacket::PubAck(ack) => {
+                if let Some(Some(delivery_tag)) = self.outbound_qos1.remove(&ack.packet_id) {
+                    let _ = self
+                        .broker
+                        .basic_ack(self.conn_id, CHANNEL_ID, delivery_tag, false);
+                }
+                Ok(ClientAction::Continue)
+            }
+            MqttPacket::PubRec(rec) => {
+                self.handle_client_pubrec(rec, writer).await?;
+                Ok(ClientAction::Continue)
+            }
+            MqttPacket::PubRel(rel) => {
+                self.handle_client_pubrel(rel, writer).await?;
+                Ok(ClientAction::Continue)
+            }
+            MqttPacket::PubComp(comp) => {
+                if let Some(OutboundQos2State::AwaitPubComp {
+                    delivery_tag: Some(tag),
+                }) = self.outbound_qos2.remove(&comp.packet_id)
+                {
+                    let _ = self.broker.basic_ack(self.conn_id, CHANNEL_ID, tag, false);
+                }
+                Ok(ClientAction::Continue)
+            }
+            MqttPacket::Subscribe(sub) => {
+                self.handle_subscribe(sub, writer).await?;
+                Ok(ClientAction::Continue)
+            }
+            MqttPacket::Unsubscribe(unsub) => {
+                self.handle_unsubscribe(unsub, writer).await?;
+                Ok(ClientAction::Continue)
+            }
+            MqttPacket::PingReq => {
+                write_packet_out(writer, &MqttPacket::PingResp, self.version).await?;
+                Ok(ClientAction::Continue)
+            }
+            MqttPacket::Disconnect(disc) => {
+                let suppress_will = if self.version.is_v5() {
+                    disc.reason_code != reason_v5::DISCONNECT_WITH_WILL_MESSAGE
+                } else {
+                    true
+                };
+                Ok(ClientAction::Disconnect {
+                    suppress_will,
+                    session_expiry_override: disc.properties.session_expiry_interval,
+                })
+            }
+            MqttPacket::ConnAck(_)
+            | MqttPacket::SubAck(_)
+            | MqttPacket::UnsubAck(_)
+            | MqttPacket::PingResp => Err(RustMqError::Protocol(
+                "client sent server-only MQTT control packet".into(),
+            )),
+        }
+    }
+
+    async fn handle_inbound_publish<W: AsyncWrite + Unpin>(
+        &mut self,
+        pub_pkt: PublishPacket,
+        writer: &mut W,
+    ) -> Result<()> {
+        if !is_valid_topic_name(&pub_pkt.topic) {
+            return Err(RustMqError::Protocol(format!(
+                "invalid MQTT publish topic name: {:?}",
+                pub_pkt.topic
+            )));
+        }
+
+        match pub_pkt.qos {
+            QoS::AtMostOnce => {
+                self.publish_to_broker(
+                    &pub_pkt.topic,
+                    pub_pkt.payload,
+                    QoS::AtMostOnce,
+                    pub_pkt.retain,
+                    pub_pkt.properties,
+                    true,
+                )
+                .await?;
+            }
+            QoS::AtLeastOnce => {
+                let packet_id = pub_pkt
+                    .packet_id
+                    .ok_or_else(|| RustMqError::Protocol("QoS 1 PUBLISH missing packet_id".into()))?;
+                let res = self
+                    .publish_to_broker(
+                        &pub_pkt.topic,
+                        pub_pkt.payload,
+                        QoS::AtLeastOnce,
+                        pub_pkt.retain,
+                        pub_pkt.properties,
+                        true,
+                    )
+                    .await;
+                let ack = match res {
+                    Ok(()) => PubAckLike::success(packet_id),
+                    Err(e) => {
+                        if self.version.is_v5() {
+                            PubAckLike::with_reason(packet_id, reason_v5::NOT_AUTHORIZED)
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                };
+                write_packet_out(writer, &MqttPacket::PubAck(ack), self.version).await?;
+            }
+            QoS::ExactlyOnce => {
+                let packet_id = pub_pkt
+                    .packet_id
+                    .ok_or_else(|| RustMqError::Protocol("QoS 2 PUBLISH missing packet_id".into()))?;
+                // Store packet_id (deduplicated against retransmissions with DUP=1);
+                // actual publish executes once upon receiving PUBREL!
+                self.inbound_qos2
+                    .entry(packet_id)
+                    .or_insert_with(|| PendingInboundQos2 {
+                        topic: pub_pkt.topic,
+                        payload: pub_pkt.payload,
+                        retain: pub_pkt.retain,
+                        properties: pub_pkt.properties,
+                    });
+                write_packet_out(
+                    writer,
+                    &MqttPacket::PubRec(PubAckLike::success(packet_id)),
+                    self.version,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_client_pubrel<W: AsyncWrite + Unpin>(
+        &mut self,
+        rel: PubAckLike,
+        writer: &mut W,
+    ) -> Result<()> {
+        let comp = if let Some(pending) = self.inbound_qos2.remove(&rel.packet_id) {
+            self.publish_to_broker(
+                &pending.topic,
+                pending.payload,
+                QoS::ExactlyOnce,
+                pending.retain,
+                pending.properties,
+                true,
+            )
+            .await?;
+            PubAckLike::success(rel.packet_id)
+        } else if self.version.is_v5() {
+            PubAckLike::with_reason(rel.packet_id, reason_v5::PACKET_IDENTIFIER_NOT_FOUND)
+        } else {
+            // MQTT 3.1.1: idempotent PUBCOMP even on duplicate PUBREL (never re-publishes!).
+            PubAckLike::success(rel.packet_id)
+        };
+        write_packet_out(writer, &MqttPacket::PubComp(comp), self.version).await
+    }
+
+    async fn handle_client_pubrec<W: AsyncWrite + Unpin>(
+        &mut self,
+        rec: PubAckLike,
+        writer: &mut W,
+    ) -> Result<()> {
+        if self.version.is_v5() && rec.reason_code >= 0x80 {
+            // Client rejected the QoS 2 publish; terminate flow without sending PUBREL.
+            if let Some(
+                OutboundQos2State::AwaitPubRec {
+                    delivery_tag: Some(tag),
+                }
+                | OutboundQos2State::AwaitPubComp {
+                    delivery_tag: Some(tag),
+                },
+            ) = self.outbound_qos2.remove(&rec.packet_id)
+            {
+                let _ = self.broker.basic_ack(self.conn_id, CHANNEL_ID, tag, false);
+            }
+            return Ok(());
+        }
+
+        let Some(entry) = self.outbound_qos2.get_mut(&rec.packet_id) else {
+            let rel = if self.version.is_v5() {
+                PubAckLike::with_reason(rec.packet_id, reason_v5::PACKET_IDENTIFIER_NOT_FOUND)
+            } else {
+                PubAckLike::success(rec.packet_id)
+            };
+            return write_packet_out(writer, &MqttPacket::PubRel(rel), self.version).await;
+        };
+
+        if let OutboundQos2State::AwaitPubRec { delivery_tag } = *entry {
+            *entry = OutboundQos2State::AwaitPubComp { delivery_tag };
+        }
+        write_packet_out(
+            writer,
+            &MqttPacket::PubRel(PubAckLike::success(rec.packet_id)),
+            self.version,
+        )
+        .await
+    }
+
+    async fn handle_subscribe<W: AsyncWrite + Unpin>(
+        &mut self,
+        sub: SubscribePacket,
+        writer: &mut W,
+    ) -> Result<()> {
+        let sub_id = sub.properties.subscription_identifiers.first().copied();
+        let mut return_codes = Vec::with_capacity(sub.filters.len());
+        let mut retained_to_deliver: Vec<(RetainedMessage, QoS, Option<u32>)> = Vec::new();
+
+        for filter in sub.filters {
+            if !is_valid_topic_filter(&filter.topic_filter) {
+                return_codes.push(if self.version.is_v5() {
+                    reason_v5::TOPIC_FILTER_INVALID
+                } else {
+                    SUBACK_FAILURE
+                });
+                continue;
+            }
+
+            let amqp_key = mqtt_filter_to_amqp_binding_key(&filter.topic_filter);
+            let is_qos0 = filter.qos == QoS::AtMostOnce;
+
+            let bind_result = if is_qos0 {
+                self.ensure_qos0_queue().and_then(|()| {
+                    self.broker
+                        .bind_queue(
+                            Some(self.conn_id),
+                            Some(&self.username),
+                            &self.vhost,
+                            &self.qos0_queue,
+                            MQTT_EXCHANGE,
+                            &amqp_key,
+                            FieldTable::new(),
+                        )
+                        .map_err(|e| RustMqError::Protocol(e.to_string()))?;
+                    self.ensure_qos0_consumer()
+                })
+            } else {
+                self.ensure_qos1_queue().and_then(|()| {
+                    self.broker
+                        .bind_queue(
+                            Some(self.conn_id),
+                            Some(&self.username),
+                            &self.vhost,
+                            &self.qos1_queue,
+                            MQTT_EXCHANGE,
+                            &amqp_key,
+                            FieldTable::new(),
+                        )
+                        .map_err(|e| RustMqError::Protocol(e.to_string()))?;
+                    self.ensure_qos1_consumer()
+                })
+            };
+
+            if let Err(e) = bind_result {
+                warn!(
+                    client_id = %self.client_id,
+                    filter = %filter.topic_filter,
+                    error = %e,
+                    "MQTT SUBSCRIBE bind failed"
+                );
+                return_codes.push(if self.version.is_v5() {
+                    reason_v5::NOT_AUTHORIZED
+                } else {
+                    SUBACK_FAILURE
+                });
+                continue;
+            }
+
+            let prev = self.subscriptions.insert(
+                filter.topic_filter.clone(),
+                SubscriptionEntry {
+                    qos: filter.qos,
+                    no_local: filter.no_local,
+                    retain_as_published: filter.retain_as_published,
+                    subscription_id: sub_id,
+                },
+            );
+
+            // If this filter moved between qos0 and qos1 queues, unbind the old queue if unused.
+            if let Some(old_entry) = &prev {
+                let old_is_qos0 = old_entry.qos == QoS::AtMostOnce;
+                if old_is_qos0 != is_qos0 {
+                    self.maybe_unbind_key(&amqp_key, old_is_qos0);
+                }
+            }
+
+            return_codes.push(filter.qos.as_u8());
+
+            // Collect matching retained messages per retain_handling rules.
+            let send_retained = match filter.retain_handling {
+                0 => true,
+                1 => prev.is_none(),
+                _ => false,
+            };
+            if send_retained {
+                for msg in self
+                    .state
+                    .matching_retained(&self.vhost, &filter.topic_filter)
+                {
+                    let deliver_qos = msg.qos.min(filter.qos);
+                    retained_to_deliver.push((msg, deliver_qos, sub_id));
+                }
+            }
+        }
+
+        // Send SUBACK strictly before delivering any matching retained messages.
+        self.sync_persistent_session_snapshot();
+        write_packet_out(
+            writer,
+            &MqttPacket::SubAck(SubAckPacket {
+                packet_id: sub.packet_id,
+                properties: MqttProperties::default(),
+                return_codes,
+            }),
+            self.version,
+        )
+        .await?;
+
+        for (retained_msg, deliver_qos, matched_sub_id) in retained_to_deliver {
+            let mut props = if self.version.is_v5() {
+                retained_msg.properties
+            } else {
+                MqttProperties::default()
+            };
+            if self.version.is_v5()
+                && let Some(sid) = matched_sub_id
+            {
+                props.subscription_identifiers = vec![sid];
+            }
+            self.send_outbound_publish(
+                writer,
+                retained_msg.topic,
+                retained_msg.payload,
+                deliver_qos,
+                true,
+                false,
+                props,
+                None,
+            )
+            .await?;
+        }
+
+        Ok(())
+    }
+
+    async fn handle_unsubscribe<W: AsyncWrite + Unpin>(
+        &mut self,
+        unsub: UnsubscribePacket,
+        writer: &mut W,
+    ) -> Result<()> {
+        let mut reason_codes = Vec::with_capacity(unsub.filters.len());
+        for filter in unsub.filters {
+            if !is_valid_topic_filter(&filter) {
+                reason_codes.push(reason_v5::TOPIC_FILTER_INVALID);
+                continue;
+            }
+            if let Some(removed) = self.subscriptions.remove(&filter) {
+                let amqp_key = mqtt_filter_to_amqp_binding_key(&filter);
+                self.maybe_unbind_key(&amqp_key, removed.qos == QoS::AtMostOnce);
+                reason_codes.push(reason_v5::SUCCESS);
+            } else {
+                reason_codes.push(reason_v5::NO_SUBSCRIPTION_EXISTED);
+            }
+        }
+
+        let unsuback = UnsubAckPacket {
+            packet_id: unsub.packet_id,
+            properties: MqttProperties::default(),
+            reason_codes: if self.version.is_v5() {
+                reason_codes
+            } else {
+                Vec::new()
+            },
+        };
+        self.sync_persistent_session_snapshot();
+        write_packet_out(writer, &MqttPacket::UnsubAck(unsuback), self.version).await
+    }
+
+    fn sync_persistent_session_snapshot(&self) {
+        if !self.persist_session {
+            return;
+        }
+        let durable_subs: HashMap<String, SubscriptionEntry> = self
+            .subscriptions
+            .iter()
+            .filter(|(_, entry)| entry.qos >= QoS::AtLeastOnce)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        self.state.sessions.insert(
+            (self.vhost.clone(), self.client_id.clone()),
+            PersistentSession {
+                subscriptions: durable_subs,
+                inbound_qos2: self.inbound_qos2.clone(),
+            },
+        );
+    }
+
+    fn maybe_unbind_key(&self, amqp_key: &str, is_qos0: bool) {
+        let still_needed = self.subscriptions.iter().any(|(f, entry)| {
+            (entry.qos == QoS::AtMostOnce) == is_qos0
+                && mqtt_filter_to_amqp_binding_key(f) == amqp_key
+        });
+        if still_needed {
+            return;
+        }
+        let queue_name = if is_qos0 {
+            &self.qos0_queue
+        } else {
+            &self.qos1_queue
+        };
+        let _ = self.broker.unbind_queue(
+            Some(self.conn_id),
+            Some(&self.username),
+            &self.vhost,
+            queue_name,
+            MQTT_EXCHANGE,
+            amqp_key,
+            &FieldTable::new(),
+        );
+    }
+
+    async fn publish_to_broker(
+        &self,
+        topic: &str,
+        payload: Bytes,
+        qos: QoS,
+        retain: bool,
+        properties: MqttProperties,
+        tag_origin_conn: bool,
+    ) -> Result<()> {
+        if retain {
+            self.state.set_retained(
+                &self.vhost,
+                RetainedMessage {
+                    topic: topic.to_owned(),
+                    payload: payload.clone(),
+                    qos,
+                    properties: properties.clone(),
+                },
+            );
+        }
+
+        let routing_key = mqtt_topic_to_amqp_routing_key(topic);
+        let basic_props = mqtt_to_amqp_properties(
+            topic,
+            qos,
+            retain,
+            &properties,
+            tag_origin_conn.then_some(self.conn_id),
+        );
+
+        self.broker
+            .basic_publish(
+                self.conn_id,
+                CHANNEL_ID,
+                PublishRequest {
+                    exchange: MQTT_EXCHANGE.into(),
+                    routing_key,
+                    mandatory: false,
+                    immediate: false,
+                    properties: basic_props,
+                    body: payload,
+                },
+            )
+            .await
+            .map_err(|e| RustMqError::Protocol(e.to_string()))
+    }
+
+    async fn handle_broker_delivery<W: AsyncWrite + Unpin>(
+        &mut self,
+        delivered: DeliveredMessage,
+        writer: &mut W,
+    ) -> Result<()> {
+        let needs_broker_ack = delivered.consumer_tag == QOS1_CONSUMER_TAG;
+        let headers = delivered.properties.headers.as_ref();
+
+        let mqtt_topic = headers
+            .and_then(|h| h.get(HDR_MQTT_TOPIC))
+            .and_then(FieldValue::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| amqp_routing_key_to_mqtt_topic(&delivered.routing_key));
+
+        let origin_conn = headers
+            .and_then(|h| h.get(HDR_MQTT_ORIGIN_CONN))
+            .and_then(FieldValue::as_u64);
+
+        let mut max_sub_qos: Option<QoS> = None;
+        let mut retain_as_published = false;
+        let mut sub_ids: Vec<u32> = Vec::new();
+
+        for (filter, entry) in &self.subscriptions {
+            if !mqtt_topic_matches(filter, &mqtt_topic) {
+                continue;
+            }
+            if entry.no_local && origin_conn == Some(self.conn_id) {
+                continue;
+            }
+            max_sub_qos = Some(match max_sub_qos {
+                Some(prev) => prev.max(entry.qos),
+                None => entry.qos,
+            });
+            if entry.retain_as_published {
+                retain_as_published = true;
+            }
+            if let Some(sid) = entry.subscription_id
+                && !sub_ids.contains(&sid)
+            {
+                sub_ids.push(sid);
+            }
+        }
+
+        let Some(sub_qos) = max_sub_qos else {
+            // Unsubscribed or blocked by MQTT '$'-prefix / no_local rules.
+            if needs_broker_ack {
+                let _ = self.broker.basic_ack(
+                    self.conn_id,
+                    CHANNEL_ID,
+                    delivered.delivery_tag,
+                    false,
+                );
+            }
+            return Ok(());
+        };
+
+        // Prevent duplicate delivery when overlapping subscriptions exist on both qos0 and qos1 queues:
+        // let the higher-QoS qos1 consumer deliver the message once.
+        if !needs_broker_ack && sub_qos > QoS::AtMostOnce {
+            return Ok(());
+        }
+
+        let publish_qos = headers
+            .and_then(|h| h.get(HDR_MQTT_QOS))
+            .and_then(FieldValue::as_u64)
+            .and_then(|v| u8::try_from(v).ok())
+            .and_then(|v| QoS::from_u8(v).ok())
+            .unwrap_or(QoS::ExactlyOnce);
+
+        let effective_qos = publish_qos.min(sub_qos);
+
+        let orig_retain = headers
+            .and_then(|h| h.get(HDR_MQTT_RETAIN))
+            .and_then(FieldValue::as_bool)
+            .unwrap_or(false);
+        let out_retain = self.version.is_v5() && retain_as_published && orig_retain;
+
+        let out_props = if self.version.is_v5() {
+            amqp_to_mqtt_properties(&delivered.properties, sub_ids)
+        } else {
+            MqttProperties::default()
+        };
+
+        let ack_tag = needs_broker_ack.then_some(delivered.delivery_tag);
+        self.send_outbound_publish(
+            writer,
+            mqtt_topic,
+            delivered.body,
+            effective_qos,
+            out_retain,
+            delivered.redelivered,
+            out_props,
+            ack_tag,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_outbound_publish<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+        topic: String,
+        payload: Bytes,
+        qos: QoS,
+        retain: bool,
+        dup: bool,
+        properties: MqttProperties,
+        broker_delivery_tag: Option<u64>,
+    ) -> Result<()> {
+        match qos {
+            QoS::AtMostOnce => {
+                let pkt = MqttPacket::Publish(PublishPacket {
+                    dup: false,
+                    qos: QoS::AtMostOnce,
+                    retain,
+                    topic,
+                    packet_id: None,
+                    properties,
+                    payload,
+                });
+                write_packet_out(writer, &pkt, self.version).await?;
+                if let Some(tag) = broker_delivery_tag {
+                    let _ = self
+                        .broker
+                        .basic_ack(self.conn_id, CHANNEL_ID, tag, false);
+                }
+            }
+            QoS::AtLeastOnce => {
+                let packet_id = self.alloc_packet_id()?;
+                self.outbound_qos1.insert(packet_id, broker_delivery_tag);
+                let pkt = MqttPacket::Publish(PublishPacket {
+                    dup,
+                    qos: QoS::AtLeastOnce,
+                    retain,
+                    topic,
+                    packet_id: Some(packet_id),
+                    properties,
+                    payload,
+                });
+                write_packet_out(writer, &pkt, self.version).await?;
+            }
+            QoS::ExactlyOnce => {
+                let packet_id = self.alloc_packet_id()?;
+                self.outbound_qos2.insert(
+                    packet_id,
+                    OutboundQos2State::AwaitPubRec {
+                        delivery_tag: broker_delivery_tag,
+                    },
+                );
+                let pkt = MqttPacket::Publish(PublishPacket {
+                    dup,
+                    qos: QoS::ExactlyOnce,
+                    retain,
+                    topic,
+                    packet_id: Some(packet_id),
+                    properties,
+                    payload,
+                });
+                write_packet_out(writer, &pkt, self.version).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn mqtt_to_amqp_properties(
+    topic: &str,
+    qos: QoS,
+    retain: bool,
+    props: &MqttProperties,
+    origin_conn: Option<u64>,
+) -> BasicProperties {
+    let mut headers = FieldTable::new();
+    headers.insert(HDR_MQTT_QOS.into(), FieldValue::ShortShortUint(qos.as_u8()));
+    headers.insert(
+        HDR_MQTT_TOPIC.into(),
+        FieldValue::LongString(topic.to_owned()),
+    );
+    headers.insert(HDR_MQTT_RETAIN.into(), FieldValue::Bool(retain));
+    if let Some(cid) = origin_conn {
+        headers.insert(
+            HDR_MQTT_ORIGIN_CONN.into(),
+            FieldValue::LongLongInt(cid as i64),
+        );
+    }
+    if let Some(pfi) = props.payload_format_indicator {
+        headers.insert(
+            HDR_MQTT_PAYLOAD_FORMAT.into(),
+            FieldValue::ShortShortUint(pfi),
+        );
+    }
+    if let Some(ref corr) = props.correlation_data {
+        headers.insert(
+            HDR_MQTT_CORRELATION_DATA.into(),
+            FieldValue::ByteArray(corr.to_vec()),
+        );
+    }
+    if !props.user_properties.is_empty() {
+        let pairs = props
+            .user_properties
+            .iter()
+            .map(|(k, v)| {
+                FieldValue::FieldArray(vec![
+                    FieldValue::LongString(k.clone()),
+                    FieldValue::LongString(v.clone()),
+                ])
+            })
+            .collect();
+        headers.insert(HDR_MQTT_USER_PROPS.into(), FieldValue::FieldArray(pairs));
+    }
+
+    BasicProperties {
+        content_type: props.content_type.clone(),
+        headers: Some(headers),
+        delivery_mode: Some(if qos == QoS::AtMostOnce { 1 } else { 2 }),
+        correlation_id: props
+            .correlation_data
+            .as_deref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .map(ToOwned::to_owned),
+        reply_to: props.response_topic.clone(),
+        expiration: props
+            .message_expiry_interval
+            .map(|secs| (u64::from(secs) * 1000).to_string()),
+        ..Default::default()
+    }
+}
+
+fn amqp_to_mqtt_properties(basic: &BasicProperties, sub_ids: Vec<u32>) -> MqttProperties {
+    let mut props = MqttProperties {
+        content_type: basic.content_type.clone(),
+        response_topic: basic.reply_to.clone(),
+        subscription_identifiers: sub_ids,
+        message_expiry_interval: basic
+            .expiration_ms()
+            .and_then(|ms| u32::try_from(ms / 1000).ok()),
+        ..Default::default()
+    };
+
+    if let Some(headers) = basic.headers.as_ref() {
+        if let Some(pfi) = headers
+            .get(HDR_MQTT_PAYLOAD_FORMAT)
+            .and_then(FieldValue::as_u64)
+            .and_then(|v| u8::try_from(v).ok())
+        {
+            props.payload_format_indicator = Some(pfi);
+        }
+        if let Some(FieldValue::ByteArray(raw)) = headers.get(HDR_MQTT_CORRELATION_DATA) {
+            props.correlation_data = Some(Bytes::copy_from_slice(raw));
+        }
+        if let Some(FieldValue::FieldArray(pairs)) = headers.get(HDR_MQTT_USER_PROPS) {
+            for item in pairs {
+                if let FieldValue::FieldArray(kv) = item
+                    && kv.len() == 2
+                    && let (Some(k), Some(v)) = (kv[0].as_str(), kv[1].as_str())
+                {
+                    props.user_properties.push((k.to_owned(), v.to_owned()));
+                }
+            }
+        }
+    }
+
+    if props.correlation_data.is_none()
+        && let Some(ref cid) = basic.correlation_id
+    {
+        props.correlation_data = Some(Bytes::copy_from_slice(cid.as_bytes()));
+    }
+
+    props
+}
+
+async fn send_connack<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    version: ProtocolVersion,
+    session_present: bool,
+    code: u8,
+    properties: MqttProperties,
+) -> Result<()> {
+    let pkt = MqttPacket::ConnAck(ConnAckPacket {
+        session_present,
+        code,
+        properties,
+    });
+    write_packet_out(writer, &pkt, version).await
+}
+
+async fn write_packet_out<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    packet: &MqttPacket,
+    version: ProtocolVersion,
+) -> Result<()> {
+    let bytes = encode_packet_to_bytes(packet, version)?;
+    writer.write_all(&bytes).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_plain_and_vhost_prefixed_credentials() {
+        assert_eq!(
+            parse_mqtt_credentials(Some("guest"), "/"),
+            Some(("/".into(), "guest".into()))
+        );
+        assert_eq!(
+            parse_mqtt_credentials(Some("prod:alice"), "/"),
+            Some(("prod".into(), "alice".into()))
+        );
+        assert_eq!(
+            parse_mqtt_credentials(Some("/:guest"), "/"),
+            Some(("/".into(), "guest".into()))
+        );
+        assert_eq!(parse_mqtt_credentials(None, "/"), None);
+        assert_eq!(parse_mqtt_credentials(Some(""), "/"), None);
+        assert_eq!(parse_mqtt_credentials(Some(":guest"), "/"), None);
+        assert_eq!(parse_mqtt_credentials(Some("prod:"), "/"), None);
+    }
+}

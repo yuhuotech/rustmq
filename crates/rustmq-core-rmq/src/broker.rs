@@ -1,0 +1,6201 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use parking_lot::{Mutex, RwLock};
+use rustmq_common::{Result, RustMqError, now_millis};
+use rustmq_config::{RabbitMqConfig, RustMqConfig};
+use rustmq_storage::{
+    KvBatchOp, KvNamespace, KvStore, RedbKvStore, SegmentLog, SegmentLogConfig, StorageHub,
+};
+use tokio::sync::{Notify, mpsc, watch};
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+use crate::auth::{
+    JwtPermAction, RABBIT_HASH_ALGO, VerifiedJwt, hash_password, is_jwt_token, jwt_has_permission,
+    jwt_has_vhost_access, regex_is_match, verify_hs256_jwt, verify_password,
+};
+use crate::error::{AmqpError, RmqResult, reply_code};
+use crate::persistence::{
+    PersistedDelayedEntry, PersistedQueueEntry, decode_log_payload, del_meta_op, del_qmsg_op,
+    encode_log_payload, key_binding, key_delayed, key_exchange, key_param, key_perm, key_policy,
+    key_qmsg, key_qmsg_prefix, key_queue, key_stream_offset, key_stream_offset_prefix, key_user,
+    key_vhost, load_log_payload, put_meta_op, put_qmsg_op, recover_all,
+};
+use crate::queue::{
+    ConsumerEntry, EffectiveQueueLimits, InMemoryPayload, MessageStorage, QueueItem, QueueRuntime,
+    prepare_dead_letter_properties,
+};
+use crate::routing::{
+    extract_cc_bcc_and_strip, extract_consistent_hash_key, match_headers, match_topic,
+    select_consistent_hash_binding, select_random_binding,
+};
+use crate::stream::{StreamEntry, StreamInfo, StreamOffsetSpec, StreamQueueLog};
+use crate::types::{
+    BasicProperties, BindingDestinationType, BindingMeta, BrokerOverview, ChannelEvent,
+    ChannelSnapshot, ConnectionRegistration, ConnectionSnapshot, ConsumeOptions, ConsumerSnapshot,
+    DeliveredMessage, ExchangeDeclareOptions, ExchangeMeta, ExchangeType, FieldTable, FieldValue,
+    GetMessageResult, OverflowBehavior, PermissionMeta, PolicyMeta, PublishOutcome, PublishRequest,
+    QueueDeclareOptions, QueueDeclareResult, QueueMeta, QueueStatsSnapshot, QueueType,
+    ReturnedMessage, RmqCommand, RmqQuorumCommitHook, RmqReplicationHook, RuntimeParameter,
+    UserMeta, VHostMeta, compute_properties_key,
+};
+
+const BUILTIN_EXCHANGES: [(&str, ExchangeType); 6] = [
+    ("", ExchangeType::Direct),
+    ("amq.direct", ExchangeType::Direct),
+    ("amq.fanout", ExchangeType::Fanout),
+    ("amq.topic", ExchangeType::Topic),
+    ("amq.headers", ExchangeType::Headers),
+    ("amq.match", ExchangeType::Headers),
+];
+
+#[derive(Debug, Clone, Copy)]
+pub enum PermissionKind {
+    Configure,
+    Write,
+    Read,
+}
+
+#[derive(Debug, Clone)]
+enum TxAction {
+    Publish(Box<PublishRequest>),
+    Ack {
+        delivery_tag: u64,
+        multiple: bool,
+    },
+    Nack {
+        delivery_tag: u64,
+        multiple: bool,
+        requeue: bool,
+    },
+    Reject {
+        delivery_tag: u64,
+        requeue: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct UnackedEntry {
+    queue_name: String,
+    consumer_tag: String,
+    item: QueueItem,
+}
+
+struct ConnectionRuntime {
+    id: u64,
+    name: String,
+    vhost: String,
+    user: String,
+    peer_host: String,
+    peer_port: u16,
+    client_properties: FieldTable,
+    connected_at: u64,
+    frame_max: u32,
+    heartbeat: u16,
+    channels: HashSet<u16>,
+    exclusive_queues: Vec<(String, String)>,
+    force_close_tx: watch::Sender<bool>,
+}
+
+struct ChannelRuntime {
+    conn_id: u64,
+    channel_id: u16,
+    vhost: String,
+    user: String,
+    prefetch_count: u16,
+    prefetch_size: u32,
+    global_prefetch_count: u16,
+    global_prefetch_size: u32,
+    flow_active: bool,
+    confirm_mode: bool,
+    next_publish_seq: u64,
+    tx_mode: bool,
+    tx_actions: Vec<TxAction>,
+    next_delivery_tag: u64,
+    unacked: BTreeMap<u64, UnackedEntry>,
+    consumers: HashMap<String, String>,
+    event_tx: mpsc::UnboundedSender<(u16, ChannelEvent)>,
+}
+
+struct DelayedItem {
+    id: u64,
+    deliver_at_ms: u64,
+    vhost: String,
+    exchange: String,
+    routing_key: String,
+    mandatory: bool,
+    immediate: bool,
+    origin_connection_id: Option<u64>,
+    persisted_in_kv: bool,
+    storage: MessageStorage,
+}
+
+#[derive(Debug)]
+struct DeadLetterTask {
+    vhost: String,
+    dlx_exchange: String,
+    dlx_routing_key: String,
+    source_queue: String,
+    original_exchange: String,
+    original_routing_key: String,
+    reason: &'static str,
+    storage: MessageStorage,
+}
+
+struct ExchangeRuntime {
+    meta: ExchangeMeta,
+    had_source_bindings: bool,
+}
+
+type OutboundEvent = (mpsc::UnboundedSender<(u16, ChannelEvent)>, (u16, ChannelEvent));
+
+struct BrokerState {
+    vhosts: BTreeMap<String, VHostMeta>,
+    users: BTreeMap<String, UserMeta>,
+    /// Key: `(vhost, user)`
+    permissions: BTreeMap<(String, String), PermissionMeta>,
+    /// Key: `username` for currently authenticated OAuth2/JWT sessions.
+    jwt_grants: HashMap<String, VerifiedJwt>,
+    /// Key: `(vhost, policy_name)`
+    policies: BTreeMap<(String, String), PolicyMeta>,
+    /// Key: `(component, vhost, name)`
+    parameters: BTreeMap<(String, String, String), RuntimeParameter>,
+    /// Key: `(vhost, exchange_name)`
+    exchanges: BTreeMap<(String, String), ExchangeRuntime>,
+    /// Key: `(vhost, queue_name)`
+    queues: BTreeMap<(String, String), QueueRuntime>,
+    /// Key: `(vhost, source, dest_type, destination, properties_key)`
+    bindings: BTreeMap<(String, String, BindingDestinationType, String, String), BindingMeta>,
+    /// Key: `(deliver_at_ms, delayed_id)`
+    delayed: BTreeMap<(u64, u64), DelayedItem>,
+    connections: BTreeMap<u64, ConnectionRuntime>,
+    channels: BTreeMap<(u64, u16), ChannelRuntime>,
+    /// Dead-letter tasks queued by synchronous paths (e.g. channel close exceeding `x-delivery-limit`).
+    pending_dead_letters: Vec<DeadLetterTask>,
+}
+
+impl BrokerState {
+    fn new() -> Self {
+        Self {
+            vhosts: BTreeMap::new(),
+            users: BTreeMap::new(),
+            permissions: BTreeMap::new(),
+            jwt_grants: HashMap::new(),
+            policies: BTreeMap::new(),
+            parameters: BTreeMap::new(),
+            exchanges: BTreeMap::new(),
+            queues: BTreeMap::new(),
+            bindings: BTreeMap::new(),
+            delayed: BTreeMap::new(),
+            connections: BTreeMap::new(),
+            channels: BTreeMap::new(),
+            pending_dead_letters: Vec::new(),
+        }
+    }
+
+    fn matching_policy(&self, vhost: &str, name: &str, kind: &str) -> Option<&PolicyMeta> {
+        let mut best: Option<&PolicyMeta> = None;
+        for ((pv, _), policy) in &self.policies {
+            if pv != vhost {
+                continue;
+            }
+            let applies = match policy.apply_to.as_str() {
+                "all" => true,
+                "queues" => kind == "queues",
+                "exchanges" => kind == "exchanges",
+                "classic_queues" => kind == "queues",
+                "quorum_queues" => kind == "queues",
+                _ => false,
+            };
+            if !applies {
+                continue;
+            }
+            if regex_is_match(&policy.pattern, name)
+                && best.is_none_or(|b| policy.priority > b.priority)
+            {
+                best = Some(policy);
+            }
+        }
+        best
+    }
+
+    fn effective_queue_limits(&self, vhost: &str, queue_name: &str) -> Option<EffectiveQueueLimits> {
+        let q = self.queues.get(&(vhost.to_owned(), queue_name.to_owned()))?;
+        let policy = self.matching_policy(vhost, queue_name, "queues");
+        Some(EffectiveQueueLimits::compute(&q.meta, policy))
+    }
+
+    fn alternate_exchange(&self, vhost: &str, exchange: &ExchangeMeta) -> Option<String> {
+        if let Some(ae) = exchange
+            .arguments
+            .get("alternate-exchange")
+            .and_then(FieldValue::as_str)
+            && !ae.is_empty()
+        {
+            return Some(ae.to_owned());
+        }
+        self.matching_policy(vhost, &exchange.name, "exchanges")
+            .and_then(|p| p.definition.get("alternate-exchange"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    }
+
+    fn check_permission(
+        &self,
+        user: Option<&str>,
+        vhost: &str,
+        resource: &str,
+        kind: PermissionKind,
+        class_id: u16,
+        method_id: u16,
+    ) -> RmqResult<()> {
+        let Some(username) = user else {
+            return Ok(());
+        };
+        if let Some(jwt) = self.jwt_grants.get(username) {
+            let now_secs = now_millis() / 1000;
+            if now_secs >= jwt.exp {
+                return Err(AmqpError::access_refused(
+                    class_id,
+                    method_id,
+                    format!("ACCESS_REFUSED - JWT token expired for user '{username}'"),
+                ));
+            }
+            let action = match kind {
+                PermissionKind::Configure => JwtPermAction::Configure,
+                PermissionKind::Write => JwtPermAction::Write,
+                PermissionKind::Read => JwtPermAction::Read,
+            };
+            if jwt_has_permission(jwt, vhost, resource, action) {
+                return Ok(());
+            }
+            let op_name = match kind {
+                PermissionKind::Configure => "configure",
+                PermissionKind::Write => "write",
+                PermissionKind::Read => "read",
+            };
+            return Err(AmqpError::access_refused(
+                class_id,
+                method_id,
+                format!(
+                    "ACCESS_REFUSED - JWT {op_name} access to '{resource}' in vhost '{vhost}' refused for user '{username}'"
+                ),
+            ));
+        }
+        let Some(perm) = self
+            .permissions
+            .get(&(vhost.to_owned(), username.to_owned()))
+        else {
+            return Err(AmqpError::access_refused(
+                class_id,
+                method_id,
+                format!("ACCESS_REFUSED - user '{username}' has no permissions on vhost '{vhost}'"),
+            ));
+        };
+        let pattern = match kind {
+            PermissionKind::Configure => &perm.configure,
+            PermissionKind::Write => &perm.write,
+            PermissionKind::Read => &perm.read,
+        };
+        if regex_is_match(pattern, resource) {
+            Ok(())
+        } else {
+            let op_name = match kind {
+                PermissionKind::Configure => "configure",
+                PermissionKind::Write => "write",
+                PermissionKind::Read => "read",
+            };
+            Err(AmqpError::access_refused(
+                class_id,
+                method_id,
+                format!(
+                    "ACCESS_REFUSED - {op_name} access to '{resource}' in vhost '{vhost}' refused for user '{username}'"
+                ),
+            ))
+        }
+    }
+
+    /// Resolve target queue names for a message published to `(vhost, exchange_name)` using
+    /// BFS with visited-set cycle detection for Exchange-to-Exchange bindings and
+    /// `alternate-exchange` fallback.
+    fn resolve_routes(
+        &self,
+        vhost: &str,
+        exchange_name: &str,
+        routing_keys: &[String],
+        headers: Option<&FieldTable>,
+        bypass_delay_check: bool,
+    ) -> RmqResult<RouteResolution> {
+        let Some(root_ex) = self
+            .exchanges
+            .get(&(vhost.to_owned(), exchange_name.to_owned()))
+        else {
+            return Err(AmqpError::not_found(
+                60,
+                40,
+                format!("NOT_FOUND - no exchange '{exchange_name}' in vhost '{vhost}'"),
+            ));
+        };
+
+        if root_ex.meta.exchange_type == ExchangeType::DelayedMessage && !bypass_delay_check {
+            let delay_ms = headers
+                .and_then(|h| h.get("x-delay"))
+                .and_then(FieldValue::as_i64)
+                .unwrap_or(0);
+            if delay_ms > 0 {
+                return Ok(RouteResolution::Delayed {
+                    delay_ms: delay_ms as u64,
+                    exchange_durable: root_ex.meta.durable,
+                });
+            }
+        }
+
+        let mut target_queues: Vec<String> = Vec::new();
+        let mut target_set: HashSet<String> = HashSet::new();
+        let mut visited_exchanges: HashSet<String> = HashSet::new();
+
+        self.traverse_exchange(
+            vhost,
+            exchange_name,
+            routing_keys,
+            headers,
+            &mut visited_exchanges,
+            &mut target_set,
+            &mut target_queues,
+        );
+
+        Ok(RouteResolution::Queues(target_queues))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn traverse_exchange(
+        &self,
+        vhost: &str,
+        exchange_name: &str,
+        routing_keys: &[String],
+        headers: Option<&FieldTable>,
+        visited_exchanges: &mut HashSet<String>,
+        target_set: &mut HashSet<String>,
+        target_queues: &mut Vec<String>,
+    ) {
+        if !visited_exchanges.insert(exchange_name.to_owned()) {
+            // Cycle detected in Exchange-to-Exchange bindings or alternate-exchange chain.
+            return;
+        }
+        let Some(ex_rt) = self
+            .exchanges
+            .get(&(vhost.to_owned(), exchange_name.to_owned()))
+        else {
+            return;
+        };
+
+        let before_count = target_queues.len();
+
+        // Default exchange "" routes directly to the queue whose name equals any routing key.
+        if exchange_name.is_empty() {
+            for rk in routing_keys {
+                if self.queues.contains_key(&(vhost.to_owned(), rk.clone()))
+                    && target_set.insert(rk.clone())
+                {
+                    target_queues.push(rk.clone());
+                }
+            }
+        } else {
+            let effective_type = match ex_rt.meta.exchange_type {
+                ExchangeType::DelayedMessage => ex_rt
+                    .meta
+                    .arguments
+                    .get("x-delayed-type")
+                    .and_then(FieldValue::as_str)
+                    .and_then(ExchangeType::parse)
+                    .unwrap_or(ExchangeType::Direct),
+                other => other,
+            };
+
+            let mut matched_exchanges: Vec<String> = Vec::new();
+
+            match effective_type {
+                ExchangeType::ConsistentHash => {
+                    let bindings: Vec<&BindingMeta> = self
+                        .bindings
+                        .iter()
+                        .filter(|((bv, bs, _, _, _), _)| bv == vhost && bs == exchange_name)
+                        .map(|(_, b)| b)
+                        .collect();
+                    if !bindings.is_empty() {
+                        let keys: Vec<&str> = if routing_keys.is_empty() {
+                            vec![""]
+                        } else {
+                            routing_keys.iter().map(String::as_str).collect()
+                        };
+                        for rk in keys {
+                            let hash_input =
+                                extract_consistent_hash_key(&ex_rt.meta.arguments, rk, headers);
+                            if let Some(binding) =
+                                select_consistent_hash_binding(&bindings, &hash_input)
+                            {
+                                match binding.destination_type {
+                                    BindingDestinationType::Queue => {
+                                        if self.queues.contains_key(&(
+                                            vhost.to_owned(),
+                                            binding.destination.clone(),
+                                        )) && target_set.insert(binding.destination.clone())
+                                        {
+                                            target_queues.push(binding.destination.clone());
+                                        }
+                                    }
+                                    BindingDestinationType::Exchange => {
+                                        matched_exchanges.push(binding.destination.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ExchangeType::Random => {
+                    let bindings: Vec<&BindingMeta> = self
+                        .bindings
+                        .iter()
+                        .filter(|((bv, bs, _, _, _), _)| bv == vhost && bs == exchange_name)
+                        .map(|(_, b)| b)
+                        .collect();
+                    if let Some(binding) = select_random_binding(&bindings) {
+                        match binding.destination_type {
+                            BindingDestinationType::Queue => {
+                                if self
+                                    .queues
+                                    .contains_key(&(vhost.to_owned(), binding.destination.clone()))
+                                    && target_set.insert(binding.destination.clone())
+                                {
+                                    target_queues.push(binding.destination.clone());
+                                }
+                            }
+                            BindingDestinationType::Exchange => {
+                                matched_exchanges.push(binding.destination.clone());
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    for ((bv, bs, _, _, _), binding) in &self.bindings {
+                        if bv != vhost || bs != exchange_name {
+                            continue;
+                        }
+                        let matched = match effective_type {
+                            ExchangeType::Fanout => true,
+                            ExchangeType::Direct => {
+                                routing_keys.iter().any(|rk| rk == &binding.routing_key)
+                            }
+                            ExchangeType::Topic => routing_keys
+                                .iter()
+                                .any(|rk| match_topic(&binding.routing_key, rk)),
+                            ExchangeType::Headers => match_headers(&binding.arguments, headers),
+                            ExchangeType::DelayedMessage
+                            | ExchangeType::ConsistentHash
+                            | ExchangeType::Random => false,
+                        };
+                        if !matched {
+                            continue;
+                        }
+                        match binding.destination_type {
+                            BindingDestinationType::Queue => {
+                                if self
+                                    .queues
+                                    .contains_key(&(vhost.to_owned(), binding.destination.clone()))
+                                    && target_set.insert(binding.destination.clone())
+                                {
+                                    target_queues.push(binding.destination.clone());
+                                }
+                            }
+                            BindingDestinationType::Exchange => {
+                                matched_exchanges.push(binding.destination.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            for next_ex in matched_exchanges {
+                self.traverse_exchange(
+                    vhost,
+                    &next_ex,
+                    routing_keys,
+                    headers,
+                    visited_exchanges,
+                    target_set,
+                    target_queues,
+                );
+            }
+        }
+
+        // Alternate exchange fallback if this exchange routed to zero queues.
+        if target_queues.len() == before_count
+            && let Some(ae) = self.alternate_exchange(vhost, &ex_rt.meta)
+        {
+            self.traverse_exchange(
+                vhost,
+                &ae,
+                routing_keys,
+                headers,
+                visited_exchanges,
+                target_set,
+                target_queues,
+            );
+        }
+    }
+}
+
+enum RouteResolution {
+    Delayed {
+        delay_ms: u64,
+        exchange_durable: bool,
+    },
+    Queues(Vec<String>),
+}
+
+struct InFlightDiskGuard<'a>(&'a AtomicUsize);
+
+impl Drop for InFlightDiskGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Core RabbitMQ-compatible message broker engine backed by `RedbKvStore` + `SegmentLog`.
+pub struct RabbitMqBroker {
+    config: RabbitMqConfig,
+    node_name: String,
+    cluster_name: RwLock<String>,
+    kv: Arc<RedbKvStore>,
+    log: Arc<SegmentLog>,
+    streams_dir: PathBuf,
+    storage_log_cfg: SegmentLogConfig,
+    streams: RwLock<HashMap<(String, String), Arc<StreamQueueLog>>>,
+    state: Mutex<BrokerState>,
+    next_msg_id: AtomicU64,
+    next_conn_id: AtomicU64,
+    next_delayed_id: AtomicU64,
+    in_flight_disk_publishes: AtomicUsize,
+    blocked_tx: watch::Sender<(bool, String)>,
+    params_changed_tx: watch::Sender<u64>,
+    params_revision: AtomicU64,
+    replication_hook: RwLock<Option<RmqReplicationHook>>,
+    quorum_commit_hook: RwLock<Option<RmqQuorumCommitHook>>,
+    shutdown_tx: watch::Sender<bool>,
+    maintenance_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl RabbitMqBroker {
+    /// Open or recover the RabbitMQ engine from the isolated RabbitMQ storage namespaces.
+    pub fn open(cfg: &RustMqConfig, storage: Arc<StorageHub>) -> Result<Arc<Self>> {
+        let log = storage.rabbitmq_log().ok_or_else(|| {
+            RustMqError::Config(
+                "cannot open RabbitMqBroker: rabbitmq storage log is disabled in StorageHub".into(),
+            )
+        })?;
+        let kv = storage.meta_kv();
+        let streams_dir = cfg.rabbitmq_data_dir().join("streams");
+        let storage_log_cfg = SegmentLogConfig::from_storage_config(&cfg.storage)?;
+
+        let recovered = recover_all(&kv)?;
+        let mut state = BrokerState::new();
+        let mut streams_map: HashMap<(String, String), Arc<StreamQueueLog>> = HashMap::new();
+        let mut max_msg_id: u64 = 0;
+        let mut max_delayed_id: u64 = 0;
+
+        for vh in recovered.vhosts {
+            state.vhosts.insert(vh.name.clone(), vh);
+        }
+        for u in recovered.users {
+            state.users.insert(u.name.clone(), u);
+        }
+        for p in recovered.permissions {
+            state
+                .permissions
+                .insert((p.vhost.clone(), p.user.clone()), p);
+        }
+        for pol in recovered.policies {
+            state
+                .policies
+                .insert((pol.vhost.clone(), pol.name.clone()), pol);
+        }
+        for param in recovered.parameters {
+            state.parameters.insert(
+                (
+                    param.component.clone(),
+                    param.vhost.clone(),
+                    param.name.clone(),
+                ),
+                param,
+            );
+        }
+        for ex in recovered.exchanges {
+            state.exchanges.insert(
+                (ex.vhost.clone(), ex.name.clone()),
+                ExchangeRuntime {
+                    meta: ex,
+                    had_source_bindings: false,
+                },
+            );
+        }
+        for q in recovered.queues {
+            if q.queue_type == QueueType::Stream {
+                let slog = StreamQueueLog::open(
+                    &streams_dir,
+                    &q.vhost,
+                    &q.name,
+                    storage_log_cfg.clone(),
+                )?;
+                streams_map.insert((q.vhost.clone(), q.name.clone()), Arc::new(slog));
+            }
+            state
+                .queues
+                .insert((q.vhost.clone(), q.name.clone()), QueueRuntime::new(q));
+        }
+        for b in recovered.bindings {
+            if let Some(ex) = state
+                .exchanges
+                .get_mut(&(b.vhost.clone(), b.source.clone()))
+            {
+                ex.had_source_bindings = true;
+            }
+            state.bindings.insert(
+                (
+                    b.vhost.clone(),
+                    b.source.clone(),
+                    b.destination_type,
+                    b.destination.clone(),
+                    b.properties_key.clone(),
+                ),
+                b,
+            );
+        }
+
+        // Recover durable queue index pointers referencing SegmentLog offsets.
+        let min_off = log.min_offset();
+        let committed_off = log.committed_offset();
+        let mut stale_kv_ops = Vec::new();
+        let mut recovered_msgs = 0usize;
+
+        for (vhost, queue_name, entry) in recovered.queue_entries {
+            max_msg_id = max_msg_id.max(entry.msg_id);
+            if entry.log_offset < min_off || entry.log_offset >= committed_off {
+                stale_kv_ops.push(del_qmsg_op(&vhost, &queue_name, entry.msg_id));
+                continue;
+            }
+            let limits = state
+                .effective_queue_limits(&vhost, &queue_name)
+                .unwrap_or_default();
+            if let Some(q) = state.queues.get_mut(&(vhost.clone(), queue_name.clone())) {
+                let item = QueueItem {
+                    msg_id: entry.msg_id,
+                    exchange: entry.exchange,
+                    routing_key: entry.routing_key,
+                    priority: entry.priority,
+                    redelivered: entry.redelivered,
+                    delivery_count: entry.delivery_count,
+                    origin_connection_id: None,
+                    enqueue_ts_ms: entry.enqueue_ts_ms,
+                    expire_at_ms: entry.expire_at_ms,
+                    persisted_in_kv: true,
+                    storage: MessageStorage::Disk {
+                        log_offset: entry.log_offset,
+                        log_bytes: entry.log_bytes,
+                        body_len: entry.body_len,
+                    },
+                };
+                q.store.push_back(item, limits.max_priority);
+                recovered_msgs += 1;
+            } else {
+                stale_kv_ops.push(del_qmsg_op(&vhost, &queue_name, entry.msg_id));
+            }
+        }
+
+        for d in recovered.delayed {
+            max_delayed_id = max_delayed_id.max(d.id);
+            if d.log_offset < min_off || d.log_offset >= committed_off {
+                stale_kv_ops.push(del_meta_op(key_delayed(d.deliver_at_ms, d.id)));
+                continue;
+            }
+            state.delayed.insert(
+                (d.deliver_at_ms, d.id),
+                DelayedItem {
+                    id: d.id,
+                    deliver_at_ms: d.deliver_at_ms,
+                    vhost: d.vhost,
+                    exchange: d.exchange,
+                    routing_key: d.routing_key,
+                    mandatory: d.mandatory,
+                    immediate: d.immediate,
+                    origin_connection_id: None,
+                    persisted_in_kv: true,
+                    storage: MessageStorage::Disk {
+                        log_offset: d.log_offset,
+                        log_bytes: d.log_bytes,
+                        body_len: d.body_len,
+                    },
+                },
+            );
+        }
+
+        // Bootstrap default vhost, default user, default permissions, and built-in exchanges.
+        let mut init_ops = stale_kv_ops;
+        let default_vhost = cfg.rabbitmq.default_vhost.clone();
+        if !state.vhosts.contains_key(&default_vhost) {
+            let vh = VHostMeta {
+                name: default_vhost.clone(),
+                description: "Default virtual host".into(),
+                tags: Vec::new(),
+                default_queue_type: "classic".into(),
+                tracing: false,
+            };
+            init_ops.push(put_meta_op(key_vhost(&vh.name), &vh)?);
+            state.vhosts.insert(vh.name.clone(), vh);
+        }
+
+        let default_user = cfg.rabbitmq.default_user.clone();
+        if !state.users.contains_key(&default_user) {
+            let user = UserMeta {
+                name: default_user.clone(),
+                password_hash: hash_password(&cfg.rabbitmq.default_pass),
+                hashing_algorithm: RABBIT_HASH_ALGO.into(),
+                tags: vec!["administrator".into()],
+            };
+            init_ops.push(put_meta_op(key_user(&user.name), &user)?);
+            state.users.insert(user.name.clone(), user);
+        }
+
+        if !state
+            .permissions
+            .contains_key(&(default_vhost.clone(), default_user.clone()))
+        {
+            let perm = PermissionMeta {
+                user: default_user.clone(),
+                vhost: default_vhost.clone(),
+                configure: ".*".into(),
+                write: ".*".into(),
+                read: ".*".into(),
+            };
+            init_ops.push(put_meta_op(key_perm(&perm.vhost, &perm.user), &perm)?);
+            state
+                .permissions
+                .insert((perm.vhost.clone(), perm.user.clone()), perm);
+        }
+
+        let vhost_names: Vec<String> = state.vhosts.keys().cloned().collect();
+        for vh in &vhost_names {
+            ensure_builtin_exchanges(&mut state, vh, &mut init_ops)?;
+        }
+
+        if !init_ops.is_empty() {
+            kv.write_batch(&init_ops)?;
+        }
+
+        let (blocked_tx, _) = watch::channel((false, String::new()));
+        let (params_changed_tx, _) = watch::channel(0u64);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let broker = Arc::new(Self {
+            config: cfg.rabbitmq.clone(),
+            node_name: format!("rabbit@node-{}", cfg.node.node_id),
+            cluster_name: RwLock::new(format!("rustmq-node-{}", cfg.node.node_id)),
+            kv,
+            log,
+            streams_dir,
+            storage_log_cfg,
+            streams: RwLock::new(streams_map),
+            state: Mutex::new(state),
+            next_msg_id: AtomicU64::new(max_msg_id + 1),
+            next_conn_id: AtomicU64::new(1),
+            next_delayed_id: AtomicU64::new(max_delayed_id + 1),
+            in_flight_disk_publishes: AtomicUsize::new(0),
+            blocked_tx,
+            params_changed_tx,
+            params_revision: AtomicU64::new(0),
+            replication_hook: RwLock::new(None),
+            quorum_commit_hook: RwLock::new(None),
+            shutdown_tx,
+            maintenance_handle: Mutex::new(None),
+        });
+
+        info!(
+            vhosts = vhost_names.len(),
+            recovered_messages = recovered_msgs,
+            "RabbitMQ broker engine initialized"
+        );
+
+        // Spawn background maintenance task when running inside a Tokio runtime.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let b = Arc::clone(&broker);
+            let task = handle.spawn(async move {
+                b.run_maintenance_loop(shutdown_rx).await;
+            });
+            *broker.maintenance_handle.lock() = Some(task);
+        }
+
+        Ok(broker)
+    }
+
+    pub fn config(&self) -> &RabbitMqConfig {
+        &self.config
+    }
+
+    pub fn node_name(&self) -> &str {
+        &self.node_name
+    }
+
+    pub fn cluster_name(&self) -> String {
+        self.cluster_name.read().clone()
+    }
+
+    pub fn set_cluster_name(&self, name: impl Into<String>) {
+        *self.cluster_name.write() = name.into();
+    }
+
+    /// Gracefully stop background maintenance, requeue in-flight messages, and flush log.
+    pub async fn shutdown(&self) -> Result<()> {
+        let _ = self.shutdown_tx.send_replace(true);
+        let handle = self.maintenance_handle.lock().take();
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
+
+        let conn_ids: Vec<u64> = self.state.lock().connections.keys().copied().collect();
+        for conn_id in conn_ids {
+            self.close_connection(conn_id);
+        }
+
+        let open_streams: Vec<Arc<StreamQueueLog>> = self.streams.read().values().cloned().collect();
+        for s in open_streams {
+            s.close().await?;
+        }
+
+        self.log.sync().await?;
+        info!("RabbitMQ broker engine stopped cleanly");
+        Ok(())
+    }
+
+    /// Set or clear the broker backpressure blocked state (`Connection.Blocked`/`Unblocked`).
+    pub fn set_blocked(&self, blocked: bool, reason: impl Into<String>) {
+        let reason_str = if blocked { reason.into() } else { String::new() };
+        let _ = self.blocked_tx.send_replace((blocked, reason_str));
+    }
+
+    pub fn is_blocked(&self) -> (bool, String) {
+        self.blocked_tx.borrow().clone()
+    }
+
+    pub fn subscribe_blocked(&self) -> watch::Receiver<(bool, String)> {
+        self.blocked_tx.subscribe()
+    }
+
+    /// Install or clear an optional replication hook invoked on local replicated mutations.
+    pub fn set_replication_hook(&self, hook: Option<RmqReplicationHook>) {
+        *self.replication_hook.write() = hook;
+    }
+
+    /// Install or clear a synchronous Raft majority commit hook for `QueueType::Quorum` publishes.
+    pub fn set_quorum_commit_hook(&self, hook: Option<RmqQuorumCommitHook>) {
+        *self.quorum_commit_hook.write() = hook;
+    }
+
+    fn emit_replication(&self, cmd: RmqCommand) -> RmqResult<()> {
+        let hook = self.replication_hook.read().clone();
+        if let Some(cb) = hook {
+            cb(cmd).map_err(AmqpError::from)?;
+        }
+        Ok(())
+    }
+
+    /// Apply a replicated state transition command (Phase 4 Multi-Raft integration).
+    pub async fn apply_replicated_command(&self, cmd: RmqCommand) -> Result<()> {
+        match cmd {
+            RmqCommand::CreateVHost(meta) => {
+                self.put_vhost_inner(meta, false)
+                    .map_err(AmqpError::into_rustmq_error)?;
+            }
+            RmqCommand::DeleteVHost { name } => {
+                self.delete_vhost_inner(&name, false)
+                    .map_err(AmqpError::into_rustmq_error)?;
+            }
+            RmqCommand::PutUser(meta) => {
+                self.put_user_meta_inner(meta, false)
+                    .map_err(AmqpError::into_rustmq_error)?;
+            }
+            RmqCommand::DeleteUser { name } => {
+                self.delete_user_inner(&name, false)
+                    .map_err(AmqpError::into_rustmq_error)?;
+            }
+            RmqCommand::SetPermission(meta) => {
+                self.set_permission_inner(meta, false)
+                    .map_err(AmqpError::into_rustmq_error)?;
+            }
+            RmqCommand::DeletePermission { vhost, user } => {
+                self.delete_permission_inner(&vhost, &user, false)
+                    .map_err(AmqpError::into_rustmq_error)?;
+            }
+            RmqCommand::PutPolicy(meta) => {
+                self.put_policy_inner(meta, false)
+                    .map_err(AmqpError::into_rustmq_error)?;
+            }
+            RmqCommand::DeletePolicy { vhost, name } => {
+                self.delete_policy_inner(&vhost, &name, false)
+                    .map_err(AmqpError::into_rustmq_error)?;
+            }
+            RmqCommand::DeclareExchange(meta) => {
+                self.declare_exchange_inner(
+                    None,
+                    &meta.vhost,
+                    &meta.name,
+                    ExchangeDeclareOptions {
+                        exchange_type: meta.exchange_type.as_str().to_owned(),
+                        passive: false,
+                        durable: meta.durable,
+                        auto_delete: meta.auto_delete,
+                        internal: meta.internal,
+                        arguments: meta.arguments,
+                    },
+                    false,
+                )
+                .map_err(AmqpError::into_rustmq_error)?;
+            }
+            RmqCommand::DeleteExchange { vhost, name } => {
+                self.delete_exchange_inner(None, &vhost, &name, false, false)
+                    .map_err(AmqpError::into_rustmq_error)?;
+            }
+            RmqCommand::DeclareQueue(meta) => {
+                self.declare_queue_inner(
+                    None,
+                    None,
+                    &meta.vhost,
+                    &meta.name,
+                    QueueDeclareOptions {
+                        passive: false,
+                        durable: meta.durable,
+                        exclusive: meta.exclusive,
+                        auto_delete: meta.auto_delete,
+                        arguments: meta.arguments,
+                    },
+                    false,
+                )
+                .map_err(AmqpError::into_rustmq_error)?;
+            }
+            RmqCommand::DeleteQueue { vhost, name } => {
+                self.delete_queue_inner(None, None, &vhost, &name, false, false, false, false)
+                    .map_err(AmqpError::into_rustmq_error)?;
+            }
+            RmqCommand::PurgeQueue { vhost, name } => {
+                self.purge_queue_inner(None, None, &vhost, &name, false)
+                    .map_err(AmqpError::into_rustmq_error)?;
+            }
+            RmqCommand::Bind(meta) => {
+                match meta.destination_type {
+                    BindingDestinationType::Queue => {
+                        self.bind_queue_inner(
+                            None,
+                            None,
+                            &meta.vhost,
+                            &meta.destination,
+                            &meta.source,
+                            &meta.routing_key,
+                            meta.arguments,
+                            false,
+                        )
+                        .map_err(AmqpError::into_rustmq_error)?;
+                    }
+                    BindingDestinationType::Exchange => {
+                        self.bind_exchange_inner(
+                            None,
+                            &meta.vhost,
+                            &meta.destination,
+                            &meta.source,
+                            &meta.routing_key,
+                            meta.arguments,
+                            false,
+                        )
+                        .map_err(AmqpError::into_rustmq_error)?;
+                    }
+                }
+            }
+            RmqCommand::Unbind {
+                vhost,
+                source,
+                destination,
+                destination_type,
+                routing_key,
+                arguments,
+            } => match destination_type {
+                BindingDestinationType::Queue => {
+                    self.unbind_queue_inner(
+                        None,
+                        None,
+                        &vhost,
+                        &destination,
+                        &source,
+                        &routing_key,
+                        &arguments,
+                        false,
+                    )
+                    .map_err(AmqpError::into_rustmq_error)?;
+                }
+                BindingDestinationType::Exchange => {
+                    self.unbind_exchange_inner(
+                        None,
+                        &vhost,
+                        &destination,
+                        &source,
+                        &routing_key,
+                        &arguments,
+                        false,
+                    )
+                    .map_err(AmqpError::into_rustmq_error)?;
+                }
+            },
+            RmqCommand::Enqueue {
+                vhost,
+                queue,
+                exchange,
+                routing_key,
+                properties,
+                body,
+            } => {
+                self.enqueue_direct_replicated(
+                    &vhost,
+                    &queue,
+                    &exchange,
+                    &routing_key,
+                    *properties,
+                    Bytes::from(body),
+                )
+                .await
+                .map_err(AmqpError::into_rustmq_error)?;
+            }
+            RmqCommand::Ack {
+                vhost,
+                queue,
+                message_id,
+            } => {
+                let mut state = self.state.lock();
+                if let Some(q) = state.queues.get_mut(&(vhost.clone(), queue.clone())) {
+                    let all = q.store.drain_all();
+                    let limits = state
+                        .effective_queue_limits(&vhost, &queue)
+                        .unwrap_or_default();
+                    let mut kv_ops = Vec::new();
+                    for item in all {
+                        if item.msg_id == message_id {
+                            if item.persisted_in_kv {
+                                kv_ops.push(del_qmsg_op(&vhost, &queue, item.msg_id));
+                            }
+                        } else if let Some(q2) =
+                            state.queues.get_mut(&(vhost.clone(), queue.clone()))
+                        {
+                            q2.store.push_back(item, limits.max_priority);
+                        }
+                    }
+                    if !kv_ops.is_empty() {
+                        self.kv.write_batch(&kv_ops)?;
+                    }
+                }
+            }
+            RmqCommand::Nack {
+                vhost,
+                queue,
+                message_id,
+                requeue,
+            } => {
+                if !requeue {
+                    let _ = self.kv.delete(
+                        rustmq_storage::KvNamespace::RabbitMqQueueState,
+                        &key_qmsg(&vhost, &queue, message_id),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // =========================================================================
+    // Authentication, VHosts, Users, Permissions, Policies
+    // =========================================================================
+
+    pub fn authenticate(&self, username: &str, password: &str) -> Option<UserMeta> {
+        let mut state = self.state.lock();
+
+        if self.config.jwt_auth.enabled && is_jwt_token(password) {
+            let now_secs = now_millis() / 1000;
+            if let Some(verified) = verify_hs256_jwt(password, &self.config.jwt_auth, now_secs) {
+                let effective_name = if !verified.subject.is_empty() {
+                    verified.subject.clone()
+                } else if !username.is_empty() {
+                    username.to_owned()
+                } else {
+                    "jwt-user".into()
+                };
+                let tags = verified.tags.clone();
+                state.jwt_grants.insert(effective_name.clone(), verified);
+                return Some(UserMeta {
+                    name: effective_name,
+                    password_hash: String::new(),
+                    hashing_algorithm: "oauth2_jwt_hs256".into(),
+                    tags,
+                });
+            }
+            // Reject invalid/expired JWT unless an explicit local user has a matching salted hash.
+        }
+
+        let user = state.users.get(username)?.clone();
+        if verify_password(password, &user.password_hash) {
+            state.jwt_grants.remove(username);
+            Some(user)
+        } else {
+            None
+        }
+    }
+
+    pub fn user_has_vhost_access(&self, username: &str, vhost: &str) -> RmqResult<()> {
+        let state = self.state.lock();
+        if !state.vhosts.contains_key(vhost) {
+            return Err(AmqpError::invalid_path(format!(
+                "NOT_ALLOWED - vhost '{vhost}' not found"
+            )));
+        }
+        if let Some(jwt) = state.jwt_grants.get(username) {
+            let now_secs = now_millis() / 1000;
+            if now_secs < jwt.exp && jwt_has_vhost_access(jwt, vhost) {
+                return Ok(());
+            }
+            return Err(AmqpError::not_allowed(
+                10,
+                40,
+                format!("NOT_ALLOWED - JWT access to vhost '{vhost}' refused for user '{username}'"),
+            ));
+        }
+        if !state
+            .permissions
+            .contains_key(&(vhost.to_owned(), username.to_owned()))
+        {
+            return Err(AmqpError::not_allowed(
+                10,
+                40,
+                format!("NOT_ALLOWED - access to vhost '{vhost}' refused for user '{username}'"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn list_vhosts(&self) -> Vec<VHostMeta> {
+        self.state.lock().vhosts.values().cloned().collect()
+    }
+
+    pub fn get_vhost(&self, name: &str) -> Option<VHostMeta> {
+        self.state.lock().vhosts.get(name).cloned()
+    }
+
+    pub fn put_vhost(&self, meta: VHostMeta) -> RmqResult<()> {
+        self.put_vhost_inner(meta, true)
+    }
+
+    fn put_vhost_inner(&self, meta: VHostMeta, replicate: bool) -> RmqResult<()> {
+        let mut kv_ops = Vec::new();
+        {
+            let mut state = self.state.lock();
+            kv_ops.push(put_meta_op(key_vhost(&meta.name), &meta)?);
+            state.vhosts.insert(meta.name.clone(), meta.clone());
+            ensure_builtin_exchanges(&mut state, &meta.name, &mut kv_ops)?;
+            self.kv.write_batch(&kv_ops)?;
+        }
+        if replicate {
+            self.emit_replication(RmqCommand::CreateVHost(meta))?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_vhost(&self, name: &str) -> RmqResult<bool> {
+        self.delete_vhost_inner(name, true)
+    }
+
+    fn delete_vhost_inner(&self, name: &str, replicate: bool) -> RmqResult<bool> {
+        let mut events = Vec::new();
+        let existed = {
+            let mut state = self.state.lock();
+            if state.vhosts.remove(name).is_none() {
+                return Ok(false);
+            }
+            let mut kv_ops = vec![del_meta_op(key_vhost(name))];
+
+            let perm_keys: Vec<_> = state
+                .permissions
+                .keys()
+                .filter(|(v, _)| v == name)
+                .cloned()
+                .collect();
+            for (v, u) in perm_keys {
+                state.permissions.remove(&(v.clone(), u.clone()));
+                kv_ops.push(del_meta_op(key_perm(&v, &u)));
+            }
+
+            let pol_keys: Vec<_> = state
+                .policies
+                .keys()
+                .filter(|(v, _)| v == name)
+                .cloned()
+                .collect();
+            for (v, p) in pol_keys {
+                state.policies.remove(&(v.clone(), p.clone()));
+                kv_ops.push(del_meta_op(key_policy(&v, &p)));
+            }
+
+            let param_keys: Vec<_> = state
+                .parameters
+                .keys()
+                .filter(|(_, v, _)| v == name)
+                .cloned()
+                .collect();
+            for (comp, v, pname) in param_keys {
+                state
+                    .parameters
+                    .remove(&(comp.clone(), v.clone(), pname.clone()));
+                kv_ops.push(del_meta_op(key_param(&comp, &v, &pname)));
+            }
+
+            let ex_keys: Vec<_> = state
+                .exchanges
+                .keys()
+                .filter(|(v, _)| v == name)
+                .cloned()
+                .collect();
+            for (v, e) in ex_keys {
+                state.exchanges.remove(&(v.clone(), e.clone()));
+                kv_ops.push(del_meta_op(key_exchange(&v, &e)));
+            }
+
+            let q_keys: Vec<_> = state
+                .queues
+                .keys()
+                .filter(|(v, _)| v == name)
+                .cloned()
+                .collect();
+            for (v, qname) in q_keys {
+                if let Some(q) = state.queues.remove(&(v.clone(), qname.clone())) {
+                    for c in &q.consumers {
+                        if let Some(ch) = state.channels.get_mut(&(c.connection_id, c.channel_id)) {
+                            ch.consumers.remove(&c.consumer_tag);
+                            events.push((
+                                ch.event_tx.clone(),
+                                (
+                                    ch.channel_id,
+                                    ChannelEvent::ConsumerCancelled {
+                                        consumer_tag: c.consumer_tag.clone(),
+                                    },
+                                ),
+                            ));
+                        }
+                    }
+                    kv_ops.push(del_meta_op(key_queue(&v, &qname)));
+                    let prefix = key_qmsg_prefix(&v, &qname);
+                    for (k, _) in self
+                        .kv
+                        .scan_prefix(KvNamespace::RabbitMqQueueState, &prefix)?
+                    {
+                        kv_ops.push(KvBatchOp::Delete {
+                            namespace: KvNamespace::RabbitMqQueueState,
+                            key: k,
+                        });
+                    }
+                    if q.meta.queue_type == QueueType::Stream {
+                        let soff_prefix = key_stream_offset_prefix(&v, &qname);
+                        for (k, _) in self
+                            .kv
+                            .scan_prefix(KvNamespace::RabbitMqQueueState, &soff_prefix)?
+                        {
+                            kv_ops.push(KvBatchOp::Delete {
+                                namespace: KvNamespace::RabbitMqQueueState,
+                                key: k,
+                            });
+                        }
+                        if let Some(slog) = self.streams.write().remove(&(v.clone(), qname.clone()))
+                        {
+                            let dir = slog.dir().to_path_buf();
+                            drop(slog);
+                            let _ = fs::remove_dir_all(dir);
+                        }
+                    }
+                }
+            }
+
+            let b_keys: Vec<_> = state
+                .bindings
+                .keys()
+                .filter(|(v, _, _, _, _)| v == name)
+                .cloned()
+                .collect();
+            for bk in b_keys {
+                if let Some(b) = state.bindings.remove(&bk) {
+                    kv_ops.push(del_meta_op(key_binding(
+                        &b.vhost,
+                        &b.source,
+                        b.destination_type,
+                        &b.destination,
+                        &b.properties_key,
+                    )));
+                }
+            }
+
+            self.kv.write_batch(&kv_ops)?;
+            true
+        };
+        flush_events(events);
+        if replicate && existed {
+            self.emit_replication(RmqCommand::DeleteVHost {
+                name: name.to_owned(),
+            })?;
+        }
+        Ok(existed)
+    }
+
+    pub fn list_users(&self) -> Vec<UserMeta> {
+        self.state.lock().users.values().cloned().collect()
+    }
+
+    pub fn get_user(&self, name: &str) -> Option<UserMeta> {
+        self.state.lock().users.get(name).cloned()
+    }
+
+    pub fn put_user(
+        &self,
+        name: &str,
+        password: Option<&str>,
+        password_hash: Option<&str>,
+        tags: Vec<String>,
+    ) -> RmqResult<UserMeta> {
+        let existing_hash = self
+            .state
+            .lock()
+            .users
+            .get(name)
+            .map(|u| u.password_hash.clone());
+        let final_hash = if let Some(pw) = password {
+            hash_password(pw)
+        } else if let Some(h) = password_hash {
+            h.to_owned()
+        } else if let Some(h) = existing_hash {
+            h
+        } else {
+            hash_password("")
+        };
+        let meta = UserMeta {
+            name: name.to_owned(),
+            password_hash: final_hash,
+            hashing_algorithm: RABBIT_HASH_ALGO.into(),
+            tags,
+        };
+        self.put_user_meta_inner(meta.clone(), true)?;
+        Ok(meta)
+    }
+
+    fn put_user_meta_inner(&self, meta: UserMeta, replicate: bool) -> RmqResult<()> {
+        {
+            let mut state = self.state.lock();
+            let op = put_meta_op(key_user(&meta.name), &meta)?;
+            self.kv.write_batch(&[op])?;
+            state.users.insert(meta.name.clone(), meta.clone());
+        }
+        if replicate {
+            self.emit_replication(RmqCommand::PutUser(meta))?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_user(&self, name: &str) -> RmqResult<bool> {
+        self.delete_user_inner(name, true)
+    }
+
+    fn delete_user_inner(&self, name: &str, replicate: bool) -> RmqResult<bool> {
+        let existed = {
+            let mut state = self.state.lock();
+            if state.users.remove(name).is_none() {
+                return Ok(false);
+            }
+            let mut ops = vec![del_meta_op(key_user(name))];
+            let perm_keys: Vec<_> = state
+                .permissions
+                .keys()
+                .filter(|(_, u)| u == name)
+                .cloned()
+                .collect();
+            for (v, u) in perm_keys {
+                state.permissions.remove(&(v.clone(), u.clone()));
+                ops.push(del_meta_op(key_perm(&v, &u)));
+            }
+            self.kv.write_batch(&ops)?;
+            true
+        };
+        if replicate && existed {
+            self.emit_replication(RmqCommand::DeleteUser {
+                name: name.to_owned(),
+            })?;
+        }
+        Ok(existed)
+    }
+
+    pub fn list_permissions(&self) -> Vec<PermissionMeta> {
+        self.state.lock().permissions.values().cloned().collect()
+    }
+
+    pub fn get_permission(&self, vhost: &str, user: &str) -> Option<PermissionMeta> {
+        self.state
+            .lock()
+            .permissions
+            .get(&(vhost.to_owned(), user.to_owned()))
+            .cloned()
+    }
+
+    pub fn set_permission(&self, perm: PermissionMeta) -> RmqResult<()> {
+        self.set_permission_inner(perm, true)
+    }
+
+    fn set_permission_inner(&self, perm: PermissionMeta, replicate: bool) -> RmqResult<()> {
+        {
+            let mut state = self.state.lock();
+            if !state.vhosts.contains_key(&perm.vhost) {
+                return Err(AmqpError::not_found(
+                    0,
+                    0,
+                    format!("vhost '{}' not found", perm.vhost),
+                ));
+            }
+            if !state.users.contains_key(&perm.user) {
+                return Err(AmqpError::not_found(
+                    0,
+                    0,
+                    format!("user '{}' not found", perm.user),
+                ));
+            }
+            let op = put_meta_op(key_perm(&perm.vhost, &perm.user), &perm)?;
+            self.kv.write_batch(&[op])?;
+            state
+                .permissions
+                .insert((perm.vhost.clone(), perm.user.clone()), perm.clone());
+        }
+        if replicate {
+            self.emit_replication(RmqCommand::SetPermission(perm))?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_permission(&self, vhost: &str, user: &str) -> RmqResult<bool> {
+        self.delete_permission_inner(vhost, user, true)
+    }
+
+    fn delete_permission_inner(&self, vhost: &str, user: &str, replicate: bool) -> RmqResult<bool> {
+        let existed = {
+            let mut state = self.state.lock();
+            if state
+                .permissions
+                .remove(&(vhost.to_owned(), user.to_owned()))
+                .is_none()
+            {
+                return Ok(false);
+            }
+            self.kv
+                .write_batch(&[del_meta_op(key_perm(vhost, user))])?;
+            true
+        };
+        if replicate && existed {
+            self.emit_replication(RmqCommand::DeletePermission {
+                vhost: vhost.to_owned(),
+                user: user.to_owned(),
+            })?;
+        }
+        Ok(existed)
+    }
+
+    pub fn list_policies(&self, vhost: Option<&str>) -> Vec<PolicyMeta> {
+        self.state
+            .lock()
+            .policies
+            .values()
+            .filter(|p| vhost.is_none_or(|v| p.vhost == v))
+            .cloned()
+            .collect()
+    }
+
+    pub fn get_policy(&self, vhost: &str, name: &str) -> Option<PolicyMeta> {
+        self.state
+            .lock()
+            .policies
+            .get(&(vhost.to_owned(), name.to_owned()))
+            .cloned()
+    }
+
+    pub fn put_policy(&self, policy: PolicyMeta) -> RmqResult<()> {
+        self.put_policy_inner(policy, true)
+    }
+
+    fn put_policy_inner(&self, policy: PolicyMeta, replicate: bool) -> RmqResult<()> {
+        {
+            let mut state = self.state.lock();
+            if !state.vhosts.contains_key(&policy.vhost) {
+                return Err(AmqpError::not_found(
+                    0,
+                    0,
+                    format!("vhost '{}' not found", policy.vhost),
+                ));
+            }
+            let op = put_meta_op(key_policy(&policy.vhost, &policy.name), &policy)?;
+            self.kv.write_batch(&[op])?;
+            state
+                .policies
+                .insert((policy.vhost.clone(), policy.name.clone()), policy.clone());
+        }
+        if replicate {
+            self.emit_replication(RmqCommand::PutPolicy(policy))?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_policy(&self, vhost: &str, name: &str) -> RmqResult<bool> {
+        self.delete_policy_inner(vhost, name, true)
+    }
+
+    fn delete_policy_inner(&self, vhost: &str, name: &str, replicate: bool) -> RmqResult<bool> {
+        let existed = {
+            let mut state = self.state.lock();
+            if state
+                .policies
+                .remove(&(vhost.to_owned(), name.to_owned()))
+                .is_none()
+            {
+                return Ok(false);
+            }
+            self.kv
+                .write_batch(&[del_meta_op(key_policy(vhost, name))])?;
+            true
+        };
+        if replicate && existed {
+            self.emit_replication(RmqCommand::DeletePolicy {
+                vhost: vhost.to_owned(),
+                name: name.to_owned(),
+            })?;
+        }
+        Ok(existed)
+    }
+
+    // =========================================================================
+    // Runtime Parameters (Dynamic Shovel / Federation / Plugin Configuration)
+    // =========================================================================
+
+    pub fn list_parameters(
+        &self,
+        component: Option<&str>,
+        vhost: Option<&str>,
+    ) -> Vec<RuntimeParameter> {
+        self.state
+            .lock()
+            .parameters
+            .values()
+            .filter(|p| {
+                component.is_none_or(|c| p.component == c) && vhost.is_none_or(|v| p.vhost == v)
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn get_parameter(
+        &self,
+        component: &str,
+        vhost: &str,
+        name: &str,
+    ) -> Option<RuntimeParameter> {
+        self.state
+            .lock()
+            .parameters
+            .get(&(component.to_owned(), vhost.to_owned(), name.to_owned()))
+            .cloned()
+    }
+
+    pub fn put_parameter(&self, param: RuntimeParameter) -> RmqResult<()> {
+        {
+            let mut state = self.state.lock();
+            if !state.vhosts.contains_key(&param.vhost) {
+                return Err(AmqpError::not_found(
+                    0,
+                    0,
+                    format!("vhost '{}' not found", param.vhost),
+                ));
+            }
+            let op = put_meta_op(
+                key_param(&param.component, &param.vhost, &param.name),
+                &param,
+            )?;
+            self.kv.write_batch(&[op])?;
+            state.parameters.insert(
+                (
+                    param.component.clone(),
+                    param.vhost.clone(),
+                    param.name.clone(),
+                ),
+                param,
+            );
+        }
+        let rev = self.params_revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.params_changed_tx.send_replace(rev);
+        Ok(())
+    }
+
+    pub fn delete_parameter(&self, component: &str, vhost: &str, name: &str) -> RmqResult<bool> {
+        let existed = {
+            let mut state = self.state.lock();
+            if state
+                .parameters
+                .remove(&(component.to_owned(), vhost.to_owned(), name.to_owned()))
+                .is_none()
+            {
+                return Ok(false);
+            }
+            self.kv
+                .write_batch(&[del_meta_op(key_param(component, vhost, name))])?;
+            true
+        };
+        if existed {
+            let rev = self.params_revision.fetch_add(1, Ordering::Relaxed) + 1;
+            let _ = self.params_changed_tx.send_replace(rev);
+        }
+        Ok(existed)
+    }
+
+    pub fn subscribe_parameters_changed(&self) -> watch::Receiver<u64> {
+        self.params_changed_tx.subscribe()
+    }
+
+    // =========================================================================
+    // Connections & Channels Lifecycle
+    // =========================================================================
+
+    pub fn register_connection(&self, reg: ConnectionRegistration) -> u64 {
+        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let name = format!(
+            "{}:{} -> :{}",
+            reg.peer_host,
+            reg.peer_port,
+            self.config.amqp_listen_addr.port()
+        );
+        let (force_close_tx, _) = watch::channel(false);
+        let conn = ConnectionRuntime {
+            id,
+            name,
+            vhost: reg.vhost,
+            user: reg.user,
+            peer_host: reg.peer_host,
+            peer_port: reg.peer_port,
+            client_properties: reg.client_properties,
+            connected_at: now_millis(),
+            frame_max: reg.frame_max,
+            heartbeat: reg.heartbeat,
+            channels: HashSet::new(),
+            exclusive_queues: Vec::new(),
+            force_close_tx,
+        };
+        self.state.lock().connections.insert(id, conn);
+        id
+    }
+
+    pub fn subscribe_connection_close(&self, conn_id: u64) -> Option<watch::Receiver<bool>> {
+        self.state
+            .lock()
+            .connections
+            .get(&conn_id)
+            .map(|c| c.force_close_tx.subscribe())
+    }
+
+    /// Force-close a live connection by its Management API connection name (`DELETE /api/connections/{name}`).
+    pub fn force_close_connection_by_name(&self, name: &str) -> bool {
+        let target = {
+            let state = self.state.lock();
+            state
+                .connections
+                .values()
+                .find(|c| c.name == name)
+                .map(|c| (c.id, c.force_close_tx.clone()))
+        };
+        let Some((conn_id, tx)) = target else {
+            return false;
+        };
+        let has_listeners = tx.receiver_count() > 0;
+        let _ = tx.send_replace(true);
+        if !has_listeners {
+            self.close_connection(conn_id);
+        }
+        true
+    }
+
+    pub fn open_channel(
+        &self,
+        conn_id: u64,
+        channel_id: u16,
+        event_tx: mpsc::UnboundedSender<(u16, ChannelEvent)>,
+    ) -> RmqResult<()> {
+        let mut state = self.state.lock();
+        let (vhost, user) = {
+            let Some(conn) = state.connections.get_mut(&conn_id) else {
+                return Err(AmqpError::channel_error(
+                    20,
+                    10,
+                    "CHANNEL_ERROR - connection not registered",
+                ));
+            };
+            if !conn.channels.insert(channel_id) {
+                return Err(AmqpError::channel_error(
+                    20,
+                    10,
+                    format!("CHANNEL_ERROR - second 'channel.open' seen on channel {channel_id}"),
+                ));
+            }
+            (conn.vhost.clone(), conn.user.clone())
+        };
+
+        state.channels.insert(
+            (conn_id, channel_id),
+            ChannelRuntime {
+                conn_id,
+                channel_id,
+                vhost,
+                user,
+                prefetch_count: 0,
+                prefetch_size: 0,
+                global_prefetch_count: 0,
+                global_prefetch_size: 0,
+                flow_active: true,
+                confirm_mode: false,
+                next_publish_seq: 1,
+                tx_mode: false,
+                tx_actions: Vec::new(),
+                next_delivery_tag: 1,
+                unacked: BTreeMap::new(),
+                consumers: HashMap::new(),
+                event_tx,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn set_channel_flow(&self, conn_id: u64, channel_id: u16, active: bool) -> RmqResult<bool> {
+        let mut events = Vec::new();
+        {
+            let mut state = self.state.lock();
+            let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) else {
+                return Err(AmqpError::channel_error(20, 20, "channel not open"));
+            };
+            ch.flow_active = active;
+            let vhost = ch.vhost.clone();
+            let queues: Vec<String> = ch.consumers.values().cloned().collect();
+            if active {
+                for qname in queues {
+                    self.dispatch_queue_locked(&mut state, &vhost, &qname, &mut events);
+                }
+            }
+        }
+        flush_events(events);
+        Ok(active)
+    }
+
+    /// Close a channel: cancel its consumers, requeue all unacked messages to head of their
+    /// queues with `redelivered = true`, and clean up auto-delete queues.
+    pub fn close_channel(&self, conn_id: u64, channel_id: u16) {
+        let mut events = Vec::new();
+        {
+            let mut state = self.state.lock();
+            self.close_channel_locked(&mut state, conn_id, channel_id, &mut events);
+        }
+        flush_events(events);
+    }
+
+    /// Close a connection: close all channels, delete exclusive queues owned by this connection,
+    /// requeue unacked messages, and clean up auto-delete resources.
+    pub fn close_connection(&self, conn_id: u64) {
+        let mut events = Vec::new();
+        {
+            let mut state = self.state.lock();
+            let Some(conn) = state.connections.remove(&conn_id) else {
+                return;
+            };
+            let chan_ids: Vec<u16> = conn.channels.into_iter().collect();
+            for ch_id in chan_ids {
+                self.close_channel_locked(&mut state, conn_id, ch_id, &mut events);
+            }
+            for (vhost, qname) in conn.exclusive_queues {
+                let _ = self.delete_queue_locked(
+                    &mut state,
+                    &vhost,
+                    &qname,
+                    false,
+                    false,
+                    &mut events,
+                );
+            }
+        }
+        flush_events(events);
+    }
+
+    fn close_channel_locked(
+        &self,
+        state: &mut BrokerState,
+        conn_id: u64,
+        channel_id: u16,
+        events: &mut Vec<OutboundEvent>,
+    ) {
+        if let Some(conn) = state.connections.get_mut(&conn_id) {
+            conn.channels.remove(&channel_id);
+        }
+        let Some(ch) = state.channels.remove(&(conn_id, channel_id)) else {
+            return;
+        };
+
+        let mut affected_queues: HashSet<String> = HashSet::new();
+
+        // Remove consumers registered on this channel and check auto_delete queues.
+        for (tag, qname) in ch.consumers {
+            affected_queues.insert(qname.clone());
+            let mut should_auto_delete = false;
+            if let Some(q) = state.queues.get_mut(&(ch.vhost.clone(), qname.clone())) {
+                q.consumers.retain(|c| {
+                    !(c.connection_id == conn_id
+                        && c.channel_id == channel_id
+                        && c.consumer_tag == tag)
+                });
+                if q.exclusive_consumer.as_ref() == Some(&(conn_id, channel_id, tag.clone())) {
+                    q.exclusive_consumer = None;
+                }
+                if q.active_consumer.as_ref() == Some(&(conn_id, channel_id, tag.clone())) {
+                    q.active_consumer = pick_next_active_consumer(&q.consumers);
+                }
+                if q.consumers.is_empty() {
+                    q.next_consumer_idx = 0;
+                    q.active_consumer = None;
+                    if q.meta.auto_delete && q.had_consumers {
+                        should_auto_delete = true;
+                    }
+                } else {
+                    q.next_consumer_idx %= q.consumers.len();
+                }
+                q.touch();
+            }
+            if should_auto_delete {
+                let _ = self.delete_queue_locked(state, &ch.vhost, &qname, false, false, events);
+            }
+        }
+
+        // Requeue all unacked messages to head of their queues in reverse delivery order so
+        // earlier messages end up at the very front, marked `redelivered = true`.
+        let mut kv_ops = Vec::new();
+        for (_, entry) in ch.unacked.into_iter().rev() {
+            affected_queues.insert(entry.queue_name.clone());
+            let limits = state
+                .effective_queue_limits(&ch.vhost, &entry.queue_name)
+                .unwrap_or_default();
+            if let Some(q) = state
+                .queues
+                .get_mut(&(ch.vhost.clone(), entry.queue_name.clone()))
+            {
+                q.unacked_count = q.unacked_count.saturating_sub(1);
+                if q.meta.queue_type == QueueType::Stream {
+                    continue;
+                }
+                let mut item = entry.item;
+                item.redelivered = true;
+                item.delivery_count = item.delivery_count.saturating_add(1);
+                if limits
+                    .delivery_limit
+                    .is_some_and(|lim| item.delivery_count >= lim)
+                {
+                    if item.persisted_in_kv {
+                        kv_ops.push(del_qmsg_op(&ch.vhost, &entry.queue_name, item.msg_id));
+                    }
+                    if let Some(dlx) = limits.dlx {
+                        state.pending_dead_letters.push(DeadLetterTask {
+                            vhost: ch.vhost.clone(),
+                            dlx_exchange: dlx,
+                            dlx_routing_key: limits
+                                .dlx_routing_key
+                                .unwrap_or_else(|| item.routing_key.clone()),
+                            source_queue: entry.queue_name,
+                            original_exchange: item.exchange,
+                            original_routing_key: item.routing_key,
+                            reason: "delivery_limit",
+                            storage: item.storage,
+                        });
+                    }
+                    continue;
+                }
+                if item.persisted_in_kv
+                    && let MessageStorage::Disk {
+                        log_offset,
+                        log_bytes,
+                        body_len,
+                    } = item.storage
+                {
+                    let pe = PersistedQueueEntry {
+                        msg_id: item.msg_id,
+                        log_offset,
+                        log_bytes,
+                        exchange: item.exchange.clone(),
+                        routing_key: item.routing_key.clone(),
+                        priority: item.priority,
+                        redelivered: true,
+                        delivery_count: item.delivery_count,
+                        enqueue_ts_ms: item.enqueue_ts_ms,
+                        expire_at_ms: item.expire_at_ms,
+                        body_len,
+                    };
+                    if let Ok(op) = put_qmsg_op(&ch.vhost, &entry.queue_name, &pe) {
+                        kv_ops.push(op);
+                    }
+                }
+                q.messages_redelivered += 1;
+                q.store.push_front(item, limits.max_priority);
+            }
+        }
+
+        if !kv_ops.is_empty()
+            && let Err(e) = self.kv.write_batch(&kv_ops)
+        {
+            warn!(error = %e, "failed to update persisted redelivered state on channel close");
+        }
+
+        for qname in affected_queues {
+            self.dispatch_queue_locked(state, &ch.vhost, &qname, events);
+        }
+    }
+
+    // =========================================================================
+    // Exchanges
+    // =========================================================================
+
+    pub fn list_exchanges(&self, vhost: Option<&str>) -> Vec<ExchangeMeta> {
+        self.state
+            .lock()
+            .exchanges
+            .values()
+            .filter(|e| vhost.is_none_or(|v| e.meta.vhost == v))
+            .map(|e| e.meta.clone())
+            .collect()
+    }
+
+    pub fn get_exchange(&self, vhost: &str, name: &str) -> Option<ExchangeMeta> {
+        self.state
+            .lock()
+            .exchanges
+            .get(&(vhost.to_owned(), name.to_owned()))
+            .map(|e| e.meta.clone())
+    }
+
+    pub fn declare_exchange(
+        &self,
+        user: Option<&str>,
+        vhost: &str,
+        name: &str,
+        opts: ExchangeDeclareOptions,
+    ) -> RmqResult<()> {
+        self.declare_exchange_inner(user, vhost, name, opts, true)
+    }
+
+    fn declare_exchange_inner(
+        &self,
+        user: Option<&str>,
+        vhost: &str,
+        name: &str,
+        opts: ExchangeDeclareOptions,
+        replicate: bool,
+    ) -> RmqResult<()> {
+        let created_meta = {
+            let mut state = self.state.lock();
+            if !state.vhosts.contains_key(vhost) {
+                return Err(AmqpError::not_found(
+                    40,
+                    10,
+                    format!("NOT_FOUND - vhost '{vhost}' not found"),
+                ));
+            }
+
+            if opts.passive {
+                if !state.exchanges.contains_key(&(vhost.to_owned(), name.to_owned())) {
+                    return Err(AmqpError::not_found(
+                        40,
+                        10,
+                        format!("NOT_FOUND - no exchange '{name}' in vhost '{vhost}'"),
+                    ));
+                }
+                return Ok(());
+            }
+
+            let Some(ex_type) = ExchangeType::parse(&opts.exchange_type) else {
+                return Err(AmqpError::command_invalid(
+                    40,
+                    10,
+                    format!(
+                        "COMMAND_INVALID - unknown exchange type '{}'",
+                        opts.exchange_type
+                    ),
+                ));
+            };
+
+            if ex_type == ExchangeType::ConsistentHash
+                && !self.config.enable_consistent_hash_exchange
+            {
+                return Err(AmqpError::precondition_failed(
+                    40,
+                    10,
+                    "PRECONDITION_FAILED - x-consistent-hash exchange is disabled",
+                ));
+            }
+            if ex_type == ExchangeType::Random && !self.config.enable_random_exchange {
+                return Err(AmqpError::precondition_failed(
+                    40,
+                    10,
+                    "PRECONDITION_FAILED - x-random exchange is disabled",
+                ));
+            }
+            if ex_type == ExchangeType::DelayedMessage {
+                if !self.config.enable_delayed_exchange {
+                    return Err(AmqpError::precondition_failed(
+                        40,
+                        10,
+                        "PRECONDITION_FAILED - x-delayed-message exchange is disabled",
+                    ));
+                }
+                let underlying = opts
+                    .arguments
+                    .get("x-delayed-type")
+                    .and_then(FieldValue::as_str);
+                match underlying.and_then(ExchangeType::parse) {
+                    Some(
+                        ExchangeType::Direct
+                        | ExchangeType::Fanout
+                        | ExchangeType::Topic
+                        | ExchangeType::Headers
+                        | ExchangeType::ConsistentHash
+                        | ExchangeType::Random,
+                    ) => {}
+                    _ => {
+                        return Err(AmqpError::precondition_failed(
+                            40,
+                            10,
+                            "PRECONDITION_FAILED - x-delayed-message requires valid 'x-delayed-type' argument (direct|fanout|topic|headers|x-consistent-hash|x-random)",
+                        ));
+                    }
+                }
+            }
+
+            if let Some(existing) = state.exchanges.get(&(vhost.to_owned(), name.to_owned())) {
+                let m = &existing.meta;
+                if m.exchange_type != ex_type
+                    || m.durable != opts.durable
+                    || m.auto_delete != opts.auto_delete
+                    || m.internal != opts.internal
+                    || m.arguments != opts.arguments
+                {
+                    return Err(AmqpError::precondition_failed(
+                        40,
+                        10,
+                        format!(
+                            "PRECONDITION_FAILED - inequivalent arg for exchange '{name}' in vhost '{vhost}'"
+                        ),
+                    ));
+                }
+                return Ok(());
+            }
+
+            if name.is_empty() || name.starts_with("amq.") {
+                return Err(AmqpError::access_refused(
+                    40,
+                    10,
+                    format!(
+                        "ACCESS_REFUSED - exchange name '{name}' contains reserved prefix 'amq.'"
+                    ),
+                ));
+            }
+
+            state.check_permission(user, vhost, name, PermissionKind::Configure, 40, 10)?;
+
+            let meta = ExchangeMeta {
+                vhost: vhost.to_owned(),
+                name: name.to_owned(),
+                exchange_type: ex_type,
+                durable: opts.durable,
+                auto_delete: opts.auto_delete,
+                internal: opts.internal,
+                arguments: opts.arguments,
+            };
+
+            if meta.durable {
+                let op = put_meta_op(key_exchange(vhost, name), &meta)?;
+                self.kv.write_batch(&[op])?;
+            }
+
+            state.exchanges.insert(
+                (vhost.to_owned(), name.to_owned()),
+                ExchangeRuntime {
+                    meta: meta.clone(),
+                    had_source_bindings: false,
+                },
+            );
+            meta
+        };
+
+        if replicate {
+            self.emit_replication(RmqCommand::DeclareExchange(created_meta))?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_exchange(
+        &self,
+        user: Option<&str>,
+        vhost: &str,
+        name: &str,
+        if_unused: bool,
+    ) -> RmqResult<bool> {
+        self.delete_exchange_inner(user, vhost, name, if_unused, true)
+    }
+
+    fn delete_exchange_inner(
+        &self,
+        user: Option<&str>,
+        vhost: &str,
+        name: &str,
+        if_unused: bool,
+        replicate: bool,
+    ) -> RmqResult<bool> {
+        let existed = {
+            let mut state = self.state.lock();
+            if name.is_empty() || is_builtin_exchange(name) {
+                return Err(AmqpError::access_refused(
+                    40,
+                    20,
+                    format!("ACCESS_REFUSED - cannot delete built-in exchange '{name}'"),
+                ));
+            }
+            state.check_permission(user, vhost, name, PermissionKind::Configure, 40, 20)?;
+
+            if !state
+                .exchanges
+                .contains_key(&(vhost.to_owned(), name.to_owned()))
+            {
+                return Ok(false);
+            }
+
+            if if_unused {
+                let has_bindings = state.bindings.values().any(|b| {
+                    b.vhost == vhost
+                        && (b.source == name
+                            || (b.destination_type == BindingDestinationType::Exchange
+                                && b.destination == name))
+                });
+                if has_bindings {
+                    return Err(AmqpError::precondition_failed(
+                        40,
+                        20,
+                        format!("PRECONDITION_FAILED - exchange '{name}' in vhost '{vhost}' in use"),
+                    ));
+                }
+            }
+
+            let ex = state
+                .exchanges
+                .remove(&(vhost.to_owned(), name.to_owned()));
+            let mut kv_ops = Vec::new();
+            if ex.is_some_and(|e| e.meta.durable) {
+                kv_ops.push(del_meta_op(key_exchange(vhost, name)));
+            }
+
+            let to_remove: Vec<_> = state
+                .bindings
+                .iter()
+                .filter(|(_, b)| {
+                    b.vhost == vhost
+                        && (b.source == name
+                            || (b.destination_type == BindingDestinationType::Exchange
+                                && b.destination == name))
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for bk in to_remove {
+                if let Some(b) = state.bindings.remove(&bk) {
+                    kv_ops.push(del_meta_op(key_binding(
+                        &b.vhost,
+                        &b.source,
+                        b.destination_type,
+                        &b.destination,
+                        &b.properties_key,
+                    )));
+                }
+            }
+
+            if !kv_ops.is_empty() {
+                self.kv.write_batch(&kv_ops)?;
+            }
+            true
+        };
+        if replicate && existed {
+            self.emit_replication(RmqCommand::DeleteExchange {
+                vhost: vhost.to_owned(),
+                name: name.to_owned(),
+            })?;
+        }
+        Ok(existed)
+    }
+
+    // =========================================================================
+    // Queues
+    // =========================================================================
+
+    pub fn list_queues(&self, vhost: Option<&str>) -> Vec<QueueStatsSnapshot> {
+        let state = self.state.lock();
+        let streams = self.streams.read();
+        state
+            .queues
+            .values()
+            .filter(|q| vhost.is_none_or(|v| q.meta.vhost == v))
+            .map(|q| {
+                let sinfo = if q.meta.queue_type == QueueType::Stream {
+                    streams
+                        .get(&(q.meta.vhost.clone(), q.meta.name.clone()))
+                        .map(|s| s.info())
+                } else {
+                    None
+                };
+                queue_stats_snapshot(q, sinfo.as_ref())
+            })
+            .collect()
+    }
+
+    pub fn get_queue_stats(&self, vhost: &str, name: &str) -> Option<QueueStatsSnapshot> {
+        let state = self.state.lock();
+        let q = state.queues.get(&(vhost.to_owned(), name.to_owned()))?;
+        let sinfo = if q.meta.queue_type == QueueType::Stream {
+            self.streams
+                .read()
+                .get(&(vhost.to_owned(), name.to_owned()))
+                .map(|s| s.info())
+        } else {
+            None
+        };
+        Some(queue_stats_snapshot(q, sinfo.as_ref()))
+    }
+
+    pub fn declare_queue(
+        &self,
+        conn_id: Option<u64>,
+        user: Option<&str>,
+        vhost: &str,
+        name: &str,
+        opts: QueueDeclareOptions,
+    ) -> RmqResult<QueueDeclareResult> {
+        self.declare_queue_inner(conn_id, user, vhost, name, opts, true)
+    }
+
+    fn declare_queue_inner(
+        &self,
+        conn_id: Option<u64>,
+        user: Option<&str>,
+        vhost: &str,
+        name: &str,
+        opts: QueueDeclareOptions,
+        replicate: bool,
+    ) -> RmqResult<QueueDeclareResult> {
+        let (result, created_meta) = {
+            let mut state = self.state.lock();
+            if !state.vhosts.contains_key(vhost) {
+                return Err(AmqpError::not_found(
+                    50,
+                    10,
+                    format!("NOT_FOUND - vhost '{vhost}' not found"),
+                ));
+            }
+
+            let queue_name = if name.is_empty() {
+                format!("amq.gen-{}", Uuid::new_v4().simple())
+            } else {
+                name.to_owned()
+            };
+
+            if opts.passive {
+                let Some(q) = state
+                    .queues
+                    .get(&(vhost.to_owned(), queue_name.clone()))
+                else {
+                    return Err(AmqpError::not_found(
+                        50,
+                        10,
+                        format!("NOT_FOUND - no queue '{queue_name}' in vhost '{vhost}'"),
+                    ));
+                };
+                if q.meta.exclusive && q.meta.owner_connection_id != conn_id {
+                    return Err(AmqpError::resource_locked(
+                        50,
+                        10,
+                        format!(
+                            "RESOURCE_LOCKED - cannot obtain exclusive access to locked queue '{queue_name}'"
+                        ),
+                    ));
+                }
+                let msg_count = if q.meta.queue_type == QueueType::Stream {
+                    self.streams
+                        .read()
+                        .get(&(vhost.to_owned(), queue_name.clone()))
+                        .map(|s| s.next_offset().saturating_sub(s.first_offset()) as u32)
+                        .unwrap_or(0)
+                } else {
+                    q.store.len() as u32
+                };
+                return Ok(QueueDeclareResult {
+                    queue: queue_name,
+                    message_count: msg_count,
+                    consumer_count: q.consumers.len() as u32,
+                });
+            }
+
+            // Validate queue arguments.
+            let queue_type = match opts
+                .arguments
+                .get("x-queue-type")
+                .and_then(FieldValue::as_str)
+            {
+                Some(t) => QueueType::parse(t).ok_or_else(|| {
+                    AmqpError::precondition_failed(
+                        50,
+                        10,
+                        format!("PRECONDITION_FAILED - unsupported x-queue-type '{t}'"),
+                    )
+                })?,
+                None => QueueType::Classic,
+            };
+
+            if matches!(queue_type, QueueType::Quorum | QueueType::Stream) {
+                if !opts.durable {
+                    return Err(AmqpError::precondition_failed(
+                        50,
+                        10,
+                        format!(
+                            "PRECONDITION_FAILED - {} queue must be durable",
+                            queue_type.as_str()
+                        ),
+                    ));
+                }
+                if opts.exclusive {
+                    return Err(AmqpError::precondition_failed(
+                        50,
+                        10,
+                        format!(
+                            "PRECONDITION_FAILED - {} queue cannot be exclusive",
+                            queue_type.as_str()
+                        ),
+                    ));
+                }
+            }
+
+            if let Some(exp) = opts.arguments.get("x-expires").and_then(FieldValue::as_i64)
+                && exp <= 0
+            {
+                return Err(AmqpError::precondition_failed(
+                    50,
+                    10,
+                    "PRECONDITION_FAILED - x-expires must be a positive integer",
+                ));
+            }
+            if let Some(ov) = opts
+                .arguments
+                .get("x-overflow")
+                .and_then(FieldValue::as_str)
+                && OverflowBehavior::parse(ov).is_none()
+            {
+                return Err(AmqpError::precondition_failed(
+                    50,
+                    10,
+                    format!("PRECONDITION_FAILED - invalid x-overflow '{ov}'"),
+                ));
+            }
+            if let Some(mp) = opts
+                .arguments
+                .get("x-max-priority")
+                .and_then(FieldValue::as_i64)
+                && !(0..=255).contains(&mp)
+            {
+                return Err(AmqpError::precondition_failed(
+                    50,
+                    10,
+                    "PRECONDITION_FAILED - x-max-priority must be between 0 and 255",
+                ));
+            }
+
+            if let Some(existing) = state
+                .queues
+                .get_mut(&(vhost.to_owned(), queue_name.clone()))
+            {
+                if existing.meta.exclusive && existing.meta.owner_connection_id != conn_id {
+                    return Err(AmqpError::resource_locked(
+                        50,
+                        10,
+                        format!(
+                            "RESOURCE_LOCKED - cannot obtain exclusive access to locked queue '{queue_name}'"
+                        ),
+                    ));
+                }
+                let m = &existing.meta;
+                if m.durable != opts.durable
+                    || m.exclusive != opts.exclusive
+                    || m.auto_delete != opts.auto_delete
+                    || m.arguments != opts.arguments
+                {
+                    return Err(AmqpError::precondition_failed(
+                        50,
+                        10,
+                        format!(
+                            "PRECONDITION_FAILED - inequivalent arg for queue '{queue_name}' in vhost '{vhost}'"
+                        ),
+                    ));
+                }
+                existing.touch();
+                let msg_count = if existing.meta.queue_type == QueueType::Stream {
+                    self.streams
+                        .read()
+                        .get(&(vhost.to_owned(), queue_name.clone()))
+                        .map(|s| s.next_offset().saturating_sub(s.first_offset()) as u32)
+                        .unwrap_or(0)
+                } else {
+                    existing.store.len() as u32
+                };
+                return Ok(QueueDeclareResult {
+                    queue: queue_name,
+                    message_count: msg_count,
+                    consumer_count: existing.consumers.len() as u32,
+                });
+            }
+
+            if !name.is_empty() && name.starts_with("amq.") {
+                return Err(AmqpError::access_refused(
+                    50,
+                    10,
+                    format!("ACCESS_REFUSED - queue name '{name}' contains reserved prefix 'amq.'"),
+                ));
+            }
+
+            state.check_permission(user, vhost, &queue_name, PermissionKind::Configure, 50, 10)?;
+
+            let meta = QueueMeta {
+                vhost: vhost.to_owned(),
+                name: queue_name.clone(),
+                durable: opts.durable,
+                exclusive: opts.exclusive,
+                auto_delete: opts.auto_delete,
+                arguments: opts.arguments,
+                owner_connection_id: if opts.exclusive { conn_id } else { None },
+                queue_type,
+            };
+
+            if meta.durable && !meta.exclusive {
+                let op = put_meta_op(key_queue(vhost, &queue_name), &meta)?;
+                self.kv.write_batch(&[op])?;
+            }
+
+            if queue_type == QueueType::Stream {
+                let slog = StreamQueueLog::open(
+                    &self.streams_dir,
+                    vhost,
+                    &queue_name,
+                    self.storage_log_cfg.clone(),
+                )?;
+                self.streams
+                    .write()
+                    .insert((vhost.to_owned(), queue_name.clone()), Arc::new(slog));
+            }
+
+            if meta.exclusive
+                && let Some(cid) = conn_id
+                && let Some(conn) = state.connections.get_mut(&cid)
+            {
+                conn.exclusive_queues
+                    .push((vhost.to_owned(), queue_name.clone()));
+            }
+
+            state.queues.insert(
+                (vhost.to_owned(), queue_name.clone()),
+                QueueRuntime::new(meta.clone()),
+            );
+
+            (
+                QueueDeclareResult {
+                    queue: queue_name,
+                    message_count: 0,
+                    consumer_count: 0,
+                },
+                meta,
+            )
+        };
+
+        if replicate {
+            self.emit_replication(RmqCommand::DeclareQueue(created_meta))?;
+        }
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn delete_queue(
+        &self,
+        conn_id: Option<u64>,
+        user: Option<&str>,
+        vhost: &str,
+        name: &str,
+        if_unused: bool,
+        if_empty: bool,
+        require_exists: bool,
+    ) -> RmqResult<u32> {
+        self.delete_queue_inner(
+            conn_id,
+            user,
+            vhost,
+            name,
+            if_unused,
+            if_empty,
+            require_exists,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn delete_queue_inner(
+        &self,
+        conn_id: Option<u64>,
+        user: Option<&str>,
+        vhost: &str,
+        name: &str,
+        if_unused: bool,
+        if_empty: bool,
+        require_exists: bool,
+        replicate: bool,
+    ) -> RmqResult<u32> {
+        let mut events = Vec::new();
+        let (purged, deleted) = {
+            let mut state = self.state.lock();
+            state.check_permission(user, vhost, name, PermissionKind::Configure, 50, 40)?;
+            if let Some(q) = state.queues.get(&(vhost.to_owned(), name.to_owned())) {
+                if q.meta.exclusive && q.meta.owner_connection_id != conn_id {
+                    return Err(AmqpError::resource_locked(
+                        50,
+                        40,
+                        format!("RESOURCE_LOCKED - cannot delete exclusive queue '{name}'"),
+                    ));
+                }
+            } else if require_exists {
+                return Err(AmqpError::not_found(
+                    50,
+                    40,
+                    format!("NOT_FOUND - no queue '{name}' in vhost '{vhost}'"),
+                ));
+            } else {
+                return Ok(0);
+            }
+
+            let count =
+                self.delete_queue_locked(&mut state, vhost, name, if_unused, if_empty, &mut events)?;
+            (count, true)
+        };
+        flush_events(events);
+        if replicate && deleted {
+            self.emit_replication(RmqCommand::DeleteQueue {
+                vhost: vhost.to_owned(),
+                name: name.to_owned(),
+            })?;
+        }
+        Ok(purged)
+    }
+
+    fn delete_queue_locked(
+        &self,
+        state: &mut BrokerState,
+        vhost: &str,
+        name: &str,
+        if_unused: bool,
+        if_empty: bool,
+        events: &mut Vec<OutboundEvent>,
+    ) -> RmqResult<u32> {
+        let Some(q) = state.queues.get(&(vhost.to_owned(), name.to_owned())) else {
+            return Ok(0);
+        };
+        if if_unused && !q.consumers.is_empty() {
+            return Err(AmqpError::precondition_failed(
+                50,
+                40,
+                format!("PRECONDITION_FAILED - queue '{name}' in vhost '{vhost}' in use"),
+            ));
+        }
+        if if_empty && !q.store.is_empty() {
+            return Err(AmqpError::precondition_failed(
+                50,
+                40,
+                format!("PRECONDITION_FAILED - queue '{name}' in vhost '{vhost}' not empty"),
+            ));
+        }
+
+        let Some(q) = state.queues.remove(&(vhost.to_owned(), name.to_owned())) else {
+            return Ok(0);
+        };
+        let msg_count = q.store.len() as u32;
+
+        // Notify active consumers that the queue was deleted.
+        for c in &q.consumers {
+            if let Some(ch) = state.channels.get_mut(&(c.connection_id, c.channel_id)) {
+                ch.consumers.remove(&c.consumer_tag);
+                events.push((
+                    ch.event_tx.clone(),
+                    (
+                        ch.channel_id,
+                        ChannelEvent::ConsumerCancelled {
+                            consumer_tag: c.consumer_tag.clone(),
+                        },
+                    ),
+                ));
+            }
+        }
+
+        let mut kv_ops = Vec::new();
+        if q.meta.durable {
+            kv_ops.push(del_meta_op(key_queue(vhost, name)));
+            let prefix = key_qmsg_prefix(vhost, name);
+            for (k, _) in self
+                .kv
+                .scan_prefix(KvNamespace::RabbitMqQueueState, &prefix)?
+            {
+                kv_ops.push(KvBatchOp::Delete {
+                    namespace: KvNamespace::RabbitMqQueueState,
+                    key: k,
+                });
+            }
+        }
+        if q.meta.queue_type == QueueType::Stream {
+            let soff_prefix = key_stream_offset_prefix(vhost, name);
+            for (k, _) in self
+                .kv
+                .scan_prefix(KvNamespace::RabbitMqQueueState, &soff_prefix)?
+            {
+                kv_ops.push(KvBatchOp::Delete {
+                    namespace: KvNamespace::RabbitMqQueueState,
+                    key: k,
+                });
+            }
+            if let Some(slog) = self
+                .streams
+                .write()
+                .remove(&(vhost.to_owned(), name.to_owned()))
+            {
+                let dir = slog.dir().to_path_buf();
+                drop(slog);
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+
+        // Remove bindings pointing to this queue and check auto_delete source exchanges.
+        let binding_keys: Vec<_> = state
+            .bindings
+            .iter()
+            .filter(|(_, b)| {
+                b.vhost == vhost
+                    && b.destination_type == BindingDestinationType::Queue
+                    && b.destination == name
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut source_exchanges = HashSet::new();
+        for bk in binding_keys {
+            if let Some(b) = state.bindings.remove(&bk) {
+                source_exchanges.insert(b.source.clone());
+                kv_ops.push(del_meta_op(key_binding(
+                    &b.vhost,
+                    &b.source,
+                    b.destination_type,
+                    &b.destination,
+                    &b.properties_key,
+                )));
+            }
+        }
+
+        for src_ex in source_exchanges {
+            maybe_auto_delete_exchange(state, vhost, &src_ex, &mut kv_ops);
+        }
+
+        if !kv_ops.is_empty() {
+            self.kv.write_batch(&kv_ops)?;
+        }
+        Ok(msg_count)
+    }
+
+    pub fn purge_queue(
+        &self,
+        conn_id: Option<u64>,
+        user: Option<&str>,
+        vhost: &str,
+        name: &str,
+    ) -> RmqResult<u32> {
+        self.purge_queue_inner(conn_id, user, vhost, name, true)
+    }
+
+    fn purge_queue_inner(
+        &self,
+        conn_id: Option<u64>,
+        user: Option<&str>,
+        vhost: &str,
+        name: &str,
+        replicate: bool,
+    ) -> RmqResult<u32> {
+        let count = {
+            let mut state = self.state.lock();
+            state.check_permission(user, vhost, name, PermissionKind::Read, 50, 30)?;
+            let Some(q) = state.queues.get_mut(&(vhost.to_owned(), name.to_owned())) else {
+                return Err(AmqpError::not_found(
+                    50,
+                    30,
+                    format!("NOT_FOUND - no queue '{name}' in vhost '{vhost}'"),
+                ));
+            };
+            if q.meta.exclusive && q.meta.owner_connection_id != conn_id {
+                return Err(AmqpError::resource_locked(
+                    50,
+                    30,
+                    format!("RESOURCE_LOCKED - cannot purge exclusive queue '{name}'"),
+                ));
+            }
+            let drained = q.store.drain_all();
+            let count = drained.len() as u32;
+            let kv_ops: Vec<KvBatchOp> = drained
+                .into_iter()
+                .filter(|it| it.persisted_in_kv)
+                .map(|it| del_qmsg_op(vhost, name, it.msg_id))
+                .collect();
+            if !kv_ops.is_empty() {
+                self.kv.write_batch(&kv_ops)?;
+            }
+            q.touch();
+            count
+        };
+        if replicate {
+            self.emit_replication(RmqCommand::PurgeQueue {
+                vhost: vhost.to_owned(),
+                name: name.to_owned(),
+            })?;
+        }
+        Ok(count)
+    }
+
+    // =========================================================================
+    // Stream Queue Engine Public API (AMQP 0-9-1 + Stream Protocol Port 5552)
+    // =========================================================================
+
+    fn get_stream_log(
+        &self,
+        vhost: &str,
+        queue: &str,
+        class_id: u16,
+        method_id: u16,
+    ) -> RmqResult<Arc<StreamQueueLog>> {
+        if let Some(s) = self
+            .streams
+            .read()
+            .get(&(vhost.to_owned(), queue.to_owned()))
+            .cloned()
+        {
+            return Ok(s);
+        }
+        let state = self.state.lock();
+        match state.queues.get(&(vhost.to_owned(), queue.to_owned())) {
+            Some(q) if q.meta.queue_type != QueueType::Stream => Err(
+                AmqpError::precondition_failed(
+                    class_id,
+                    method_id,
+                    format!("PRECONDITION_FAILED - queue '{queue}' in vhost '{vhost}' is not a stream queue"),
+                ),
+            ),
+            _ => Err(AmqpError::not_found(
+                class_id,
+                method_id,
+                format!("NOT_FOUND - no stream queue '{queue}' in vhost '{vhost}'"),
+            )),
+        }
+    }
+
+    pub async fn stream_append(
+        &self,
+        vhost: &str,
+        queue: &str,
+        properties: BasicProperties,
+        body: Bytes,
+    ) -> RmqResult<u64> {
+        let stream = self.get_stream_log(vhost, queue, 60, 40)?;
+        let offset = stream.append("", queue, &properties, &body).await?;
+
+        let mut events = Vec::new();
+        {
+            let mut state = self.state.lock();
+            if let Some(q) = state.queues.get_mut(&(vhost.to_owned(), queue.to_owned())) {
+                q.messages_published += 1;
+                q.touch();
+            }
+            self.dispatch_stream_queue_locked(&mut state, vhost, queue, &stream, &mut events);
+        }
+        flush_events(events);
+        Ok(offset)
+    }
+
+    pub fn stream_read_batch(
+        &self,
+        vhost: &str,
+        queue: &str,
+        start_offset: u64,
+        max_count: usize,
+    ) -> RmqResult<Vec<StreamEntry>> {
+        let stream = self.get_stream_log(vhost, queue, 60, 70)?;
+        Ok(stream.read_batch(start_offset, max_count)?)
+    }
+
+    pub fn stream_resolve_offset(
+        &self,
+        vhost: &str,
+        queue: &str,
+        spec: StreamOffsetSpec,
+    ) -> RmqResult<u64> {
+        let stream = self.get_stream_log(vhost, queue, 60, 20)?;
+        Ok(stream.resolve_offset(spec)?)
+    }
+
+    pub fn stream_store_offset(
+        &self,
+        vhost: &str,
+        queue: &str,
+        reference: &str,
+        offset: u64,
+    ) -> RmqResult<()> {
+        let _ = self.get_stream_log(vhost, queue, 60, 80)?;
+        let key = key_stream_offset(vhost, queue, reference);
+        self.kv
+            .put(KvNamespace::RabbitMqQueueState, &key, &offset.to_be_bytes())?;
+        Ok(())
+    }
+
+    pub fn stream_query_offset(
+        &self,
+        vhost: &str,
+        queue: &str,
+        reference: &str,
+    ) -> RmqResult<Option<u64>> {
+        let _ = self.get_stream_log(vhost, queue, 60, 80)?;
+        let key = key_stream_offset(vhost, queue, reference);
+        let Some(raw) = self.kv.get(KvNamespace::RabbitMqQueueState, &key)? else {
+            return Ok(None);
+        };
+        if raw.len() != 8 {
+            return Ok(None);
+        }
+        let offset = u64::from_be_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]);
+        Ok(Some(offset))
+    }
+
+    pub fn stream_subscribe_notify(&self, vhost: &str, queue: &str) -> RmqResult<Arc<Notify>> {
+        let stream = self.get_stream_log(vhost, queue, 60, 20)?;
+        Ok(stream.notify_handle())
+    }
+
+    pub fn stream_info(&self, vhost: &str, queue: &str) -> RmqResult<StreamInfo> {
+        let stream = self.get_stream_log(vhost, queue, 50, 10)?;
+        Ok(stream.info())
+    }
+
+    // =========================================================================
+    // Bindings (Queue-to-Exchange & Exchange-to-Exchange)
+    // =========================================================================
+
+    pub fn list_explicit_bindings(&self, vhost: Option<&str>) -> Vec<BindingMeta> {
+        self.state
+            .lock()
+            .bindings
+            .values()
+            .filter(|b| vhost.is_none_or(|v| b.vhost == v))
+            .cloned()
+            .collect()
+    }
+
+    pub fn delete_binding_by_props_key(
+        &self,
+        user: Option<&str>,
+        vhost: &str,
+        source: &str,
+        dest_type: BindingDestinationType,
+        destination: &str,
+        properties_key: &str,
+    ) -> RmqResult<bool> {
+        if source.is_empty() {
+            return Err(AmqpError::access_refused(
+                50,
+                50,
+                "ACCESS_REFUSED - operation not permitted on the default exchange",
+            ));
+        }
+        let removed = {
+            let mut state = self.state.lock();
+            state.check_permission(user, vhost, destination, PermissionKind::Write, 50, 50)?;
+            state.check_permission(user, vhost, source, PermissionKind::Read, 50, 50)?;
+
+            let key = (
+                vhost.to_owned(),
+                source.to_owned(),
+                dest_type,
+                destination.to_owned(),
+                properties_key.to_owned(),
+            );
+            let Some(binding) = state.bindings.remove(&key) else {
+                return Ok(false);
+            };
+            let mut kv_ops = vec![del_meta_op(key_binding(
+                vhost,
+                source,
+                dest_type,
+                destination,
+                properties_key,
+            ))];
+            maybe_auto_delete_exchange(&mut state, vhost, source, &mut kv_ops);
+            if !kv_ops.is_empty() {
+                self.kv.write_batch(&kv_ops)?;
+            }
+            binding
+        };
+
+        self.emit_replication(RmqCommand::Unbind {
+            vhost: removed.vhost,
+            source: removed.source,
+            destination: removed.destination,
+            destination_type: removed.destination_type,
+            routing_key: removed.routing_key,
+            arguments: removed.arguments,
+        })?;
+        Ok(true)
+    }
+
+    pub fn list_bindings(&self, vhost: Option<&str>) -> Vec<BindingMeta> {
+        let state = self.state.lock();
+        let mut out: Vec<BindingMeta> = state
+            .bindings
+            .values()
+            .filter(|b| vhost.is_none_or(|v| b.vhost == v))
+            .cloned()
+            .collect();
+
+        // Include implicit default-exchange "" bindings for every queue per RabbitMQ API.
+        for q in state.queues.values() {
+            if vhost.is_none_or(|v| q.meta.vhost == v) {
+                out.push(BindingMeta {
+                    vhost: q.meta.vhost.clone(),
+                    source: String::new(),
+                    destination: q.meta.name.clone(),
+                    destination_type: BindingDestinationType::Queue,
+                    routing_key: q.meta.name.clone(),
+                    arguments: FieldTable::new(),
+                    properties_key: compute_properties_key(&q.meta.name, &FieldTable::new()),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn list_queue_bindings(&self, vhost: &str, queue: &str) -> Vec<BindingMeta> {
+        self.list_bindings(Some(vhost))
+            .into_iter()
+            .filter(|b| {
+                b.destination_type == BindingDestinationType::Queue && b.destination == queue
+            })
+            .collect()
+    }
+
+    pub fn list_exchange_source_bindings(&self, vhost: &str, exchange: &str) -> Vec<BindingMeta> {
+        self.list_bindings(Some(vhost))
+            .into_iter()
+            .filter(|b| b.source == exchange)
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_queue(
+        &self,
+        conn_id: Option<u64>,
+        user: Option<&str>,
+        vhost: &str,
+        queue: &str,
+        exchange: &str,
+        routing_key: &str,
+        arguments: FieldTable,
+    ) -> RmqResult<()> {
+        self.bind_queue_inner(conn_id, user, vhost, queue, exchange, routing_key, arguments, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_queue_inner(
+        &self,
+        conn_id: Option<u64>,
+        user: Option<&str>,
+        vhost: &str,
+        queue: &str,
+        exchange: &str,
+        routing_key: &str,
+        arguments: FieldTable,
+        replicate: bool,
+    ) -> RmqResult<()> {
+        if exchange.is_empty() {
+            return Err(AmqpError::access_refused(
+                50,
+                20,
+                "ACCESS_REFUSED - operation not permitted on the default exchange",
+            ));
+        }
+
+        let binding = {
+            let mut state = self.state.lock();
+            state.check_permission(user, vhost, queue, PermissionKind::Write, 50, 20)?;
+            state.check_permission(user, vhost, exchange, PermissionKind::Read, 50, 20)?;
+
+            let ex_durable = {
+                let Some(ex) = state
+                    .exchanges
+                    .get_mut(&(vhost.to_owned(), exchange.to_owned()))
+                else {
+                    return Err(AmqpError::not_found(
+                        50,
+                        20,
+                        format!("NOT_FOUND - no exchange '{exchange}' in vhost '{vhost}'"),
+                    ));
+                };
+                ex.had_source_bindings = true;
+                ex.meta.durable
+            };
+
+            let q_durable = {
+                let Some(q) = state.queues.get_mut(&(vhost.to_owned(), queue.to_owned())) else {
+                    return Err(AmqpError::not_found(
+                        50,
+                        20,
+                        format!("NOT_FOUND - no queue '{queue}' in vhost '{vhost}'"),
+                    ));
+                };
+                if q.meta.exclusive && q.meta.owner_connection_id != conn_id {
+                    return Err(AmqpError::resource_locked(
+                        50,
+                        20,
+                        format!("RESOURCE_LOCKED - cannot bind exclusive queue '{queue}'"),
+                    ));
+                }
+                q.touch();
+                q.meta.durable && !q.meta.exclusive
+            };
+
+            let props_key = compute_properties_key(routing_key, &arguments);
+            let meta = BindingMeta {
+                vhost: vhost.to_owned(),
+                source: exchange.to_owned(),
+                destination: queue.to_owned(),
+                destination_type: BindingDestinationType::Queue,
+                routing_key: routing_key.to_owned(),
+                arguments,
+                properties_key: props_key.clone(),
+            };
+
+            if ex_durable && q_durable {
+                let op = put_meta_op(
+                    key_binding(
+                        vhost,
+                        exchange,
+                        BindingDestinationType::Queue,
+                        queue,
+                        &props_key,
+                    ),
+                    &meta,
+                )?;
+                self.kv.write_batch(&[op])?;
+            }
+
+            state.bindings.insert(
+                (
+                    vhost.to_owned(),
+                    exchange.to_owned(),
+                    BindingDestinationType::Queue,
+                    queue.to_owned(),
+                    props_key,
+                ),
+                meta.clone(),
+            );
+            meta
+        };
+
+        if replicate {
+            self.emit_replication(RmqCommand::Bind(binding))?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn unbind_queue(
+        &self,
+        conn_id: Option<u64>,
+        user: Option<&str>,
+        vhost: &str,
+        queue: &str,
+        exchange: &str,
+        routing_key: &str,
+        arguments: &FieldTable,
+    ) -> RmqResult<()> {
+        self.unbind_queue_inner(conn_id, user, vhost, queue, exchange, routing_key, arguments, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn unbind_queue_inner(
+        &self,
+        conn_id: Option<u64>,
+        user: Option<&str>,
+        vhost: &str,
+        queue: &str,
+        exchange: &str,
+        routing_key: &str,
+        arguments: &FieldTable,
+        replicate: bool,
+    ) -> RmqResult<()> {
+        if exchange.is_empty() {
+            return Err(AmqpError::access_refused(
+                50,
+                50,
+                "ACCESS_REFUSED - operation not permitted on the default exchange",
+            ));
+        }
+        {
+            let mut state = self.state.lock();
+            state.check_permission(user, vhost, queue, PermissionKind::Write, 50, 50)?;
+            state.check_permission(user, vhost, exchange, PermissionKind::Read, 50, 50)?;
+
+            if let Some(q) = state.queues.get(&(vhost.to_owned(), queue.to_owned()))
+                && q.meta.exclusive
+                && q.meta.owner_connection_id != conn_id
+            {
+                return Err(AmqpError::resource_locked(
+                    50,
+                    50,
+                    format!("RESOURCE_LOCKED - cannot unbind exclusive queue '{queue}'"),
+                ));
+            }
+
+            let props_key = compute_properties_key(routing_key, arguments);
+            let mut kv_ops = Vec::new();
+            if state
+                .bindings
+                .remove(&(
+                    vhost.to_owned(),
+                    exchange.to_owned(),
+                    BindingDestinationType::Queue,
+                    queue.to_owned(),
+                    props_key.clone(),
+                ))
+                .is_some()
+            {
+                kv_ops.push(del_meta_op(key_binding(
+                    vhost,
+                    exchange,
+                    BindingDestinationType::Queue,
+                    queue,
+                    &props_key,
+                )));
+                maybe_auto_delete_exchange(&mut state, vhost, exchange, &mut kv_ops);
+                if !kv_ops.is_empty() {
+                    self.kv.write_batch(&kv_ops)?;
+                }
+            }
+        }
+        if replicate {
+            self.emit_replication(RmqCommand::Unbind {
+                vhost: vhost.to_owned(),
+                source: exchange.to_owned(),
+                destination: queue.to_owned(),
+                destination_type: BindingDestinationType::Queue,
+                routing_key: routing_key.to_owned(),
+                arguments: arguments.clone(),
+            })?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_exchange(
+        &self,
+        user: Option<&str>,
+        vhost: &str,
+        destination: &str,
+        source: &str,
+        routing_key: &str,
+        arguments: FieldTable,
+    ) -> RmqResult<()> {
+        self.bind_exchange_inner(user, vhost, destination, source, routing_key, arguments, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_exchange_inner(
+        &self,
+        user: Option<&str>,
+        vhost: &str,
+        destination: &str,
+        source: &str,
+        routing_key: &str,
+        arguments: FieldTable,
+        replicate: bool,
+    ) -> RmqResult<()> {
+        if source.is_empty() || destination.is_empty() {
+            return Err(AmqpError::access_refused(
+                40,
+                30,
+                "ACCESS_REFUSED - operation not permitted on the default exchange",
+            ));
+        }
+
+        let binding = {
+            let mut state = self.state.lock();
+            state.check_permission(user, vhost, destination, PermissionKind::Write, 40, 30)?;
+            state.check_permission(user, vhost, source, PermissionKind::Read, 40, 30)?;
+
+            let src_durable = {
+                let Some(ex) = state
+                    .exchanges
+                    .get_mut(&(vhost.to_owned(), source.to_owned()))
+                else {
+                    return Err(AmqpError::not_found(
+                        40,
+                        30,
+                        format!("NOT_FOUND - no exchange '{source}' in vhost '{vhost}'"),
+                    ));
+                };
+                ex.had_source_bindings = true;
+                ex.meta.durable
+            };
+
+            let dst_durable = {
+                let Some(ex) = state
+                    .exchanges
+                    .get(&(vhost.to_owned(), destination.to_owned()))
+                else {
+                    return Err(AmqpError::not_found(
+                        40,
+                        30,
+                        format!("NOT_FOUND - no exchange '{destination}' in vhost '{vhost}'"),
+                    ));
+                };
+                ex.meta.durable
+            };
+
+            let props_key = compute_properties_key(routing_key, &arguments);
+            let meta = BindingMeta {
+                vhost: vhost.to_owned(),
+                source: source.to_owned(),
+                destination: destination.to_owned(),
+                destination_type: BindingDestinationType::Exchange,
+                routing_key: routing_key.to_owned(),
+                arguments,
+                properties_key: props_key.clone(),
+            };
+
+            if src_durable && dst_durable {
+                let op = put_meta_op(
+                    key_binding(
+                        vhost,
+                        source,
+                        BindingDestinationType::Exchange,
+                        destination,
+                        &props_key,
+                    ),
+                    &meta,
+                )?;
+                self.kv.write_batch(&[op])?;
+            }
+
+            state.bindings.insert(
+                (
+                    vhost.to_owned(),
+                    source.to_owned(),
+                    BindingDestinationType::Exchange,
+                    destination.to_owned(),
+                    props_key,
+                ),
+                meta.clone(),
+            );
+            meta
+        };
+
+        if replicate {
+            self.emit_replication(RmqCommand::Bind(binding))?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn unbind_exchange(
+        &self,
+        user: Option<&str>,
+        vhost: &str,
+        destination: &str,
+        source: &str,
+        routing_key: &str,
+        arguments: &FieldTable,
+    ) -> RmqResult<()> {
+        self.unbind_exchange_inner(user, vhost, destination, source, routing_key, arguments, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn unbind_exchange_inner(
+        &self,
+        user: Option<&str>,
+        vhost: &str,
+        destination: &str,
+        source: &str,
+        routing_key: &str,
+        arguments: &FieldTable,
+        replicate: bool,
+    ) -> RmqResult<()> {
+        if source.is_empty() || destination.is_empty() {
+            return Err(AmqpError::access_refused(
+                40,
+                40,
+                "ACCESS_REFUSED - operation not permitted on the default exchange",
+            ));
+        }
+        {
+            let mut state = self.state.lock();
+            state.check_permission(user, vhost, destination, PermissionKind::Write, 40, 40)?;
+            state.check_permission(user, vhost, source, PermissionKind::Read, 40, 40)?;
+
+            let props_key = compute_properties_key(routing_key, arguments);
+            let mut kv_ops = Vec::new();
+            if state
+                .bindings
+                .remove(&(
+                    vhost.to_owned(),
+                    source.to_owned(),
+                    BindingDestinationType::Exchange,
+                    destination.to_owned(),
+                    props_key.clone(),
+                ))
+                .is_some()
+            {
+                kv_ops.push(del_meta_op(key_binding(
+                    vhost,
+                    source,
+                    BindingDestinationType::Exchange,
+                    destination,
+                    &props_key,
+                )));
+                maybe_auto_delete_exchange(&mut state, vhost, source, &mut kv_ops);
+                if !kv_ops.is_empty() {
+                    self.kv.write_batch(&kv_ops)?;
+                }
+            }
+        }
+        if replicate {
+            self.emit_replication(RmqCommand::Unbind {
+                vhost: vhost.to_owned(),
+                source: source.to_owned(),
+                destination: destination.to_owned(),
+                destination_type: BindingDestinationType::Exchange,
+                routing_key: routing_key.to_owned(),
+                arguments: arguments.clone(),
+            })?;
+        }
+        Ok(())
+    }
+
+    // =========================================================================
+    // QoS, Consumers, Publishing, Confirm, Transactions, Ack/Nack/Reject/Get
+    // =========================================================================
+
+    pub fn set_qos(
+        &self,
+        conn_id: u64,
+        channel_id: u16,
+        prefetch_size: u32,
+        prefetch_count: u16,
+        global: bool,
+    ) -> RmqResult<()> {
+        let mut events = Vec::new();
+        {
+            let mut state = self.state.lock();
+            let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) else {
+                return Err(AmqpError::channel_error(60, 10, "channel not open"));
+            };
+            if global {
+                ch.global_prefetch_count = prefetch_count;
+                ch.global_prefetch_size = prefetch_size;
+            } else {
+                ch.prefetch_count = prefetch_count;
+                ch.prefetch_size = prefetch_size;
+            }
+            let vhost = ch.vhost.clone();
+            let queues: Vec<String> = ch.consumers.values().cloned().collect();
+            for qname in queues {
+                self.dispatch_queue_locked(&mut state, &vhost, &qname, &mut events);
+            }
+        }
+        flush_events(events);
+        Ok(())
+    }
+
+    pub fn confirm_select(&self, conn_id: u64, channel_id: u16) -> RmqResult<()> {
+        let mut state = self.state.lock();
+        let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) else {
+            return Err(AmqpError::channel_error(85, 10, "channel not open"));
+        };
+        if ch.tx_mode {
+            return Err(AmqpError::precondition_failed(
+                85,
+                10,
+                "PRECONDITION_FAILED - cannot switch from tx to confirm mode",
+            ));
+        }
+        ch.confirm_mode = true;
+        Ok(())
+    }
+
+    pub fn tx_select(&self, conn_id: u64, channel_id: u16) -> RmqResult<()> {
+        let mut state = self.state.lock();
+        let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) else {
+            return Err(AmqpError::channel_error(90, 10, "channel not open"));
+        };
+        if ch.confirm_mode {
+            return Err(AmqpError::precondition_failed(
+                90,
+                10,
+                "PRECONDITION_FAILED - cannot switch from confirm to tx mode",
+            ));
+        }
+        ch.tx_mode = true;
+        Ok(())
+    }
+
+    pub async fn tx_commit(&self, conn_id: u64, channel_id: u16) -> RmqResult<()> {
+        let (vhost, user, actions) = {
+            let mut state = self.state.lock();
+            let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) else {
+                return Err(AmqpError::channel_error(90, 20, "channel not open"));
+            };
+            if !ch.tx_mode {
+                return Err(AmqpError::precondition_failed(
+                    90,
+                    20,
+                    "PRECONDITION_FAILED - channel is not transactional",
+                ));
+            }
+            (
+                ch.vhost.clone(),
+                ch.user.clone(),
+                std::mem::take(&mut ch.tx_actions),
+            )
+        };
+
+        for action in actions {
+            match action {
+                TxAction::Publish(req) => {
+                    let outcome = self
+                        .publish_internal(Some(&user), &vhost, *req, false, true, Some(conn_id))
+                        .await?;
+                    if let Some(ret) = outcome.returned {
+                        let sender = self
+                            .state
+                            .lock()
+                            .channels
+                            .get(&(conn_id, channel_id))
+                            .map(|c| c.event_tx.clone());
+                        if let Some(tx) = sender {
+                            let _ = tx.send((channel_id, ChannelEvent::Return(ret)));
+                        }
+                    }
+                }
+                TxAction::Ack {
+                    delivery_tag,
+                    multiple,
+                } => {
+                    self.apply_ack(conn_id, channel_id, delivery_tag, multiple)?;
+                }
+                TxAction::Nack {
+                    delivery_tag,
+                    multiple,
+                    requeue,
+                } => {
+                    self.apply_nack(conn_id, channel_id, delivery_tag, multiple, requeue)
+                        .await?;
+                }
+                TxAction::Reject {
+                    delivery_tag,
+                    requeue,
+                } => {
+                    self.apply_nack(conn_id, channel_id, delivery_tag, false, requeue)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn tx_rollback(&self, conn_id: u64, channel_id: u16) -> RmqResult<()> {
+        let mut state = self.state.lock();
+        let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) else {
+            return Err(AmqpError::channel_error(90, 30, "channel not open"));
+        };
+        if !ch.tx_mode {
+            return Err(AmqpError::precondition_failed(
+                90,
+                30,
+                "PRECONDITION_FAILED - channel is not transactional",
+            ));
+        }
+        ch.tx_actions.clear();
+        Ok(())
+    }
+
+    pub fn basic_consume(
+        &self,
+        conn_id: u64,
+        channel_id: u16,
+        opts: ConsumeOptions,
+    ) -> RmqResult<String> {
+        let mut events = Vec::new();
+        let consumer_tag = {
+            let mut state = self.state.lock();
+            let (vhost, user, prefetch_count, prefetch_size) = {
+                let Some(ch) = state.channels.get(&(conn_id, channel_id)) else {
+                    return Err(AmqpError::channel_error(60, 20, "channel not open"));
+                };
+                (
+                    ch.vhost.clone(),
+                    ch.user.clone(),
+                    ch.prefetch_count,
+                    ch.prefetch_size,
+                )
+            };
+
+            let tag = if opts.consumer_tag.is_empty() {
+                format!("amq.ctag-{}", Uuid::new_v4().simple())
+            } else {
+                opts.consumer_tag.clone()
+            };
+
+            // Direct reply-to pseudo-queue support.
+            let target_queue = if opts.queue == "amq.rabbitmq.reply-to" {
+                if !opts.no_ack {
+                    return Err(AmqpError::precondition_failed(
+                        60,
+                        20,
+                        "PRECONDITION_FAILED - reply consumer cannot acknowledge",
+                    ));
+                }
+                let reply_q = format!("amq.rabbitmq.reply-to.{}", Uuid::new_v4().simple());
+                let meta = QueueMeta {
+                    vhost: vhost.clone(),
+                    name: reply_q.clone(),
+                    durable: false,
+                    exclusive: true,
+                    auto_delete: true,
+                    arguments: FieldTable::new(),
+                    owner_connection_id: Some(conn_id),
+                    queue_type: QueueType::Classic,
+                };
+                if let Some(conn) = state.connections.get_mut(&conn_id) {
+                    conn.exclusive_queues.push((vhost.clone(), reply_q.clone()));
+                }
+                state
+                    .queues
+                    .insert((vhost.clone(), reply_q.clone()), QueueRuntime::new(meta));
+                reply_q
+            } else {
+                state.check_permission(
+                    Some(&user),
+                    &vhost,
+                    &opts.queue,
+                    PermissionKind::Read,
+                    60,
+                    20,
+                )?;
+                opts.queue.clone()
+            };
+
+            if let Some(ch) = state.channels.get(&(conn_id, channel_id))
+                && ch.consumers.contains_key(&tag)
+            {
+                return Err(AmqpError::not_allowed(
+                    60,
+                    20,
+                    format!("NOT_ALLOWED - attempt to reuse consumer tag '{tag}'"),
+                ));
+            }
+
+            {
+                let is_sac = state
+                    .effective_queue_limits(&vhost, &target_queue)
+                    .is_some_and(|l| l.single_active_consumer);
+                let Some(q) = state.queues.get_mut(&(vhost.clone(), target_queue.clone())) else {
+                    return Err(AmqpError::not_found(
+                        60,
+                        20,
+                        format!("NOT_FOUND - no queue '{}' in vhost '{vhost}'", opts.queue),
+                    ));
+                };
+                if q.meta.exclusive && q.meta.owner_connection_id != Some(conn_id) {
+                    return Err(AmqpError::resource_locked(
+                        60,
+                        20,
+                        format!(
+                            "RESOURCE_LOCKED - cannot obtain exclusive access to locked queue '{}'",
+                            opts.queue
+                        ),
+                    ));
+                }
+                if q.exclusive_consumer.is_some()
+                    || (opts.exclusive && !q.consumers.is_empty())
+                {
+                    return Err(AmqpError::access_refused(
+                        60,
+                        20,
+                        format!(
+                            "ACCESS_REFUSED - queue '{}' in vhost '{vhost}' in exclusive use",
+                            opts.queue
+                        ),
+                    ));
+                }
+
+                let stream_offset = if q.meta.queue_type == QueueType::Stream {
+                    let spec = parse_stream_offset_arg(&opts.arguments)?;
+                    let slog = self
+                        .streams
+                        .read()
+                        .get(&(vhost.clone(), target_queue.clone()))
+                        .cloned()
+                        .ok_or_else(|| {
+                            AmqpError::internal(format!(
+                                "stream log missing for queue '{target_queue}'"
+                            ))
+                        })?;
+                    Some(slog.resolve_offset(spec)?)
+                } else {
+                    None
+                };
+
+                let consumer_priority = opts
+                    .arguments
+                    .get("x-priority")
+                    .and_then(FieldValue::as_i64)
+                    .unwrap_or(0)
+                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                    as i32;
+
+                if opts.exclusive {
+                    q.exclusive_consumer = Some((conn_id, channel_id, tag.clone()));
+                }
+                if is_sac && q.active_consumer.is_none() {
+                    q.active_consumer = Some((conn_id, channel_id, tag.clone()));
+                }
+                q.had_consumers = true;
+                q.touch();
+                q.consumers.push(ConsumerEntry {
+                    consumer_tag: tag.clone(),
+                    connection_id: conn_id,
+                    channel_id,
+                    no_local: opts.no_local,
+                    no_ack: opts.no_ack,
+                    exclusive: opts.exclusive,
+                    priority: consumer_priority,
+                    prefetch_count,
+                    prefetch_size,
+                    arguments: opts.arguments,
+                    stream_offset,
+                });
+            }
+
+            if let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) {
+                ch.consumers.insert(tag.clone(), target_queue.clone());
+            }
+
+            self.dispatch_queue_locked(&mut state, &vhost, &target_queue, &mut events);
+            tag
+        };
+
+        flush_events(events);
+        Ok(consumer_tag)
+    }
+
+    pub fn basic_cancel(
+        &self,
+        conn_id: u64,
+        channel_id: u16,
+        consumer_tag: &str,
+    ) -> RmqResult<String> {
+        let mut events = Vec::new();
+        {
+            let mut state = self.state.lock();
+            let (vhost, qname) = {
+                let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) else {
+                    return Err(AmqpError::channel_error(60, 30, "channel not open"));
+                };
+                let Some(qname) = ch.consumers.remove(consumer_tag) else {
+                    return Ok(consumer_tag.to_owned());
+                };
+                (ch.vhost.clone(), qname)
+            };
+
+            let mut should_auto_delete = false;
+            let mut should_dispatch = false;
+            if let Some(q) = state.queues.get_mut(&(vhost.clone(), qname.clone())) {
+                q.consumers.retain(|c| {
+                    !(c.connection_id == conn_id
+                        && c.channel_id == channel_id
+                        && c.consumer_tag == consumer_tag)
+                });
+                if q.exclusive_consumer.as_ref()
+                    == Some(&(conn_id, channel_id, consumer_tag.to_owned()))
+                {
+                    q.exclusive_consumer = None;
+                }
+                if q.active_consumer.as_ref()
+                    == Some(&(conn_id, channel_id, consumer_tag.to_owned()))
+                {
+                    q.active_consumer = pick_next_active_consumer(&q.consumers);
+                    should_dispatch = true;
+                }
+                if q.consumers.is_empty() {
+                    q.next_consumer_idx = 0;
+                    q.active_consumer = None;
+                    if q.meta.auto_delete && q.had_consumers {
+                        should_auto_delete = true;
+                    }
+                } else {
+                    q.next_consumer_idx %= q.consumers.len();
+                }
+                q.touch();
+            }
+
+            if should_auto_delete {
+                let _ =
+                    self.delete_queue_locked(&mut state, &vhost, &qname, false, false, &mut events);
+            } else if should_dispatch {
+                self.dispatch_queue_locked(&mut state, &vhost, &qname, &mut events);
+            }
+        }
+        flush_events(events);
+        Ok(consumer_tag.to_owned())
+    }
+
+    /// Channel publish entry point (honors `Tx` buffering, `Confirm` acks/nacks, and `Basic.Return`).
+    pub async fn basic_publish(
+        &self,
+        conn_id: u64,
+        channel_id: u16,
+        req: PublishRequest,
+    ) -> RmqResult<()> {
+        let (vhost, user, confirm_seq, tx_buffered, event_tx) = {
+            let mut state = self.state.lock();
+            let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) else {
+                return Err(AmqpError::channel_error(60, 40, "channel not open"));
+            };
+            let vhost = ch.vhost.clone();
+            let user = ch.user.clone();
+            let event_tx = ch.event_tx.clone();
+
+            // Validate exchange existence, non-internal, and write permission up front.
+            let ex_key = (vhost.clone(), req.exchange.clone());
+            let Some(ex) = state.exchanges.get(&ex_key) else {
+                return Err(AmqpError::not_found(
+                    60,
+                    40,
+                    format!(
+                        "NOT_FOUND - no exchange '{}' in vhost '{vhost}'",
+                        req.exchange
+                    ),
+                ));
+            };
+            if ex.meta.internal {
+                return Err(AmqpError::access_refused(
+                    60,
+                    40,
+                    format!(
+                        "ACCESS_REFUSED - cannot publish to internal exchange '{}'",
+                        req.exchange
+                    ),
+                ));
+            }
+            if !req.exchange.is_empty() {
+                state.check_permission(
+                    Some(&user),
+                    &vhost,
+                    &req.exchange,
+                    PermissionKind::Write,
+                    60,
+                    40,
+                )?;
+            } else {
+                state.check_permission(
+                    Some(&user),
+                    &vhost,
+                    &req.routing_key,
+                    PermissionKind::Write,
+                    60,
+                    40,
+                )?;
+            }
+
+            // Re-borrow channel mutably after validation.
+            let ch = state
+                .channels
+                .get_mut(&(conn_id, channel_id))
+                .expect("channel verified open");
+            if ch.tx_mode {
+                ch.tx_actions.push(TxAction::Publish(Box::new(req)));
+                return Ok(());
+            }
+
+            let confirm_seq = if ch.confirm_mode {
+                let seq = ch.next_publish_seq;
+                ch.next_publish_seq += 1;
+                Some(seq)
+            } else {
+                None
+            };
+            (vhost, user, confirm_seq, false, event_tx)
+        };
+
+        let _ = tx_buffered;
+        let (outcome, quorum_err) = self
+            .publish_internal_detailed(Some(&user), &vhost, req, false, true, Some(conn_id))
+            .await?;
+
+        // Per RabbitMQ spec: send Basic.Return BEFORE Basic.Ack/Nack (Publisher Confirm).
+        if let Some(ret) = outcome.returned {
+            let _ = event_tx.send((channel_id, ChannelEvent::Return(ret)));
+        }
+
+        if let Some(seq) = confirm_seq {
+            let ev = if outcome.rejected_by_overflow || quorum_err.is_some() {
+                ChannelEvent::ConfirmNack {
+                    delivery_tag: seq,
+                    multiple: false,
+                }
+            } else {
+                ChannelEvent::ConfirmAck {
+                    delivery_tag: seq,
+                    multiple: false,
+                }
+            };
+            let _ = event_tx.send((channel_id, ev));
+            return Ok(());
+        }
+
+        if let Some(err) = quorum_err {
+            return Err(err);
+        }
+
+        Ok(())
+    }
+
+    /// Management API publish entry point (no AMQP channel required).
+    pub async fn management_publish(
+        &self,
+        user: &str,
+        vhost: &str,
+        req: PublishRequest,
+    ) -> RmqResult<PublishOutcome> {
+        {
+            let state = self.state.lock();
+            if !state.vhosts.contains_key(vhost) {
+                return Err(AmqpError::not_found(
+                    60,
+                    40,
+                    format!("NOT_FOUND - vhost '{vhost}' not found"),
+                ));
+            }
+            if !req.exchange.is_empty() {
+                state.check_permission(
+                    Some(user),
+                    vhost,
+                    &req.exchange,
+                    PermissionKind::Write,
+                    60,
+                    40,
+                )?;
+            } else {
+                state.check_permission(
+                    Some(user),
+                    vhost,
+                    &req.routing_key,
+                    PermissionKind::Write,
+                    60,
+                    40,
+                )?;
+            }
+        }
+        self.publish_internal(Some(user), vhost, req, false, true, None)
+            .await
+    }
+
+    async fn publish_internal(
+        &self,
+        user: Option<&str>,
+        vhost: &str,
+        req: PublishRequest,
+        bypass_delay: bool,
+        replicate: bool,
+        origin_conn_id: Option<u64>,
+    ) -> RmqResult<PublishOutcome> {
+        let (outcome, quorum_err) = self
+            .publish_internal_detailed(user, vhost, req, bypass_delay, replicate, origin_conn_id)
+            .await?;
+        if let Some(err) = quorum_err {
+            return Err(err);
+        }
+        Ok(outcome)
+    }
+
+    async fn publish_internal_detailed(
+        &self,
+        user: Option<&str>,
+        vhost: &str,
+        req: PublishRequest,
+        bypass_delay: bool,
+        replicate: bool,
+        origin_conn_id: Option<u64>,
+    ) -> RmqResult<(PublishOutcome, Option<AmqpError>)> {
+        let (outcome, dead_letters, quorum_err) = self
+            .publish_once(user, vhost, req, bypass_delay, replicate, origin_conn_id)
+            .await?;
+        if !dead_letters.is_empty() {
+            self.process_dead_letters(dead_letters).await;
+        }
+        Ok((outcome, quorum_err))
+    }
+
+    async fn publish_once(
+        &self,
+        _user: Option<&str>,
+        vhost: &str,
+        mut req: PublishRequest,
+        bypass_delay: bool,
+        replicate: bool,
+        origin_conn_id: Option<u64>,
+    ) -> RmqResult<(PublishOutcome, Vec<DeadLetterTask>, Option<AmqpError>)> {
+        // Extract CC/BCC extra routing keys and strip BCC before storing/delivering!
+        let extra_rks = extract_cc_bcc_and_strip(&mut req.properties.headers);
+        let mut all_rks = Vec::with_capacity(1 + extra_rks.len());
+        all_rks.push(req.routing_key.clone());
+        all_rks.extend(extra_rks);
+        let orig_exchange = req.exchange.clone();
+        let orig_routing_key = req.routing_key.clone();
+
+        // Phase 1 (locked): resolve routing targets or delay schedule, and classify queue types.
+        let (resolution, needs_disk_log, stream_targets, quorum_targets) = {
+            let state = self.state.lock();
+            let res = state.resolve_routes(
+                vhost,
+                &req.exchange,
+                &all_rks,
+                req.properties.headers.as_ref(),
+                bypass_delay,
+            )?;
+            let mut stream_qs = Vec::new();
+            let mut quorum_qs = Vec::new();
+            let needs_disk = match &res {
+                RouteResolution::Delayed {
+                    exchange_durable, ..
+                } => *exchange_durable && req.properties.is_persistent(),
+                RouteResolution::Queues(qs) => {
+                    let mut any_disk = false;
+                    for qname in qs {
+                        if let Some(q) = state.queues.get(&(vhost.to_owned(), qname.clone())) {
+                            match q.meta.queue_type {
+                                QueueType::Stream => stream_qs.push(qname.clone()),
+                                QueueType::Quorum => {
+                                    quorum_qs.push(qname.clone());
+                                    if q.meta.durable && !q.meta.exclusive {
+                                        any_disk = true;
+                                    }
+                                }
+                                QueueType::Classic => {
+                                    if q.meta.durable
+                                        && !q.meta.exclusive
+                                        && req.properties.is_persistent()
+                                    {
+                                        any_disk = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    any_disk
+                }
+            };
+            (res, needs_disk, stream_qs, quorum_qs)
+        };
+
+        // Phase 1.5 (unlocked async): Synchronous Quorum Queue majority commit hook BEFORE
+        // writing/enqueuing or acknowledging Publisher Confirms!
+        let mut quorum_committed: HashSet<String> = HashSet::new();
+        let mut quorum_failed: HashSet<String> = HashSet::new();
+        let mut quorum_commit_err: Option<AmqpError> = None;
+        let quorum_hook = if replicate && !quorum_targets.is_empty() {
+            self.quorum_commit_hook.read().clone()
+        } else {
+            None
+        };
+        if let Some(hook) = quorum_hook {
+            for qname in &quorum_targets {
+                let cmd = RmqCommand::Enqueue {
+                    vhost: vhost.to_owned(),
+                    queue: qname.clone(),
+                    exchange: orig_exchange.clone(),
+                    routing_key: orig_routing_key.clone(),
+                    properties: Box::new(req.properties.clone()),
+                    body: req.body.to_vec(),
+                };
+                match hook(cmd).await {
+                    Ok(()) => {
+                        quorum_committed.insert(qname.clone());
+                    }
+                    Err(e) => {
+                        quorum_failed.insert(qname.clone());
+                        if quorum_commit_err.is_none() {
+                            quorum_commit_err = Some(AmqpError::from(e));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 1.75 (unlocked async): Non-destructive append to dedicated StreamQueueLog(s).
+        let mut appended_streams: Vec<(String, Arc<StreamQueueLog>)> = Vec::new();
+        for qname in &stream_targets {
+            let slog_opt = self
+                .streams
+                .read()
+                .get(&(vhost.to_owned(), qname.clone()))
+                .cloned();
+            if let Some(slog) = slog_opt {
+                let _ = slog
+                    .append(&orig_exchange, &orig_routing_key, &req.properties, &req.body)
+                    .await?;
+                appended_streams.push((qname.clone(), slog));
+            }
+        }
+
+        // Phase 2 (unlocked async): append payload ONCE to shared SegmentLog if needed by classic/quorum/delayed.
+        let disk_guard = if needs_disk_log {
+            self.in_flight_disk_publishes.fetch_add(1, Ordering::AcqRel);
+            Some(InFlightDiskGuard(&self.in_flight_disk_publishes))
+        } else {
+            None
+        };
+        let disk_loc = if needs_disk_log {
+            let encoded = encode_log_payload(&req.properties, &req.body)?;
+            Some(self.log.append(encoded).await?)
+        } else {
+            None
+        };
+
+        let in_mem_payload = Arc::new(InMemoryPayload {
+            properties: req.properties.clone(),
+            body: req.body.clone(),
+        });
+        let now_ms = now_millis();
+
+        // Phase 3 (locked): schedule delayed message OR enqueue into target queues.
+        let mut events = Vec::new();
+        let mut dead_letters = Vec::new();
+        let mut replicated_enqueues = Vec::new();
+
+        let outcome = match resolution {
+            RouteResolution::Delayed {
+                delay_ms,
+                exchange_durable,
+            } => {
+                let id = self.next_delayed_id.fetch_add(1, Ordering::Relaxed);
+                let deliver_at_ms = now_ms.saturating_add(delay_ms);
+                let (persisted_in_kv, storage) =
+                    if let (true, Some(loc)) = (exchange_durable && req.properties.is_persistent(), disk_loc) {
+                        let pe = PersistedDelayedEntry {
+                            id,
+                            deliver_at_ms,
+                            vhost: vhost.to_owned(),
+                            exchange: req.exchange.clone(),
+                            routing_key: req.routing_key.clone(),
+                            mandatory: req.mandatory,
+                            immediate: req.immediate,
+                            log_offset: loc.offset,
+                            log_bytes: loc.total_bytes,
+                            body_len: req.body.len(),
+                        };
+                        let op = put_meta_op(key_delayed(deliver_at_ms, id), &pe)?;
+                        self.kv.write_batch(&[op])?;
+                        (
+                            true,
+                            MessageStorage::Disk {
+                                log_offset: loc.offset,
+                                log_bytes: loc.total_bytes,
+                                body_len: req.body.len(),
+                            },
+                        )
+                    } else {
+                        (false, MessageStorage::Memory(Arc::clone(&in_mem_payload)))
+                    };
+
+                self.state.lock().delayed.insert(
+                    (deliver_at_ms, id),
+                    DelayedItem {
+                        id,
+                        deliver_at_ms,
+                        vhost: vhost.to_owned(),
+                        exchange: req.exchange,
+                        routing_key: req.routing_key,
+                        mandatory: req.mandatory,
+                        immediate: req.immediate,
+                        origin_connection_id: origin_conn_id,
+                        persisted_in_kv,
+                        storage,
+                    },
+                );
+
+                PublishOutcome {
+                    routed: true,
+                    rejected_by_overflow: false,
+                    delayed: true,
+                    returned: None,
+                }
+            }
+            RouteResolution::Queues(target_queues) => {
+                if target_queues.is_empty() {
+                    let returned = if req.mandatory {
+                        Some(ReturnedMessage {
+                            reply_code: reply_code::NO_ROUTE,
+                            reply_text: "NO_ROUTE".into(),
+                            exchange: req.exchange,
+                            routing_key: req.routing_key,
+                            properties: req.properties,
+                            body: req.body,
+                        })
+                    } else {
+                        None
+                    };
+                    PublishOutcome {
+                        routed: false,
+                        rejected_by_overflow: false,
+                        delayed: false,
+                        returned,
+                    }
+                } else {
+                    let mut rejected_any = false;
+                    let mut kv_ops = Vec::new();
+                    let stream_set: HashSet<&str> =
+                        appended_streams.iter().map(|(n, _)| n.as_str()).collect();
+
+                    {
+                        let mut state = self.state.lock();
+                        let msg_exp_ms = req.properties.expiration_ms();
+                        let priority = req.properties.priority.unwrap_or(0);
+
+                        for (qname, slog) in &appended_streams {
+                            if let Some(q) = state.queues.get_mut(&(vhost.to_owned(), qname.clone()))
+                            {
+                                q.messages_published += 1;
+                                q.touch();
+                            }
+                            self.dispatch_stream_queue_locked(
+                                &mut state,
+                                vhost,
+                                qname,
+                                slog,
+                                &mut events,
+                            );
+                            if replicate {
+                                replicated_enqueues.push(qname.clone());
+                            }
+                        }
+
+                        for qname in &target_queues {
+                            if stream_set.contains(qname.as_str()) || quorum_failed.contains(qname)
+                            {
+                                continue;
+                            }
+                            let Some(limits) = state.effective_queue_limits(vhost, qname) else {
+                                continue;
+                            };
+                            let Some(q) = state.queues.get_mut(&(vhost.to_owned(), qname.clone()))
+                            else {
+                                continue;
+                            };
+                            if q.meta.queue_type == QueueType::Stream {
+                                continue;
+                            }
+
+                            let will_exceed_len = limits
+                                .max_length
+                                .is_some_and(|ml| q.store.len() + 1 > ml);
+                            let will_exceed_bytes = limits
+                                .max_length_bytes
+                                .is_some_and(|mb| q.store.total_bytes() + req.body.len() > mb);
+
+                            if (will_exceed_len || will_exceed_bytes)
+                                && matches!(
+                                    limits.overflow,
+                                    OverflowBehavior::RejectPublish
+                                        | OverflowBehavior::RejectPublishDlx
+                                )
+                            {
+                                rejected_any = true;
+                                if limits.overflow == OverflowBehavior::RejectPublishDlx
+                                    && let Some(dlx) = &limits.dlx
+                                {
+                                    dead_letters.push(DeadLetterTask {
+                                        vhost: vhost.to_owned(),
+                                        dlx_exchange: dlx.clone(),
+                                        dlx_routing_key: limits
+                                            .dlx_routing_key
+                                            .clone()
+                                            .unwrap_or_else(|| req.routing_key.clone()),
+                                        source_queue: qname.clone(),
+                                        original_exchange: req.exchange.clone(),
+                                        original_routing_key: req.routing_key.clone(),
+                                        reason: "maxlen",
+                                        storage: MessageStorage::Memory(Arc::clone(
+                                            &in_mem_payload,
+                                        )),
+                                    });
+                                }
+                                continue;
+                            }
+
+                            let effective_ttl = match (limits.message_ttl_ms, msg_exp_ms) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            };
+                            let expire_at_ms = effective_ttl.map(|t| now_ms.saturating_add(t));
+
+                            let persist_here = q.meta.durable
+                                && !q.meta.exclusive
+                                && (req.properties.is_persistent()
+                                    || q.meta.queue_type == QueueType::Quorum);
+                            let msg_id = self.next_msg_id.fetch_add(1, Ordering::Relaxed);
+
+                            let (persisted_in_kv, storage) = match (persist_here, disk_loc) {
+                                (true, Some(loc)) => {
+                                    let pe = PersistedQueueEntry {
+                                        msg_id,
+                                        log_offset: loc.offset,
+                                        log_bytes: loc.total_bytes,
+                                        exchange: req.exchange.clone(),
+                                        routing_key: req.routing_key.clone(),
+                                        priority,
+                                        redelivered: false,
+                                        delivery_count: 0,
+                                        enqueue_ts_ms: now_ms,
+                                        expire_at_ms,
+                                        body_len: req.body.len(),
+                                    };
+                                    kv_ops.push(put_qmsg_op(vhost, qname, &pe)?);
+                                    (
+                                        true,
+                                        MessageStorage::Disk {
+                                            log_offset: loc.offset,
+                                            log_bytes: loc.total_bytes,
+                                            body_len: req.body.len(),
+                                        },
+                                    )
+                                }
+                                _ => (false, MessageStorage::Memory(Arc::clone(&in_mem_payload))),
+                            };
+
+                            q.store.push_back(
+                                QueueItem {
+                                    msg_id,
+                                    exchange: req.exchange.clone(),
+                                    routing_key: req.routing_key.clone(),
+                                    priority,
+                                    redelivered: false,
+                                    delivery_count: 0,
+                                    origin_connection_id: origin_conn_id,
+                                    enqueue_ts_ms: now_ms,
+                                    expire_at_ms,
+                                    persisted_in_kv,
+                                    storage,
+                                },
+                                limits.max_priority,
+                            );
+                            q.messages_published += 1;
+                            q.touch();
+
+                            if replicate && !quorum_committed.contains(qname) {
+                                replicated_enqueues.push(qname.clone());
+                            }
+
+                            // Enforce drop-head overflow limits.
+                            if limits.overflow == OverflowBehavior::DropHead {
+                                while limits.max_length.is_some_and(|ml| q.store.len() > ml)
+                                    || limits
+                                        .max_length_bytes
+                                        .is_some_and(|mb| q.store.total_bytes() > mb)
+                                {
+                                    let Some(dropped) = q.store.pop_oldest() else {
+                                        break;
+                                    };
+                                    if dropped.persisted_in_kv {
+                                        kv_ops.push(del_qmsg_op(vhost, qname, dropped.msg_id));
+                                    }
+                                    if let Some(dlx) = &limits.dlx {
+                                        dead_letters.push(DeadLetterTask {
+                                            vhost: vhost.to_owned(),
+                                            dlx_exchange: dlx.clone(),
+                                            dlx_routing_key: limits
+                                                .dlx_routing_key
+                                                .clone()
+                                                .unwrap_or_else(|| dropped.routing_key.clone()),
+                                            source_queue: qname.clone(),
+                                            original_exchange: dropped.exchange,
+                                            original_routing_key: dropped.routing_key,
+                                            reason: "maxlen",
+                                            storage: dropped.storage,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+
+                        if !kv_ops.is_empty() {
+                            self.kv.write_batch(&kv_ops)?;
+                        }
+
+                        for qname in &target_queues {
+                            if !stream_set.contains(qname.as_str()) {
+                                self.dispatch_queue_locked(&mut state, vhost, qname, &mut events);
+                            }
+                        }
+                    }
+
+                    PublishOutcome {
+                        routed: true,
+                        rejected_by_overflow: rejected_any,
+                        delayed: false,
+                        returned: None,
+                    }
+                }
+            }
+        };
+
+        drop(disk_guard);
+        flush_events(events);
+
+        if replicate && self.replication_hook.read().is_some() {
+            for qname in replicated_enqueues {
+                self.emit_replication(RmqCommand::Enqueue {
+                    vhost: vhost.to_owned(),
+                    queue: qname,
+                    exchange: orig_exchange.clone(),
+                    routing_key: orig_routing_key.clone(),
+                    properties: Box::new(in_mem_payload.properties.clone()),
+                    body: in_mem_payload.body.to_vec(),
+                })?;
+            }
+        }
+
+        Ok((outcome, dead_letters, quorum_commit_err))
+    }
+
+    async fn enqueue_direct_replicated(
+        &self,
+        vhost: &str,
+        queue: &str,
+        exchange: &str,
+        routing_key: &str,
+        properties: BasicProperties,
+        body: Bytes,
+    ) -> RmqResult<()> {
+        let (is_stream, needs_disk) = {
+            let state = self.state.lock();
+            match state.queues.get(&(vhost.to_owned(), queue.to_owned())) {
+                Some(q) if q.meta.queue_type == QueueType::Stream => (true, false),
+                Some(q) => (
+                    false,
+                    q.meta.durable
+                        && !q.meta.exclusive
+                        && (properties.is_persistent() || q.meta.queue_type == QueueType::Quorum),
+                ),
+                None => (false, false),
+            }
+        };
+
+        if is_stream {
+            let slog_opt = self
+                .streams
+                .read()
+                .get(&(vhost.to_owned(), queue.to_owned()))
+                .cloned();
+            if let Some(slog) = slog_opt {
+                let _ = slog.append(exchange, routing_key, &properties, &body).await?;
+                let mut events = Vec::new();
+                {
+                    let mut state = self.state.lock();
+                    if let Some(q) = state.queues.get_mut(&(vhost.to_owned(), queue.to_owned())) {
+                        q.messages_published += 1;
+                        q.touch();
+                    }
+                    self.dispatch_stream_queue_locked(&mut state, vhost, queue, &slog, &mut events);
+                }
+                flush_events(events);
+            }
+            return Ok(());
+        }
+
+        let disk_guard = if needs_disk {
+            self.in_flight_disk_publishes.fetch_add(1, Ordering::AcqRel);
+            Some(InFlightDiskGuard(&self.in_flight_disk_publishes))
+        } else {
+            None
+        };
+        let disk_loc = if needs_disk {
+            let encoded = encode_log_payload(&properties, &body)?;
+            Some(self.log.append(encoded).await?)
+        } else {
+            None
+        };
+
+        let mut events = Vec::new();
+        {
+            let mut state = self.state.lock();
+            let Some(limits) = state.effective_queue_limits(vhost, queue) else {
+                return Ok(());
+            };
+            let Some(q) = state.queues.get_mut(&(vhost.to_owned(), queue.to_owned())) else {
+                return Ok(());
+            };
+            let msg_id = self.next_msg_id.fetch_add(1, Ordering::Relaxed);
+            let now_ms = now_millis();
+            let priority = properties.priority.unwrap_or(0);
+            let (persisted, storage) = match disk_loc {
+                Some(loc) => {
+                    let pe = PersistedQueueEntry {
+                        msg_id,
+                        log_offset: loc.offset,
+                        log_bytes: loc.total_bytes,
+                        exchange: exchange.to_owned(),
+                        routing_key: routing_key.to_owned(),
+                        priority,
+                        redelivered: false,
+                        delivery_count: 0,
+                        enqueue_ts_ms: now_ms,
+                        expire_at_ms: None,
+                        body_len: body.len(),
+                    };
+                    let op = put_qmsg_op(vhost, queue, &pe)?;
+                    self.kv.write_batch(&[op])?;
+                    (
+                        true,
+                        MessageStorage::Disk {
+                            log_offset: loc.offset,
+                            log_bytes: loc.total_bytes,
+                            body_len: body.len(),
+                        },
+                    )
+                }
+                None => (
+                    false,
+                    MessageStorage::Memory(Arc::new(InMemoryPayload { properties, body })),
+                ),
+            };
+            q.store.push_back(
+                QueueItem {
+                    msg_id,
+                    exchange: exchange.to_owned(),
+                    routing_key: routing_key.to_owned(),
+                    priority,
+                    redelivered: false,
+                    delivery_count: 0,
+                    origin_connection_id: None,
+                    enqueue_ts_ms: now_ms,
+                    expire_at_ms: None,
+                    persisted_in_kv: persisted,
+                    storage,
+                },
+                limits.max_priority,
+            );
+            q.messages_published += 1;
+            self.dispatch_queue_locked(&mut state, vhost, queue, &mut events);
+        }
+        drop(disk_guard);
+        flush_events(events);
+        Ok(())
+    }
+
+    pub async fn basic_get(
+        &self,
+        conn_id: u64,
+        channel_id: u16,
+        queue: &str,
+        no_ack: bool,
+    ) -> RmqResult<Option<GetMessageResult>> {
+        let mut dead_letters = Vec::new();
+        let res = {
+            let mut state = self.state.lock();
+            let (vhost, user) = {
+                let Some(ch) = state.channels.get(&(conn_id, channel_id)) else {
+                    return Err(AmqpError::channel_error(60, 70, "channel not open"));
+                };
+                (ch.vhost.clone(), ch.user.clone())
+            };
+            state.check_permission(Some(&user), &vhost, queue, PermissionKind::Read, 60, 70)?;
+
+            let Some(limits) = state.effective_queue_limits(&vhost, queue) else {
+                return Err(AmqpError::not_found(
+                    60,
+                    70,
+                    format!("NOT_FOUND - no queue '{queue}' in vhost '{vhost}'"),
+                ));
+            };
+
+            let now_ms = now_millis();
+            let mut kv_ops = Vec::new();
+            let popped = {
+                let q = state
+                    .queues
+                    .get_mut(&(vhost.clone(), queue.to_owned()))
+                    .expect("queue checked");
+                if q.meta.exclusive && q.meta.owner_connection_id != Some(conn_id) {
+                    return Err(AmqpError::resource_locked(
+                        60,
+                        70,
+                        format!("RESOURCE_LOCKED - cannot get from exclusive queue '{queue}'"),
+                    ));
+                }
+
+                // Lazily expire head items before returning.
+                let expired = q.store.drain_expired(now_ms);
+                for ex_item in expired {
+                    if ex_item.persisted_in_kv {
+                        kv_ops.push(del_qmsg_op(&vhost, queue, ex_item.msg_id));
+                    }
+                    if let Some(dlx) = &limits.dlx {
+                        dead_letters.push(DeadLetterTask {
+                            vhost: vhost.clone(),
+                            dlx_exchange: dlx.clone(),
+                            dlx_routing_key: limits
+                                .dlx_routing_key
+                                .clone()
+                                .unwrap_or_else(|| ex_item.routing_key.clone()),
+                            source_queue: queue.to_owned(),
+                            original_exchange: ex_item.exchange,
+                            original_routing_key: ex_item.routing_key,
+                            reason: "expired",
+                            storage: ex_item.storage,
+                        });
+                    }
+                }
+
+                let item = q.store.pop_front();
+                let remaining = q.store.len() as u32;
+                if item.is_some() {
+                    q.messages_get += 1;
+                    if !no_ack {
+                        q.unacked_count += 1;
+                    }
+                    q.touch();
+                }
+                item.map(|it| (it, remaining))
+            };
+
+            let out = if let Some((item, remaining)) = popped {
+                let (mut properties, body) = self.load_storage_payload(&item.storage)?;
+                if item.delivery_count > 0 {
+                    properties
+                        .headers
+                        .get_or_insert_with(FieldTable::new)
+                        .insert(
+                            "x-delivery-count".into(),
+                            FieldValue::LongLongInt(item.delivery_count as i64),
+                        );
+                }
+                let ch = state
+                    .channels
+                    .get_mut(&(conn_id, channel_id))
+                    .expect("channel open");
+                let delivery_tag = ch.next_delivery_tag;
+                ch.next_delivery_tag += 1;
+
+                if no_ack {
+                    if item.persisted_in_kv {
+                        kv_ops.push(del_qmsg_op(&vhost, queue, item.msg_id));
+                    }
+                } else {
+                    ch.unacked.insert(
+                        delivery_tag,
+                        UnackedEntry {
+                            queue_name: queue.to_owned(),
+                            consumer_tag: String::new(),
+                            item: item.clone(),
+                        },
+                    );
+                }
+
+                Some(GetMessageResult {
+                    delivery_tag,
+                    redelivered: item.redelivered,
+                    exchange: item.exchange,
+                    routing_key: item.routing_key,
+                    message_count: remaining,
+                    properties,
+                    body,
+                })
+            } else {
+                None
+            };
+
+            if !kv_ops.is_empty() {
+                self.kv.write_batch(&kv_ops)?;
+            }
+            out
+        };
+
+        if !dead_letters.is_empty() {
+            self.process_dead_letters(dead_letters).await;
+        }
+        Ok(res)
+    }
+
+    /// Management API `POST /api/queues/{vhost}/{name}/get` supporting count & ackmode.
+    pub async fn management_get_messages(
+        &self,
+        user: &str,
+        vhost: &str,
+        queue: &str,
+        count: usize,
+        requeue: bool,
+        reject: bool,
+    ) -> RmqResult<Vec<GetMessageResult>> {
+        let mut dead_letters = Vec::new();
+        let mut results = Vec::new();
+        {
+            let mut state = self.state.lock();
+            state.check_permission(Some(user), vhost, queue, PermissionKind::Read, 60, 70)?;
+            let Some(limits) = state.effective_queue_limits(vhost, queue) else {
+                return Err(AmqpError::not_found(
+                    60,
+                    70,
+                    format!("NOT_FOUND - no queue '{queue}' in vhost '{vhost}'"),
+                ));
+            };
+
+            let now_ms = now_millis();
+            let mut kv_ops = Vec::new();
+            let mut to_requeue = Vec::new();
+
+            if let Some(q) = state.queues.get_mut(&(vhost.to_owned(), queue.to_owned())) {
+                if q.meta.queue_type == QueueType::Stream {
+                    if let Some(slog) = self
+                        .streams
+                        .read()
+                        .get(&(vhost.to_owned(), queue.to_owned()))
+                        .cloned()
+                    {
+                        let first = slog.first_offset();
+                        let next = slog.next_offset();
+                        let records = slog.read_records(first, count)?;
+                        let total = records.len();
+                        for (i, rec) in records.into_iter().enumerate() {
+                            let remaining = next.saturating_sub(rec.entry.offset + 1) as u32;
+                            q.messages_get += 1;
+                            results.push(GetMessageResult {
+                                delivery_tag: (i + 1) as u64,
+                                redelivered: false,
+                                exchange: rec.exchange,
+                                routing_key: rec.routing_key,
+                                message_count: remaining,
+                                properties: rec.entry.properties,
+                                body: rec.entry.body,
+                            });
+                        }
+                        if total > 0 {
+                            q.touch();
+                        }
+                    }
+                    return Ok(results);
+                }
+                let expired = q.store.drain_expired(now_ms);
+                for ex_item in expired {
+                    if ex_item.persisted_in_kv {
+                        kv_ops.push(del_qmsg_op(vhost, queue, ex_item.msg_id));
+                    }
+                    if let Some(dlx) = &limits.dlx {
+                        dead_letters.push(DeadLetterTask {
+                            vhost: vhost.to_owned(),
+                            dlx_exchange: dlx.clone(),
+                            dlx_routing_key: limits
+                                .dlx_routing_key
+                                .clone()
+                                .unwrap_or_else(|| ex_item.routing_key.clone()),
+                            source_queue: queue.to_owned(),
+                            original_exchange: ex_item.exchange,
+                            original_routing_key: ex_item.routing_key,
+                            reason: "expired",
+                            storage: ex_item.storage,
+                        });
+                    }
+                }
+
+                for i in 0..count {
+                    let Some(mut item) = q.store.pop_front() else {
+                        break;
+                    };
+                    let (properties, body) = self.load_storage_payload(&item.storage)?;
+                    let remaining = q.store.len() as u32;
+                    q.messages_get += 1;
+
+                    results.push(GetMessageResult {
+                        delivery_tag: (i + 1) as u64,
+                        redelivered: item.redelivered,
+                        exchange: item.exchange.clone(),
+                        routing_key: item.routing_key.clone(),
+                        message_count: remaining,
+                        properties,
+                        body,
+                    });
+
+                    if requeue {
+                        item.redelivered = true;
+                        to_requeue.push(item);
+                    } else {
+                        if item.persisted_in_kv {
+                            kv_ops.push(del_qmsg_op(vhost, queue, item.msg_id));
+                        }
+                        if reject && let Some(dlx) = &limits.dlx {
+                            dead_letters.push(DeadLetterTask {
+                                vhost: vhost.to_owned(),
+                                dlx_exchange: dlx.clone(),
+                                dlx_routing_key: limits
+                                    .dlx_routing_key
+                                    .clone()
+                                    .unwrap_or_else(|| item.routing_key.clone()),
+                                source_queue: queue.to_owned(),
+                                original_exchange: item.exchange,
+                                original_routing_key: item.routing_key,
+                                reason: "rejected",
+                                storage: item.storage,
+                            });
+                        }
+                    }
+                }
+
+                for item in to_requeue.into_iter().rev() {
+                    q.store.push_front(item, limits.max_priority);
+                }
+                q.touch();
+            }
+
+            if !kv_ops.is_empty() {
+                self.kv.write_batch(&kv_ops)?;
+            }
+        }
+
+        if !dead_letters.is_empty() {
+            self.process_dead_letters(dead_letters).await;
+        }
+        Ok(results)
+    }
+
+    pub fn basic_ack(
+        &self,
+        conn_id: u64,
+        channel_id: u16,
+        delivery_tag: u64,
+        multiple: bool,
+    ) -> RmqResult<()> {
+        {
+            let mut state = self.state.lock();
+            let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) else {
+                return Err(AmqpError::channel_error(60, 80, "channel not open"));
+            };
+            if ch.tx_mode {
+                validate_delivery_tag(ch, delivery_tag, multiple, 60, 80)?;
+                ch.tx_actions.push(TxAction::Ack {
+                    delivery_tag,
+                    multiple,
+                });
+                return Ok(());
+            }
+        }
+        self.apply_ack(conn_id, channel_id, delivery_tag, multiple)
+    }
+
+    fn apply_ack(
+        &self,
+        conn_id: u64,
+        channel_id: u16,
+        delivery_tag: u64,
+        multiple: bool,
+    ) -> RmqResult<()> {
+        let mut events = Vec::new();
+        {
+            let mut state = self.state.lock();
+            let (vhost, acked, subscribed_queues) = {
+                let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) else {
+                    return Err(AmqpError::channel_error(60, 80, "channel not open"));
+                };
+                validate_delivery_tag(ch, delivery_tag, multiple, 60, 80)?;
+                let removed = take_unacked_entries(ch, delivery_tag, multiple);
+                let subs: Vec<String> = ch.consumers.values().cloned().collect();
+                (ch.vhost.clone(), removed, subs)
+            };
+
+            let mut kv_ops = Vec::new();
+            let mut affected_queues: HashSet<String> = subscribed_queues.into_iter().collect();
+
+            for entry in acked {
+                affected_queues.insert(entry.queue_name.clone());
+                if let Some(q) = state
+                    .queues
+                    .get_mut(&(vhost.clone(), entry.queue_name.clone()))
+                {
+                    q.unacked_count = q.unacked_count.saturating_sub(1);
+                    q.messages_acked += 1;
+                }
+                if entry.item.persisted_in_kv {
+                    kv_ops.push(del_qmsg_op(&vhost, &entry.queue_name, entry.item.msg_id));
+                }
+            }
+
+            if !kv_ops.is_empty() {
+                self.kv.write_batch(&kv_ops)?;
+            }
+
+            for qname in affected_queues {
+                self.dispatch_queue_locked(&mut state, &vhost, &qname, &mut events);
+            }
+        }
+        flush_events(events);
+        Ok(())
+    }
+
+    pub async fn basic_nack(
+        &self,
+        conn_id: u64,
+        channel_id: u16,
+        delivery_tag: u64,
+        multiple: bool,
+        requeue: bool,
+    ) -> RmqResult<()> {
+        {
+            let mut state = self.state.lock();
+            let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) else {
+                return Err(AmqpError::channel_error(60, 120, "channel not open"));
+            };
+            if ch.tx_mode {
+                validate_delivery_tag(ch, delivery_tag, multiple, 60, 120)?;
+                ch.tx_actions.push(TxAction::Nack {
+                    delivery_tag,
+                    multiple,
+                    requeue,
+                });
+                return Ok(());
+            }
+        }
+        self.apply_nack(conn_id, channel_id, delivery_tag, multiple, requeue)
+            .await
+    }
+
+    pub async fn basic_reject(
+        &self,
+        conn_id: u64,
+        channel_id: u16,
+        delivery_tag: u64,
+        requeue: bool,
+    ) -> RmqResult<()> {
+        {
+            let mut state = self.state.lock();
+            let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) else {
+                return Err(AmqpError::channel_error(60, 90, "channel not open"));
+            };
+            if ch.tx_mode {
+                validate_delivery_tag(ch, delivery_tag, false, 60, 90)?;
+                ch.tx_actions.push(TxAction::Reject {
+                    delivery_tag,
+                    requeue,
+                });
+                return Ok(());
+            }
+        }
+        self.apply_nack(conn_id, channel_id, delivery_tag, false, requeue)
+            .await
+    }
+
+    async fn apply_nack(
+        &self,
+        conn_id: u64,
+        channel_id: u16,
+        delivery_tag: u64,
+        multiple: bool,
+        requeue: bool,
+    ) -> RmqResult<()> {
+        let mut events = Vec::new();
+        let mut dead_letters = Vec::new();
+
+        {
+            let mut state = self.state.lock();
+            let (vhost, removed, subscribed_queues) = {
+                let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) else {
+                    return Err(AmqpError::channel_error(60, 120, "channel not open"));
+                };
+                validate_delivery_tag(ch, delivery_tag, multiple, 60, 120)?;
+                let removed = take_unacked_entries(ch, delivery_tag, multiple);
+                let subs: Vec<String> = ch.consumers.values().cloned().collect();
+                (ch.vhost.clone(), removed, subs)
+            };
+
+            let mut kv_ops = Vec::new();
+            let mut affected_queues: HashSet<String> = subscribed_queues.into_iter().collect();
+
+            if requeue {
+                for entry in removed.into_iter().rev() {
+                    affected_queues.insert(entry.queue_name.clone());
+                    let limits = state
+                        .effective_queue_limits(&vhost, &entry.queue_name)
+                        .unwrap_or_default();
+                    if let Some(q) = state
+                        .queues
+                        .get_mut(&(vhost.clone(), entry.queue_name.clone()))
+                    {
+                        q.unacked_count = q.unacked_count.saturating_sub(1);
+                        if q.meta.queue_type == QueueType::Stream {
+                            continue;
+                        }
+                        let mut item = entry.item;
+                        item.redelivered = true;
+                        item.delivery_count = item.delivery_count.saturating_add(1);
+                        if limits
+                            .delivery_limit
+                            .is_some_and(|lim| item.delivery_count >= lim)
+                        {
+                            if item.persisted_in_kv {
+                                kv_ops.push(del_qmsg_op(&vhost, &entry.queue_name, item.msg_id));
+                            }
+                            if let Some(dlx) = limits.dlx {
+                                dead_letters.push(DeadLetterTask {
+                                    vhost: vhost.clone(),
+                                    dlx_exchange: dlx,
+                                    dlx_routing_key: limits
+                                        .dlx_routing_key
+                                        .unwrap_or_else(|| item.routing_key.clone()),
+                                    source_queue: entry.queue_name,
+                                    original_exchange: item.exchange,
+                                    original_routing_key: item.routing_key,
+                                    reason: "delivery_limit",
+                                    storage: item.storage,
+                                });
+                            }
+                            continue;
+                        }
+                        q.messages_redelivered += 1;
+                        if item.persisted_in_kv
+                            && let MessageStorage::Disk {
+                                log_offset,
+                                log_bytes,
+                                body_len,
+                            } = item.storage
+                        {
+                            let pe = PersistedQueueEntry {
+                                msg_id: item.msg_id,
+                                log_offset,
+                                log_bytes,
+                                exchange: item.exchange.clone(),
+                                routing_key: item.routing_key.clone(),
+                                priority: item.priority,
+                                redelivered: true,
+                                delivery_count: item.delivery_count,
+                                enqueue_ts_ms: item.enqueue_ts_ms,
+                                expire_at_ms: item.expire_at_ms,
+                                body_len,
+                            };
+                            kv_ops.push(put_qmsg_op(&vhost, &entry.queue_name, &pe)?);
+                        }
+                        q.store.push_front(item, limits.max_priority);
+                    }
+                }
+            } else {
+                for entry in removed {
+                    affected_queues.insert(entry.queue_name.clone());
+                    let limits = state
+                        .effective_queue_limits(&vhost, &entry.queue_name)
+                        .unwrap_or_default();
+                    let is_stream = if let Some(q) = state
+                        .queues
+                        .get_mut(&(vhost.clone(), entry.queue_name.clone()))
+                    {
+                        q.unacked_count = q.unacked_count.saturating_sub(1);
+                        q.meta.queue_type == QueueType::Stream
+                    } else {
+                        false
+                    };
+                    if is_stream {
+                        continue;
+                    }
+                    if entry.item.persisted_in_kv {
+                        kv_ops.push(del_qmsg_op(&vhost, &entry.queue_name, entry.item.msg_id));
+                    }
+                    if let Some(dlx) = limits.dlx {
+                        dead_letters.push(DeadLetterTask {
+                            vhost: vhost.clone(),
+                            dlx_exchange: dlx,
+                            dlx_routing_key: limits
+                                .dlx_routing_key
+                                .unwrap_or_else(|| entry.item.routing_key.clone()),
+                            source_queue: entry.queue_name,
+                            original_exchange: entry.item.exchange,
+                            original_routing_key: entry.item.routing_key,
+                            reason: "rejected",
+                            storage: entry.item.storage,
+                        });
+                    }
+                }
+            }
+
+            if !kv_ops.is_empty() {
+                self.kv.write_batch(&kv_ops)?;
+            }
+
+            for qname in affected_queues {
+                self.dispatch_queue_locked(&mut state, &vhost, &qname, &mut events);
+            }
+        }
+
+        flush_events(events);
+        if !dead_letters.is_empty() {
+            self.process_dead_letters(dead_letters).await;
+        }
+        Ok(())
+    }
+
+    pub fn basic_recover(&self, conn_id: u64, channel_id: u16, requeue: bool) -> RmqResult<()> {
+        if !requeue {
+            return Err(AmqpError::not_implemented(
+                60,
+                110,
+                "NOT_IMPLEMENTED - requeue=false",
+            ));
+        }
+
+        let mut events = Vec::new();
+        {
+            let mut state = self.state.lock();
+            let (vhost, unacked) = {
+                let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) else {
+                    return Err(AmqpError::channel_error(60, 110, "channel not open"));
+                };
+                (ch.vhost.clone(), std::mem::take(&mut ch.unacked))
+            };
+
+            let mut affected_queues = HashSet::new();
+            let mut kv_ops = Vec::new();
+
+            for (_, entry) in unacked.into_iter().rev() {
+                affected_queues.insert(entry.queue_name.clone());
+                let limits = state
+                    .effective_queue_limits(&vhost, &entry.queue_name)
+                    .unwrap_or_default();
+                if let Some(q) = state
+                    .queues
+                    .get_mut(&(vhost.clone(), entry.queue_name.clone()))
+                {
+                    q.unacked_count = q.unacked_count.saturating_sub(1);
+                    if q.meta.queue_type == QueueType::Stream {
+                        continue;
+                    }
+                    let mut item = entry.item;
+                    item.redelivered = true;
+                    item.delivery_count = item.delivery_count.saturating_add(1);
+                    if limits
+                        .delivery_limit
+                        .is_some_and(|lim| item.delivery_count >= lim)
+                    {
+                        if item.persisted_in_kv {
+                            kv_ops.push(del_qmsg_op(&vhost, &entry.queue_name, item.msg_id));
+                        }
+                        if let Some(dlx) = limits.dlx {
+                            state.pending_dead_letters.push(DeadLetterTask {
+                                vhost: vhost.clone(),
+                                dlx_exchange: dlx,
+                                dlx_routing_key: limits
+                                    .dlx_routing_key
+                                    .unwrap_or_else(|| item.routing_key.clone()),
+                                source_queue: entry.queue_name,
+                                original_exchange: item.exchange,
+                                original_routing_key: item.routing_key,
+                                reason: "delivery_limit",
+                                storage: item.storage,
+                            });
+                        }
+                        continue;
+                    }
+                    q.messages_redelivered += 1;
+                    if item.persisted_in_kv
+                        && let MessageStorage::Disk {
+                            log_offset,
+                            log_bytes,
+                            body_len,
+                        } = item.storage
+                    {
+                        let pe = PersistedQueueEntry {
+                            msg_id: item.msg_id,
+                            log_offset,
+                            log_bytes,
+                            exchange: item.exchange.clone(),
+                            routing_key: item.routing_key.clone(),
+                            priority: item.priority,
+                            redelivered: true,
+                            delivery_count: item.delivery_count,
+                            enqueue_ts_ms: item.enqueue_ts_ms,
+                            expire_at_ms: item.expire_at_ms,
+                            body_len,
+                        };
+                        kv_ops.push(put_qmsg_op(&vhost, &entry.queue_name, &pe)?);
+                    }
+                    q.store.push_front(item, limits.max_priority);
+                }
+            }
+
+            if !kv_ops.is_empty() {
+                self.kv.write_batch(&kv_ops)?;
+            }
+
+            for qname in affected_queues {
+                self.dispatch_queue_locked(&mut state, &vhost, &qname, &mut events);
+            }
+        }
+        flush_events(events);
+        Ok(())
+    }
+
+    // =========================================================================
+    // Dispatch Engine (Fair Round-Robin + Per-Consumer & Global Prefetch QoS)
+    // =========================================================================
+
+    fn dispatch_queue_locked(
+        &self,
+        state: &mut BrokerState,
+        vhost: &str,
+        queue_name: &str,
+        events: &mut Vec<OutboundEvent>,
+    ) {
+        let is_stream = state
+            .queues
+            .get(&(vhost.to_owned(), queue_name.to_owned()))
+            .is_some_and(|q| q.meta.queue_type == QueueType::Stream);
+        if is_stream {
+            if let Some(slog) = self
+                .streams
+                .read()
+                .get(&(vhost.to_owned(), queue_name.to_owned()))
+                .cloned()
+            {
+                self.dispatch_stream_queue_locked(state, vhost, queue_name, &slog, events);
+            }
+            return;
+        }
+
+        let now_ms = now_millis();
+        let mut kv_deletes = Vec::new();
+
+        while let Some(limits) = state.effective_queue_limits(vhost, queue_name) {
+            let (consumer_count, start_idx, active_key) = {
+                let Some(q) = state.queues.get(&(vhost.to_owned(), queue_name.to_owned())) else {
+                    break;
+                };
+                if q.store.is_empty() || q.consumers.is_empty() {
+                    break;
+                }
+                let len = q.consumers.len();
+                (len, q.next_consumer_idx % len, q.active_consumer.clone())
+            };
+
+            // Collect all consumers currently eligible to accept a delivery (respecting QoS + SAC).
+            let mut ready_consumers: Vec<(usize, ConsumerEntry)> = Vec::new();
+            {
+                let q = &state.queues[&(vhost.to_owned(), queue_name.to_owned())];
+                for step in 0..consumer_count {
+                    let idx = (start_idx + step) % consumer_count;
+                    let consumer = &q.consumers[idx];
+                    if limits.single_active_consumer {
+                        let key = (
+                            consumer.connection_id,
+                            consumer.channel_id,
+                            consumer.consumer_tag.clone(),
+                        );
+                        if active_key.as_ref() != Some(&key) {
+                            continue;
+                        }
+                    }
+                    if consumer_can_accept(state, consumer) {
+                        ready_consumers.push((idx, consumer.clone()));
+                    }
+                }
+            }
+
+            if ready_consumers.is_empty() {
+                break;
+            }
+
+            let has_dlx = limits.dlx.is_some();
+            let any_no_local = ready_consumers.iter().any(|(_, c)| c.no_local);
+
+            // Pop highest-priority non-expired message deliverable to at least one ready consumer.
+            let item = if !any_no_local {
+                let q = state
+                    .queues
+                    .get_mut(&(vhost.to_owned(), queue_name.to_owned()))
+                    .expect("queue exists");
+                let mut popped = None;
+                while let Some(candidate) = q.store.pop_front() {
+                    if candidate.expire_at_ms.is_some_and(|exp| exp <= now_ms) {
+                        if has_dlx {
+                            q.store.push_front(candidate, limits.max_priority);
+                            break;
+                        }
+                        if candidate.persisted_in_kv {
+                            kv_deletes.push(del_qmsg_op(vhost, queue_name, candidate.msg_id));
+                        }
+                        continue;
+                    }
+                    popped = Some(candidate);
+                    break;
+                }
+                popped
+            } else {
+                let q = state
+                    .queues
+                    .get_mut(&(vhost.to_owned(), queue_name.to_owned()))
+                    .expect("queue exists");
+                if !has_dlx {
+                    for ex_item in q.store.drain_expired(now_ms) {
+                        if ex_item.persisted_in_kv {
+                            kv_deletes.push(del_qmsg_op(vhost, queue_name, ex_item.msg_id));
+                        }
+                    }
+                }
+                q.store.pop_first_matching(|candidate| {
+                    if candidate.expire_at_ms.is_some_and(|exp| exp <= now_ms) {
+                        return false;
+                    }
+                    ready_consumers.iter().any(|(_, c)| {
+                        !(c.no_local && candidate.origin_connection_id == Some(c.connection_id))
+                    })
+                })
+            };
+
+            let Some(item) = item else {
+                break;
+            };
+
+            // Choose highest x-priority eligible consumer for this item; round-robin order is
+            // already preserved in `ready_consumers` starting at `start_idx`.
+            let Some((chosen_idx, consumer)) = ready_consumers
+                .iter()
+                .filter(|(_, c)| !(c.no_local && item.origin_connection_id == Some(c.connection_id)))
+                .max_by(|(idx_a, ca), (idx_b, cb)| {
+                    ca.priority.cmp(&cb.priority).then_with(|| {
+                        let dist_a = (*idx_a + consumer_count - start_idx) % consumer_count;
+                        let dist_b = (*idx_b + consumer_count - start_idx) % consumer_count;
+                        dist_b.cmp(&dist_a)
+                    })
+                })
+                .cloned()
+            else {
+                if let Some(q) = state
+                    .queues
+                    .get_mut(&(vhost.to_owned(), queue_name.to_owned()))
+                {
+                    q.store.push_front(item, limits.max_priority);
+                }
+                break;
+            };
+
+            let Ok((mut properties, body)) = self.load_storage_payload(&item.storage) else {
+                warn!(
+                    vhost,
+                    queue = queue_name,
+                    msg_id = item.msg_id,
+                    "failed to load message payload from SegmentLog; skipping corrupt item"
+                );
+                if item.persisted_in_kv {
+                    kv_deletes.push(del_qmsg_op(vhost, queue_name, item.msg_id));
+                }
+                continue;
+            };
+
+            if item.delivery_count > 0 {
+                properties
+                    .headers
+                    .get_or_insert_with(FieldTable::new)
+                    .insert(
+                        "x-delivery-count".into(),
+                        FieldValue::LongLongInt(item.delivery_count as i64),
+                    );
+            }
+
+            let delivery_tag = {
+                let Some(ch) = state
+                    .channels
+                    .get_mut(&(consumer.connection_id, consumer.channel_id))
+                else {
+                    if let Some(q) = state
+                        .queues
+                        .get_mut(&(vhost.to_owned(), queue_name.to_owned()))
+                    {
+                        q.store.push_front(item, limits.max_priority);
+                    }
+                    break;
+                };
+
+                let dtag = ch.next_delivery_tag;
+                ch.next_delivery_tag += 1;
+
+                let delivered = DeliveredMessage {
+                    consumer_tag: consumer.consumer_tag.clone(),
+                    delivery_tag: dtag,
+                    redelivered: item.redelivered,
+                    exchange: item.exchange.clone(),
+                    routing_key: item.routing_key.clone(),
+                    properties,
+                    body,
+                    queue_name: queue_name.to_owned(),
+                    message_id: item.msg_id,
+                };
+
+                if consumer.no_ack {
+                    if item.persisted_in_kv {
+                        kv_deletes.push(del_qmsg_op(vhost, queue_name, item.msg_id));
+                    }
+                } else {
+                    ch.unacked.insert(
+                        dtag,
+                        UnackedEntry {
+                            queue_name: queue_name.to_owned(),
+                            consumer_tag: consumer.consumer_tag.clone(),
+                            item,
+                        },
+                    );
+                }
+
+                events.push((
+                    ch.event_tx.clone(),
+                    (consumer.channel_id, ChannelEvent::Deliver(delivered)),
+                ));
+                dtag
+            };
+            let _ = delivery_tag;
+
+            if let Some(q) = state
+                .queues
+                .get_mut(&(vhost.to_owned(), queue_name.to_owned()))
+            {
+                q.messages_delivered += 1;
+                if !consumer.no_ack {
+                    q.unacked_count += 1;
+                }
+                if !q.consumers.is_empty() {
+                    q.next_consumer_idx = (chosen_idx + 1) % q.consumers.len();
+                }
+                q.touch();
+            }
+        }
+
+        if !kv_deletes.is_empty()
+            && let Err(e) = self.kv.write_batch(&kv_deletes)
+        {
+            warn!(error = %e, "failed to delete auto-acked message entries from KV");
+        }
+    }
+
+    /// Non-destructive independent-cursor delivery for AMQP 0-9-1 consumers attached to a `Stream` queue.
+    fn dispatch_stream_queue_locked(
+        &self,
+        state: &mut BrokerState,
+        vhost: &str,
+        queue_name: &str,
+        stream: &StreamQueueLog,
+        events: &mut Vec<OutboundEvent>,
+    ) {
+        let next_offset = stream.next_offset();
+        let first_offset = stream.first_offset();
+        let consumer_count = match state.queues.get(&(vhost.to_owned(), queue_name.to_owned())) {
+            Some(q) => q.consumers.len(),
+            None => return,
+        };
+
+        for idx in 0..consumer_count {
+            loop {
+                let consumer = {
+                    let Some(q) = state.queues.get(&(vhost.to_owned(), queue_name.to_owned()))
+                    else {
+                        return;
+                    };
+                    let Some(c) = q.consumers.get(idx) else {
+                        break;
+                    };
+                    c.clone()
+                };
+
+                let cursor = consumer.stream_offset.unwrap_or(first_offset).max(first_offset);
+                if cursor >= next_offset || !consumer_can_accept(state, &consumer) {
+                    break;
+                }
+
+                let Ok(records) = stream.read_records(cursor, 1) else {
+                    break;
+                };
+                let Some(rec) = records.into_iter().next() else {
+                    break;
+                };
+
+                let mut props = rec.entry.properties;
+                props
+                    .headers
+                    .get_or_insert_with(FieldTable::new)
+                    .insert(
+                        "x-stream-offset".into(),
+                        FieldValue::LongLongInt(rec.entry.offset as i64),
+                    );
+
+                let Some(ch) = state
+                    .channels
+                    .get_mut(&(consumer.connection_id, consumer.channel_id))
+                else {
+                    break;
+                };
+                let dtag = ch.next_delivery_tag;
+                ch.next_delivery_tag += 1;
+
+                let delivered = DeliveredMessage {
+                    consumer_tag: consumer.consumer_tag.clone(),
+                    delivery_tag: dtag,
+                    redelivered: false,
+                    exchange: rec.exchange.clone(),
+                    routing_key: rec.routing_key.clone(),
+                    properties: props.clone(),
+                    body: rec.entry.body.clone(),
+                    queue_name: queue_name.to_owned(),
+                    message_id: rec.entry.offset,
+                };
+
+                if !consumer.no_ack {
+                    ch.unacked.insert(
+                        dtag,
+                        UnackedEntry {
+                            queue_name: queue_name.to_owned(),
+                            consumer_tag: consumer.consumer_tag.clone(),
+                            item: QueueItem {
+                                msg_id: rec.entry.offset,
+                                exchange: rec.exchange,
+                                routing_key: rec.routing_key,
+                                priority: 0,
+                                redelivered: false,
+                                delivery_count: 0,
+                                origin_connection_id: None,
+                                enqueue_ts_ms: rec.entry.timestamp_ms,
+                                expire_at_ms: None,
+                                persisted_in_kv: false,
+                                storage: MessageStorage::Memory(Arc::new(InMemoryPayload {
+                                    properties: props,
+                                    body: rec.entry.body,
+                                })),
+                            },
+                        },
+                    );
+                }
+
+                events.push((
+                    ch.event_tx.clone(),
+                    (consumer.channel_id, ChannelEvent::Deliver(delivered)),
+                ));
+
+                if let Some(q) = state
+                    .queues
+                    .get_mut(&(vhost.to_owned(), queue_name.to_owned()))
+                {
+                    if let Some(c_mut) = q.consumers.get_mut(idx) {
+                        c_mut.stream_offset = Some(rec.entry.offset + 1);
+                    }
+                    q.messages_delivered += 1;
+                    if !consumer.no_ack {
+                        q.unacked_count += 1;
+                    }
+                    q.touch();
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // Dead-Lettering & Background Maintenance (TTL, Delayed Exchanges, x-expires)
+    // =========================================================================
+
+    async fn process_dead_letters(&self, initial: Vec<DeadLetterTask>) {
+        let mut queue = std::collections::VecDeque::from(initial);
+        while let Some(task) = queue.pop_front() {
+            let now_ms = now_millis();
+            let Ok((props, body)) = self.load_storage_payload(&task.storage) else {
+                continue;
+            };
+            let Some(dlx_props) = prepare_dead_letter_properties(
+                &props,
+                &task.source_queue,
+                &task.original_exchange,
+                &task.original_routing_key,
+                task.reason,
+                now_ms,
+            ) else {
+                debug!(
+                    queue = %task.source_queue,
+                    reason = task.reason,
+                    "dropping dead-lettered message due to automatic DLX cycle detection"
+                );
+                continue;
+            };
+
+            let req = PublishRequest {
+                exchange: task.dlx_exchange,
+                routing_key: task.dlx_routing_key,
+                mandatory: false,
+                immediate: false,
+                properties: dlx_props,
+                body,
+            };
+
+            // Silently ignore missing DLX exchange per RabbitMQ spec.
+            if let Ok((_, more, _)) = self
+                .publish_once(None, &task.vhost, req, false, false, None)
+                .await
+            {
+                queue.extend(more);
+            }
+        }
+    }
+
+    async fn run_maintenance_loop(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
+        let mut ticker = tokio::time::interval(Duration::from_millis(25));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    self.run_maintenance_tick().await;
+                }
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Execute one maintenance sweep (due delayed messages, expired queue messages, `x-expires` queues).
+    pub async fn run_maintenance_tick(&self) {
+        let now_ms = now_millis();
+
+        // 1. Pop due delayed messages.
+        let mut due_delayed = Vec::new();
+        let mut dead_letters = Vec::new();
+        let mut events = Vec::new();
+        let mut kv_ops = Vec::new();
+
+        {
+            let mut state = self.state.lock();
+            dead_letters.append(&mut state.pending_dead_letters);
+
+            let due_keys: Vec<(u64, u64)> = state
+                .delayed
+                .range(..=(now_ms, u64::MAX))
+                .map(|(k, _)| *k)
+                .collect();
+            for k in due_keys {
+                if let Some(item) = state.delayed.remove(&k) {
+                    if item.persisted_in_kv {
+                        kv_ops.push(del_meta_op(key_delayed(item.deliver_at_ms, item.id)));
+                    }
+                    due_delayed.push(item);
+                }
+            }
+
+            // 2. Sweep expired messages and x-expires queues.
+            let q_keys: Vec<(String, String)> = state.queues.keys().cloned().collect();
+            let mut queues_to_expire = Vec::new();
+
+            for (vhost, qname) in q_keys {
+                let Some(limits) = state.effective_queue_limits(&vhost, &qname) else {
+                    continue;
+                };
+                if let Some(q) = state.queues.get_mut(&(vhost.clone(), qname.clone())) {
+                    let expired = q.store.drain_expired(now_ms);
+                    for ex_item in expired {
+                        if ex_item.persisted_in_kv {
+                            kv_ops.push(del_qmsg_op(&vhost, &qname, ex_item.msg_id));
+                        }
+                        if let Some(dlx) = &limits.dlx {
+                            dead_letters.push(DeadLetterTask {
+                                vhost: vhost.clone(),
+                                dlx_exchange: dlx.clone(),
+                                dlx_routing_key: limits
+                                    .dlx_routing_key
+                                    .clone()
+                                    .unwrap_or_else(|| ex_item.routing_key.clone()),
+                                source_queue: qname.clone(),
+                                original_exchange: ex_item.exchange,
+                                original_routing_key: ex_item.routing_key,
+                                reason: "expired",
+                                storage: ex_item.storage,
+                            });
+                        }
+                    }
+
+                    if let Some(exp_ms) = limits.expires_ms
+                        && q.consumers.is_empty()
+                        && now_ms.saturating_sub(q.last_activity_ms) >= exp_ms
+                    {
+                        queues_to_expire.push((vhost.clone(), qname.clone()));
+                    }
+                }
+            }
+
+            for (vhost, qname) in queues_to_expire {
+                let _ = self.delete_queue_locked(&mut state, &vhost, &qname, false, false, &mut events);
+            }
+
+            if !kv_ops.is_empty()
+                && let Err(e) = self.kv.write_batch(&kv_ops)
+            {
+                warn!(error = %e, "maintenance KV batch failed");
+            }
+        }
+
+        flush_events(events);
+
+        // Route due delayed messages bypassing delay check.
+        for d in due_delayed {
+            let Ok((props, body)) = self.load_storage_payload(&d.storage) else {
+                continue;
+            };
+            let req = PublishRequest {
+                exchange: d.exchange,
+                routing_key: d.routing_key,
+                mandatory: d.mandatory,
+                immediate: d.immediate,
+                properties: props,
+                body,
+            };
+            let _ = self
+                .publish_internal(None, &d.vhost, req, true, false, d.origin_connection_id)
+                .await;
+        }
+
+        if !dead_letters.is_empty() {
+            self.process_dead_letters(dead_letters).await;
+        }
+
+        // 3. Automatic background SegmentLog GC: reclaim fully acked sealed segments.
+        if let Err(e) = self.run_segment_gc().await {
+            warn!(error = %e, "automatic RabbitMQ SegmentLog GC failed");
+        }
+    }
+
+    /// Reclaim fully sealed `SegmentLog` files whose offsets precede all live classic/quorum
+    /// ready, unacked, and delayed disk messages.
+    pub async fn run_segment_gc(&self) -> Result<usize> {
+        if self.in_flight_disk_publishes.load(Ordering::Acquire) > 0 {
+            return Ok(0);
+        }
+        let sealed = self.log.sealed_segments();
+        if sealed.is_empty() {
+            return Ok(0);
+        }
+
+        let target = {
+            let state = self.state.lock();
+            if self.in_flight_disk_publishes.load(Ordering::Acquire) > 0 {
+                return Ok(0);
+            }
+
+            let mut min_live: Option<u64> = None;
+            for q in state.queues.values() {
+                if q.meta.queue_type == QueueType::Stream {
+                    continue;
+                }
+                if let Some(off) = q.store.min_disk_offset() {
+                    min_live = Some(min_live.map_or(off, |m| m.min(off)));
+                }
+            }
+            for ch in state.channels.values() {
+                for u in ch.unacked.values() {
+                    if let MessageStorage::Disk { log_offset, .. } = u.item.storage {
+                        min_live = Some(min_live.map_or(log_offset, |m| m.min(log_offset)));
+                    }
+                }
+            }
+            for d in state.delayed.values() {
+                if let MessageStorage::Disk { log_offset, .. } = d.storage {
+                    min_live = Some(min_live.map_or(log_offset, |m| m.min(log_offset)));
+                }
+            }
+
+            min_live.unwrap_or_else(|| self.log.committed_offset())
+        };
+
+        if target > self.log.min_offset() && sealed.iter().any(|&(_, end)| end <= target) {
+            let deleted = self.log.truncate_before(target).await?;
+            if deleted > 0 {
+                debug!(deleted, target, "reclaimed acked RabbitMQ SegmentLog segments");
+            }
+            return Ok(deleted);
+        }
+        Ok(0)
+    }
+
+    // =========================================================================
+    // Management Inspection & Aliveness Test
+    // =========================================================================
+
+    pub fn list_connections(&self) -> Vec<ConnectionSnapshot> {
+        let (blocked, _) = self.is_blocked();
+        let state = self.state.lock();
+        state
+            .connections
+            .values()
+            .map(|c| ConnectionSnapshot {
+                id: c.id,
+                name: c.name.clone(),
+                vhost: c.vhost.clone(),
+                user: c.user.clone(),
+                peer_host: c.peer_host.clone(),
+                peer_port: c.peer_port,
+                protocol: "AMQP 0-9-1".into(),
+                channels: c.channels.len(),
+                state: if blocked {
+                    "blocked".into()
+                } else {
+                    "running".into()
+                },
+                client_properties: c.client_properties.clone(),
+                connected_at: c.connected_at,
+                frame_max: c.frame_max,
+                heartbeat: c.heartbeat,
+            })
+            .collect()
+    }
+
+    pub fn list_channels(&self) -> Vec<ChannelSnapshot> {
+        let state = self.state.lock();
+        state
+            .channels
+            .values()
+            .map(|ch| {
+                let conn_name = state
+                    .connections
+                    .get(&ch.conn_id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| format!("conn-{}", ch.conn_id));
+                ChannelSnapshot {
+                    connection_id: ch.conn_id,
+                    connection_name: conn_name.clone(),
+                    number: ch.channel_id,
+                    name: format!("{conn_name} ({})", ch.channel_id),
+                    vhost: ch.vhost.clone(),
+                    user: ch.user.clone(),
+                    confirm: ch.confirm_mode,
+                    transactional: ch.tx_mode,
+                    prefetch_count: ch.prefetch_count,
+                    global_prefetch_count: ch.global_prefetch_count,
+                    consumer_count: ch.consumers.len(),
+                    messages_unacknowledged: ch.unacked.len(),
+                    state: if ch.flow_active {
+                        "running".into()
+                    } else {
+                        "flow".into()
+                    },
+                }
+            })
+            .collect()
+    }
+
+    pub fn list_consumers(&self) -> Vec<ConsumerSnapshot> {
+        let state = self.state.lock();
+        let mut out = Vec::new();
+        for q in state.queues.values() {
+            for c in &q.consumers {
+                let conn_name = state
+                    .connections
+                    .get(&c.connection_id)
+                    .map(|conn| conn.name.clone())
+                    .unwrap_or_else(|| format!("conn-{}", c.connection_id));
+                out.push(ConsumerSnapshot {
+                    consumer_tag: c.consumer_tag.clone(),
+                    vhost: q.meta.vhost.clone(),
+                    queue_name: q.meta.name.clone(),
+                    connection_id: c.connection_id,
+                    connection_name: conn_name,
+                    channel_number: c.channel_id,
+                    ack_required: !c.no_ack,
+                    exclusive: c.exclusive,
+                    prefetch_count: c.prefetch_count,
+                    arguments: c.arguments.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn overview(&self) -> BrokerOverview {
+        let state = self.state.lock();
+        let streams = self.streams.read();
+        let mut messages_ready = 0usize;
+        let mut messages_unacknowledged = 0usize;
+        let mut consumer_count = 0usize;
+        let mut total_published = 0u64;
+        let mut total_delivered = 0u64;
+        let mut total_acked = 0u64;
+
+        for q in state.queues.values() {
+            let ready = if q.meta.queue_type == QueueType::Stream {
+                streams
+                    .get(&(q.meta.vhost.clone(), q.meta.name.clone()))
+                    .map(|s| s.next_offset().saturating_sub(s.first_offset()) as usize)
+                    .unwrap_or(0)
+            } else {
+                q.store.len()
+            };
+            messages_ready += ready;
+            messages_unacknowledged += q.unacked_count;
+            consumer_count += q.consumers.len();
+            total_published += q.messages_published;
+            total_delivered += q.messages_delivered;
+            total_acked += q.messages_acked;
+        }
+
+        BrokerOverview {
+            node_name: self.node_name.clone(),
+            cluster_name: self.cluster_name(),
+            vhost_count: state.vhosts.len(),
+            exchange_count: state.exchanges.len(),
+            queue_count: state.queues.len(),
+            binding_count: state.bindings.len() + state.queues.len(),
+            connection_count: state.connections.len(),
+            channel_count: state.channels.len(),
+            consumer_count,
+            messages_ready,
+            messages_unacknowledged,
+            messages_total: messages_ready + messages_unacknowledged,
+            total_published,
+            total_delivered,
+            total_acked,
+            amqp_port: self.config.amqp_listen_addr.port(),
+            management_port: self.config.management_listen_addr.port(),
+            delayed_exchange_enabled: self.config.enable_delayed_exchange,
+        }
+    }
+
+    /// Implements RabbitMQ `GET /api/aliveness-test/{vhost}`: declares `aliveness-test` queue,
+    /// publishes a test message, consumes it, and verifies delivery.
+    pub async fn aliveness_test(&self, user: &str, vhost: &str) -> RmqResult<()> {
+        let queue_name = "aliveness-test";
+        self.declare_queue(
+            None,
+            Some(user),
+            vhost,
+            queue_name,
+            QueueDeclareOptions {
+                passive: false,
+                durable: false,
+                exclusive: false,
+                auto_delete: false,
+                arguments: FieldTable::new(),
+            },
+        )?;
+
+        let payload = Bytes::from_static(b"aliveness-test");
+        let outcome = self
+            .management_publish(
+                user,
+                vhost,
+                PublishRequest {
+                    exchange: String::new(),
+                    routing_key: queue_name.into(),
+                    mandatory: false,
+                    immediate: false,
+                    properties: BasicProperties::default(),
+                    body: payload.clone(),
+                },
+            )
+            .await?;
+        if !outcome.routed {
+            return Err(AmqpError::internal("aliveness-test publish was not routed"));
+        }
+
+        let msgs = self
+            .management_get_messages(user, vhost, queue_name, 1, false, false)
+            .await?;
+        if msgs.is_empty() {
+            return Err(AmqpError::internal(
+                "aliveness-test failed to consume test message",
+            ));
+        }
+        Ok(())
+    }
+
+    fn load_storage_payload(&self, storage: &MessageStorage) -> RmqResult<(BasicProperties, Bytes)> {
+        match storage {
+            MessageStorage::Disk { log_offset, .. } => {
+                let (props, body) = load_log_payload(&self.log, *log_offset)?;
+                Ok((props, body))
+            }
+            MessageStorage::Memory(mem) => Ok((mem.properties.clone(), mem.body.clone())),
+        }
+    }
+
+    /// Utility helper exposed for tests to verify log decoding directly if needed.
+    pub fn decode_persisted_record(raw: Bytes) -> Result<(BasicProperties, Bytes)> {
+        decode_log_payload(raw)
+    }
+}
+
+fn ensure_builtin_exchanges(
+    state: &mut BrokerState,
+    vhost: &str,
+    kv_ops: &mut Vec<KvBatchOp>,
+) -> Result<()> {
+    for (name, ex_type) in BUILTIN_EXCHANGES {
+        let key = (vhost.to_owned(), name.to_owned());
+        if let std::collections::btree_map::Entry::Vacant(e) = state.exchanges.entry(key) {
+            let meta = ExchangeMeta {
+                vhost: vhost.to_owned(),
+                name: name.to_owned(),
+                exchange_type: ex_type,
+                durable: true,
+                auto_delete: false,
+                internal: false,
+                arguments: FieldTable::new(),
+            };
+            kv_ops.push(put_meta_op(key_exchange(vhost, name), &meta)?);
+            e.insert(ExchangeRuntime {
+                meta,
+                had_source_bindings: false,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn is_builtin_exchange(name: &str) -> bool {
+    BUILTIN_EXCHANGES.iter().any(|(n, _)| *n == name)
+}
+
+fn maybe_auto_delete_exchange(
+    state: &mut BrokerState,
+    vhost: &str,
+    exchange: &str,
+    kv_ops: &mut Vec<KvBatchOp>,
+) {
+    if is_builtin_exchange(exchange) {
+        return;
+    }
+    let should_delete = match state.exchanges.get(&(vhost.to_owned(), exchange.to_owned())) {
+        Some(ex) if ex.meta.auto_delete && ex.had_source_bindings => !state
+            .bindings
+            .values()
+            .any(|b| b.vhost == vhost && b.source == exchange),
+        _ => false,
+    };
+    if should_delete
+        && let Some(ex) = state
+            .exchanges
+            .remove(&(vhost.to_owned(), exchange.to_owned()))
+        && ex.meta.durable
+    {
+        kv_ops.push(del_meta_op(key_exchange(vhost, exchange)));
+    }
+}
+
+fn consumer_can_accept(state: &BrokerState, consumer: &ConsumerEntry) -> bool {
+    let Some(ch) = state
+        .channels
+        .get(&(consumer.connection_id, consumer.channel_id))
+    else {
+        return false;
+    };
+    if !ch.flow_active {
+        return false;
+    }
+    if consumer.no_ack {
+        return true;
+    }
+
+    if consumer.prefetch_count > 0 || consumer.prefetch_size > 0 {
+        let mut c_count = 0usize;
+        let mut c_bytes = 0usize;
+        for u in ch.unacked.values() {
+            if u.consumer_tag == consumer.consumer_tag {
+                c_count += 1;
+                c_bytes += u.item.storage.body_len();
+            }
+        }
+        if consumer.prefetch_count > 0 && c_count >= usize::from(consumer.prefetch_count) {
+            return false;
+        }
+        if consumer.prefetch_size > 0 && c_bytes >= consumer.prefetch_size as usize {
+            return false;
+        }
+    }
+
+    if ch.global_prefetch_count > 0 && ch.unacked.len() >= usize::from(ch.global_prefetch_count) {
+        return false;
+    }
+    if ch.global_prefetch_size > 0 {
+        let total_bytes: usize = ch
+            .unacked
+            .values()
+            .map(|u| u.item.storage.body_len())
+            .sum();
+        if total_bytes >= ch.global_prefetch_size as usize {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn validate_delivery_tag(
+    ch: &ChannelRuntime,
+    delivery_tag: u64,
+    multiple: bool,
+    class_id: u16,
+    method_id: u16,
+) -> RmqResult<()> {
+    if delivery_tag == 0 && multiple {
+        return Ok(());
+    }
+    if !ch.unacked.contains_key(&delivery_tag) {
+        return Err(AmqpError::precondition_failed(
+            class_id,
+            method_id,
+            format!("PRECONDITION_FAILED - unknown delivery tag {delivery_tag}"),
+        ));
+    }
+    Ok(())
+}
+
+fn take_unacked_entries(
+    ch: &mut ChannelRuntime,
+    delivery_tag: u64,
+    multiple: bool,
+) -> Vec<UnackedEntry> {
+    if multiple {
+        let keys: Vec<u64> = if delivery_tag == 0 {
+            ch.unacked.keys().copied().collect()
+        } else {
+            ch.unacked
+                .range(..=delivery_tag)
+                .map(|(k, _)| *k)
+                .collect()
+        };
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(e) = ch.unacked.remove(&k) {
+                out.push(e);
+            }
+        }
+        out
+    } else {
+        ch.unacked.remove(&delivery_tag).into_iter().collect()
+    }
+}
+
+fn pick_next_active_consumer(consumers: &[ConsumerEntry]) -> Option<(u64, u16, String)> {
+    consumers
+        .iter()
+        .enumerate()
+        .max_by(|(idx_a, a), (idx_b, b)| a.priority.cmp(&b.priority).then_with(|| idx_b.cmp(idx_a)))
+        .map(|(_, c)| (c.connection_id, c.channel_id, c.consumer_tag.clone()))
+}
+
+fn parse_stream_offset_arg(args: &FieldTable) -> RmqResult<StreamOffsetSpec> {
+    let Some(val) = args.get("x-stream-offset") else {
+        return Ok(StreamOffsetSpec::Next);
+    };
+    match val {
+        FieldValue::LongString(s) => match s.as_str() {
+            "first" => Ok(StreamOffsetSpec::First),
+            "last" => Ok(StreamOffsetSpec::Last),
+            "next" => Ok(StreamOffsetSpec::Next),
+            other => other.parse::<u64>().map(StreamOffsetSpec::Offset).map_err(|_| {
+                AmqpError::precondition_failed(
+                    60,
+                    20,
+                    format!("PRECONDITION_FAILED - invalid x-stream-offset '{other}'"),
+                )
+            }),
+        },
+        FieldValue::Timestamp(secs) => Ok(StreamOffsetSpec::Timestamp(
+            i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX),
+        )),
+        other => other.as_u64().map(StreamOffsetSpec::Offset).ok_or_else(|| {
+            AmqpError::precondition_failed(
+                60,
+                20,
+                "PRECONDITION_FAILED - unsupported x-stream-offset value type",
+            )
+        }),
+    }
+}
+
+fn queue_stats_snapshot(q: &QueueRuntime, stream_info: Option<&StreamInfo>) -> QueueStatsSnapshot {
+    let (ready, ready_bytes) = if let Some(info) = stream_info {
+        (
+            info.next_offset.saturating_sub(info.first_offset) as usize,
+            info.total_bytes as usize,
+        )
+    } else {
+        (q.store.len(), q.store.total_bytes())
+    };
+    let unacked = q.unacked_count;
+    QueueStatsSnapshot {
+        meta: q.meta.clone(),
+        messages_ready: ready,
+        messages_unacknowledged: unacked,
+        messages: ready + unacked,
+        message_bytes_ready: ready_bytes,
+        consumers: q.consumers.len(),
+        state: "running".into(),
+        messages_published: q.messages_published,
+        messages_delivered: q.messages_delivered,
+        messages_acked: q.messages_acked,
+        messages_redelivered: q.messages_redelivered,
+        messages_get: q.messages_get,
+    }
+}
+
+fn flush_events(events: Vec<OutboundEvent>) {
+    for (tx, ev) in events {
+        let _ = tx.send(ev);
+    }
+}

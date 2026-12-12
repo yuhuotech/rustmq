@@ -1,0 +1,1110 @@
+//! RocketMQ 5.x gRPC Proxy Server (`apache.rocketmq.v2.MessagingService`, default port `8081`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use bytes::Bytes;
+use dashmap::DashMap;
+use futures::{Stream, StreamExt};
+use prost_types::{Duration as ProtoDuration, Timestamp as ProtoTimestamp};
+use rustmq_common::{Result, RustMqError, crc32, now_millis};
+use rustmq_core_rocket::constants::{
+    PERM_READ, PERM_WRITE, PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS, PROPERTY_KEYS,
+    PROPERTY_SHARDING_KEY, PROPERTY_TAGS, PROPERTY_TIMER_DELIVER_MS, PROPERTY_TRANSACTION_PREPARED,
+    PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX, SYS_FLAG_COMPRESSED, SYS_FLAG_TRANSACTION_PREPARED_TYPE,
+    split_namespace,
+};
+use rustmq_core_rocket::{
+    BrokerError, ClientHeartbeat, ConsumerGroupHeartbeat, EndTransactionRequest as CoreEndTxReq,
+    MessageExt, PopMessageRequest, PutMessageRequest, RocketMqBroker, SubscriptionFilter,
+    TopicConfig, TransactionCommitState, java_string_hash_code,
+};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::{Identity, Server, ServerTlsConfig};
+use tonic::{Request, Response, Status as TonicStatus, Streaming};
+use tracing::{debug, info};
+use uuid::Uuid;
+
+#[allow(clippy::all)]
+pub mod proto {
+    tonic::include_proto!("apache.rocketmq.v2");
+}
+
+use proto::messaging_service_server::{MessagingService, MessagingServiceServer};
+use proto::{
+    AckMessageRequest, AckMessageResponse, AckMessageResultEntry, Address, AddressScheme,
+    Assignment, Broker as ProtoBroker, ChangeInvisibleDurationRequest,
+    ChangeInvisibleDurationResponse, ClientType, Code, Digest, DigestType, Encoding,
+    EndTransactionRequest, EndTransactionResponse, Endpoints, ExponentialBackoff, FilterType,
+    ForwardMessageToDeadLetterQueueRequest, ForwardMessageToDeadLetterQueueResponse,
+    HeartbeatRequest, HeartbeatResponse, Message as ProtoMessage, MessageQueue as ProtoQueue,
+    MessageType, NotifyClientTerminationRequest, NotifyClientTerminationResponse, Permission,
+    QueryAssignmentRequest, QueryAssignmentResponse, QueryRouteRequest, QueryRouteResponse,
+    ReceiveMessageRequest, ReceiveMessageResponse, RecoverOrphanedTransactionCommand, Resource,
+    RetryPolicy, SendMessageRequest, SendMessageResponse, SendResultEntry, Settings,
+    Status as ProtoStatus, SystemProperties, TelemetryCommand, TransactionResolution,
+    receive_message_response, retry_policy, settings, telemetry_command,
+};
+
+struct TcpListenerIncoming {
+    listener: TcpListener,
+}
+
+impl Stream for TcpListenerIncoming {
+    type Item = std::io::Result<TcpStream>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.listener.poll_accept(cx) {
+            Poll::Ready(Ok((stream, _peer))) => {
+                let _ = stream.set_nodelay(true);
+                Poll::Ready(Some(Ok(stream)))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// Runs the RocketMQ 5.x gRPC Proxy (`apache.rocketmq.v2.MessagingService`) on `listener`
+/// until `shutdown` signals `true`.
+pub async fn start_grpc_proxy(
+    listener: TcpListener,
+    broker: Arc<RocketMqBroker>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let local_addr = listener.local_addr()?;
+    info!(addr = %local_addr, tls = false, "RocketMQ 5.x gRPC Proxy listening");
+
+    let service = RocketMqGrpcService {
+        broker,
+        listen_addr: local_addr,
+        fifo_groups: Arc::new(DashMap::new()),
+    };
+
+    Server::builder()
+        .add_service(MessagingServiceServer::new(service))
+        .serve_with_incoming_shutdown(TcpListenerIncoming { listener }, async move {
+            let _ = shutdown.wait_for(|v| *v).await;
+        })
+        .await
+        .map_err(|e| RustMqError::Io(std::io::Error::other(format!("gRPC proxy error: {e}"))))?;
+
+    info!(addr = %local_addr, "RocketMQ 5.x gRPC Proxy stopped");
+    Ok(())
+}
+
+/// Runs the RocketMQ 5.x gRPC Proxy over TLS (`tonic::transport::ServerTlsConfig`) on `listener`
+/// until `shutdown` signals `true`.
+pub async fn start_grpc_proxy_tls(
+    listener: TcpListener,
+    cert_pem: Vec<u8>,
+    key_pem: Vec<u8>,
+    broker: Arc<RocketMqBroker>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    rustmq_common::tls::ensure_crypto_provider();
+    let local_addr = listener.local_addr()?;
+    info!(addr = %local_addr, tls = true, "RocketMQ 5.x gRPC Proxy listening");
+
+    let identity = Identity::from_pem(cert_pem, key_pem);
+    let tls_config = ServerTlsConfig::new().identity(identity);
+
+    let service = RocketMqGrpcService {
+        broker,
+        listen_addr: local_addr,
+        fifo_groups: Arc::new(DashMap::new()),
+    };
+
+    Server::builder()
+        .tls_config(tls_config)
+        .map_err(|e| RustMqError::Config(format!("invalid gRPC TLS config: {e}")))?
+        .add_service(MessagingServiceServer::new(service))
+        .serve_with_incoming_shutdown(TcpListenerIncoming { listener }, async move {
+            let _ = shutdown.wait_for(|v| *v).await;
+        })
+        .await
+        .map_err(|e| RustMqError::Io(std::io::Error::other(format!("gRPC TLS proxy error: {e}"))))?;
+
+    info!(addr = %local_addr, "RocketMQ 5.x gRPC Proxy (TLS) stopped");
+    Ok(())
+}
+
+struct RocketMqGrpcService {
+    broker: Arc<RocketMqBroker>,
+    listen_addr: SocketAddr,
+    fifo_groups: Arc<DashMap<String, bool>>,
+}
+
+impl RocketMqGrpcService {
+    fn qualify_resource(&self, res: Option<&Resource>) -> String {
+        match res {
+            Some(r) if !r.name.is_empty() => {
+                self.broker.qualify_resource(&r.resource_namespace, &r.name)
+            }
+            _ => String::new(),
+        }
+    }
+
+    fn is_fifo_consumption(&self, qualified_group: &str, qualified_topic: &str) -> bool {
+        if let Some(flag) = self.fifo_groups.get(qualified_group) {
+            return *flag;
+        }
+        if self
+            .broker
+            .get_subscription_group(qualified_group)
+            .is_some_and(|g| g.consume_message_orderly)
+        {
+            return true;
+        }
+        self.broker
+            .get_topic(qualified_topic)
+            .is_some_and(|t| t.order)
+    }
+
+    fn build_message_queues(
+        &self,
+        resource: &Resource,
+        topic_cfg: &TopicConfig,
+    ) -> Vec<ProtoQueue> {
+        let perm = match (
+            (topic_cfg.perm & PERM_READ) != 0,
+            (topic_cfg.perm & PERM_WRITE) != 0,
+        ) {
+            (true, true) => Permission::ReadWrite,
+            (true, false) => Permission::Read,
+            (false, true) => Permission::Write,
+            (false, false) => Permission::None,
+        };
+        let accept_types = vec![
+            MessageType::Normal as i32,
+            MessageType::Fifo as i32,
+            MessageType::Delay as i32,
+            MessageType::Transaction as i32,
+        ];
+
+        let mut queues = Vec::new();
+        for ep in self.broker.cluster_brokers() {
+            let endpoints = parse_endpoints(&ep.grpc_addr, self.listen_addr);
+            let proto_broker = ProtoBroker {
+                name: ep.broker_name,
+                id: ep.broker_id as i32,
+                endpoints: Some(endpoints),
+            };
+            let q_count = topic_cfg.read_queue_nums.max(topic_cfg.write_queue_nums).max(1);
+            for qid in 0..q_count as i32 {
+                queues.push(ProtoQueue {
+                    topic: Some(resource.clone()),
+                    id: qid,
+                    permission: perm as i32,
+                    broker: Some(proto_broker.clone()),
+                    accept_message_types: accept_types.clone(),
+                });
+            }
+        }
+        queues
+    }
+}
+
+#[tonic::async_trait]
+impl MessagingService for RocketMqGrpcService {
+    type ReceiveMessageStream = ReceiverStream<std::result::Result<ReceiveMessageResponse, TonicStatus>>;
+    type TelemetryStream = ReceiverStream<std::result::Result<TelemetryCommand, TonicStatus>>;
+
+    async fn query_route(
+        &self,
+        request: Request<QueryRouteRequest>,
+    ) -> std::result::Result<Response<QueryRouteResponse>, TonicStatus> {
+        let req = request.into_inner();
+        let Some(topic_res) = req.topic.filter(|t| !t.name.is_empty()) else {
+            return Ok(Response::new(QueryRouteResponse {
+                status: Some(status(Code::IllegalTopic, "topic name cannot be empty")),
+                message_queues: Vec::new(),
+            }));
+        };
+
+        let qualified_topic = self.qualify_resource(Some(&topic_res));
+        match self.broker.ensure_topic_for_route(&qualified_topic) {
+            Ok(cfg) => {
+                let message_queues = self.build_message_queues(&topic_res, &cfg);
+                Ok(Response::new(QueryRouteResponse {
+                    status: Some(ok_status()),
+                    message_queues,
+                }))
+            }
+            Err(e) => Ok(Response::new(QueryRouteResponse {
+                status: Some(broker_err_to_status(e)),
+                message_queues: Vec::new(),
+            })),
+        }
+    }
+
+    async fn heartbeat(
+        &self,
+        request: Request<HeartbeatRequest>,
+    ) -> std::result::Result<Response<HeartbeatResponse>, TonicStatus> {
+        let client_id = extract_client_id(&request);
+        let peer_addr = request
+            .remote_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| "127.0.0.1:0".to_string());
+        let req = request.into_inner();
+        let group_name = self.qualify_resource(req.group.as_ref());
+
+        let (producer_groups, consumer_groups) = match ClientType::try_from(req.client_type) {
+            Ok(ClientType::Producer) => {
+                let pg = if group_name.is_empty() {
+                    vec![client_id.clone()]
+                } else {
+                    vec![group_name]
+                };
+                (pg, Vec::new())
+            }
+            _ => {
+                let cg = if group_name.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![ConsumerGroupHeartbeat {
+                        group_name,
+                        consume_type: "CONSUME_PASSIVELY".to_string(),
+                        message_model: "CLUSTERING".to_string(),
+                        consume_from_where: "CONSUME_FROM_LAST_OFFSET".to_string(),
+                        subscriptions: Vec::new(),
+                    }]
+                };
+                (Vec::new(), cg)
+            }
+        };
+
+        self.broker.record_heartbeat(&ClientHeartbeat {
+            client_id,
+            client_addr: peer_addr,
+            language: "GRPC".to_string(),
+            version: 500,
+            producer_groups,
+            consumer_groups,
+        });
+
+        Ok(Response::new(HeartbeatResponse {
+            status: Some(ok_status()),
+        }))
+    }
+
+    async fn send_message(
+        &self,
+        request: Request<SendMessageRequest>,
+    ) -> std::result::Result<Response<SendMessageResponse>, TonicStatus> {
+        let client_id = extract_client_id(&request);
+        let peer_addr = request
+            .remote_addr()
+            .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        let req = request.into_inner();
+
+        if req.messages.is_empty() {
+            return Ok(Response::new(SendMessageResponse {
+                status: Some(status(Code::BadRequest, "messages list cannot be empty")),
+                entries: Vec::new(),
+            }));
+        }
+
+        let mut entries = Vec::with_capacity(req.messages.len());
+        let mut first_err: Option<ProtoStatus> = None;
+
+        for msg in req.messages {
+            let topic = self.qualify_resource(msg.topic.as_ref());
+            if topic.is_empty() {
+                let st = status(Code::IllegalTopic, "missing topic");
+                first_err.get_or_insert_with(|| st.clone());
+                entries.push(SendResultEntry {
+                    status: Some(st),
+                    message_id: String::new(),
+                    transaction_id: String::new(),
+                    offset: 0,
+                });
+                continue;
+            }
+
+            let sys = msg.system_properties.unwrap_or_default();
+            let mut props: BTreeMap<String, String> = msg.user_properties.into_iter().collect();
+
+            if let Some(tag) = sys.tag.filter(|t| !t.is_empty()) {
+                props.insert(PROPERTY_TAGS.to_string(), tag);
+            }
+            if !sys.keys.is_empty() {
+                props.insert(PROPERTY_KEYS.to_string(), sys.keys.join(" "));
+            }
+            if !sys.message_id.is_empty() {
+                props.insert(
+                    PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX.to_string(),
+                    sys.message_id.clone(),
+                );
+            }
+
+            let mut sys_flag = 0i32;
+            if sys.body_encoding == Encoding::Gzip as i32 {
+                sys_flag |= SYS_FLAG_COMPRESSED;
+            }
+            if sys.message_type == MessageType::Transaction as i32 {
+                sys_flag |= SYS_FLAG_TRANSACTION_PREPARED_TYPE;
+                props.insert(PROPERTY_TRANSACTION_PREPARED.to_string(), "true".to_string());
+            }
+            if let Some(dur) = sys.orphaned_transaction_recovery_duration {
+                props.insert(
+                    PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS.to_string(),
+                    dur.seconds.max(0).to_string(),
+                );
+            }
+            if let Some(deliver_ts) = sys.delivery_timestamp {
+                let ms = proto_timestamp_to_millis(&deliver_ts);
+                if ms > 0 {
+                    props.insert(PROPERTY_TIMER_DELIVER_MS.to_string(), ms.to_string());
+                }
+            }
+
+            let mut queue_id = if sys.queue_id >= 0 {
+                Some(sys.queue_id)
+            } else {
+                None
+            };
+            if let Some(sharding_key) = sys.message_group.filter(|g| !g.is_empty()) {
+                props.insert(PROPERTY_SHARDING_KEY.to_string(), sharding_key.clone());
+                if let Ok(tcfg) = self.broker.ensure_topic_for_route(&topic) {
+                    let qcount = tcfg.write_queue_nums.max(1) as i32;
+                    queue_id = Some(java_string_hash_code(&sharding_key).rem_euclid(qcount));
+                }
+            }
+
+            let born_ts = sys
+                .born_timestamp
+                .as_ref()
+                .map(proto_timestamp_to_millis)
+                .filter(|&ms| ms > 0)
+                .unwrap_or_else(|| now_millis() as i64);
+
+            let put_req = PutMessageRequest {
+                producer_group: client_id.clone(),
+                topic,
+                default_topic: Some(rustmq_core_rocket::constants::AUTO_CREATE_TOPIC_KEY_TOPIC.to_string()),
+                default_topic_queue_nums: None,
+                queue_id,
+                sys_flag,
+                flag: 0,
+                born_timestamp: born_ts,
+                born_host: peer_addr,
+                reconsume_times: 0,
+                body: Bytes::from(msg.body),
+                properties: props,
+            };
+
+            match self.broker.put_message(put_req).await {
+                Ok(res) => entries.push(SendResultEntry {
+                    status: Some(ok_status()),
+                    message_id: res.msg_id,
+                    transaction_id: res.transaction_id.unwrap_or_default(),
+                    offset: res.queue_offset,
+                }),
+                Err(e) => {
+                    let st = broker_err_to_status(e);
+                    first_err.get_or_insert_with(|| st.clone());
+                    entries.push(SendResultEntry {
+                        status: Some(st),
+                        message_id: String::new(),
+                        transaction_id: String::new(),
+                        offset: 0,
+                    });
+                }
+            }
+        }
+
+        let top_status = match first_err {
+            None => ok_status(),
+            Some(st) if entries.len() == 1 => st,
+            Some(_) => status(Code::MultipleResults, "one or more messages failed"),
+        };
+
+        Ok(Response::new(SendMessageResponse {
+            status: Some(top_status),
+            entries,
+        }))
+    }
+
+    async fn query_assignment(
+        &self,
+        request: Request<QueryAssignmentRequest>,
+    ) -> std::result::Result<Response<QueryAssignmentResponse>, TonicStatus> {
+        let req = request.into_inner();
+        let Some(topic_res) = req.topic.filter(|t| !t.name.is_empty()) else {
+            return Ok(Response::new(QueryAssignmentResponse {
+                status: Some(status(Code::IllegalTopic, "topic name cannot be empty")),
+                assignments: Vec::new(),
+            }));
+        };
+        let qualified_group = self.qualify_resource(req.group.as_ref());
+        if !qualified_group.is_empty() {
+            let _ = self.broker.ensure_subscription_group(&qualified_group);
+        }
+
+        let qualified_topic = self.qualify_resource(Some(&topic_res));
+        match self.broker.ensure_topic_for_route(&qualified_topic) {
+            Ok(cfg) => {
+                let assignments = self
+                    .build_message_queues(&topic_res, &cfg)
+                    .into_iter()
+                    .map(|mq| Assignment {
+                        message_queue: Some(mq),
+                    })
+                    .collect();
+                Ok(Response::new(QueryAssignmentResponse {
+                    status: Some(ok_status()),
+                    assignments,
+                }))
+            }
+            Err(e) => Ok(Response::new(QueryAssignmentResponse {
+                status: Some(broker_err_to_status(e)),
+                assignments: Vec::new(),
+            })),
+        }
+    }
+
+    async fn receive_message(
+        &self,
+        request: Request<ReceiveMessageRequest>,
+    ) -> std::result::Result<Response<Self::ReceiveMessageStream>, TonicStatus> {
+        let req = request.into_inner();
+        let group = self.qualify_resource(req.group.as_ref());
+        let (topic, queue_id) = match req.message_queue {
+            Some(mq) => (self.qualify_resource(mq.topic.as_ref()), mq.id),
+            None => (String::new(), -1),
+        };
+        let order = self.is_fifo_consumption(&group, &topic);
+        let batch_size = req.batch_size.clamp(1, 256) as u32;
+        let invisible_ms = req
+            .invisible_duration
+            .as_ref()
+            .map(proto_duration_to_millis)
+            .filter(|&ms| ms > 0)
+            .unwrap_or(60_000);
+        let poll_time_ms = req
+            .long_polling_timeout
+            .as_ref()
+            .map(proto_duration_to_millis)
+            .unwrap_or(0);
+        let filter = match req.filter_expression {
+            Some(fe) if fe.r#type == FilterType::Sql as i32 => {
+                SubscriptionFilter::Sql92(fe.expression)
+            }
+            Some(fe) => SubscriptionFilter::Tag(if fe.expression.is_empty() {
+                "*".to_string()
+            } else {
+                fe.expression
+            }),
+            None => SubscriptionFilter::Tag("*".to_string()),
+        };
+
+        let (tx, rx) = mpsc::channel(batch_size as usize + 4);
+        let broker = Arc::clone(&self.broker);
+        let ns_isolated = broker.namespace_isolation();
+
+        tokio::spawn(async move {
+            if group.is_empty() || topic.is_empty() {
+                let _ = tx
+                    .send(Ok(ReceiveMessageResponse {
+                        content: Some(receive_message_response::Content::Status(status(
+                            Code::BadRequest,
+                            "group and message_queue.topic are required",
+                        ))),
+                    }))
+                    .await;
+                return;
+            }
+
+            let pop_res = if queue_id >= 0 {
+                let first = broker
+                    .pop_message(PopMessageRequest {
+                        consumer_group: group.clone(),
+                        topic: topic.clone(),
+                        queue_id,
+                        max_msg_nums: batch_size,
+                        invisible_time_ms: invisible_ms,
+                        poll_time_ms: 0,
+                        filter: filter.clone(),
+                        order,
+                    })
+                    .await;
+                match first {
+                    Ok(res) if !res.items.is_empty() => Ok(res),
+                    Ok(_) => {
+                        // RocketMQ 5.x Proxy falls back to broker-wide Pop (`queue_id = -1`)
+                        // when SimpleConsumer's round-robin queue choice has no ready messages.
+                        broker
+                            .pop_message(PopMessageRequest {
+                                consumer_group: group,
+                                topic,
+                                queue_id: -1,
+                                max_msg_nums: batch_size,
+                                invisible_time_ms: invisible_ms,
+                                poll_time_ms,
+                                filter,
+                                order,
+                            })
+                            .await
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                broker
+                    .pop_message(PopMessageRequest {
+                        consumer_group: group,
+                        topic,
+                        queue_id,
+                        max_msg_nums: batch_size,
+                        invisible_time_ms: invisible_ms,
+                        poll_time_ms,
+                        filter,
+                        order,
+                    })
+                    .await
+            };
+
+            match pop_res {
+                Ok(res) if res.items.is_empty() => {
+                    let _ = tx
+                        .send(Ok(ReceiveMessageResponse {
+                            content: Some(receive_message_response::Content::Status(status(
+                                Code::MessageNotFound,
+                                "no new message",
+                            ))),
+                        }))
+                        .await;
+                }
+                Ok(res) => {
+                    if tx
+                        .send(Ok(ReceiveMessageResponse {
+                            content: Some(receive_message_response::Content::Status(ok_status())),
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    for item in res.items {
+                        let proto_msg = message_ext_to_proto(
+                            &item.message,
+                            Some(item.receipt_handle),
+                            Some(item.invisible_time_ms),
+                            ns_isolated,
+                        );
+                        if tx
+                            .send(Ok(ReceiveMessageResponse {
+                                content: Some(receive_message_response::Content::Message(
+                                    proto_msg,
+                                )),
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    let _ = tx
+                        .send(Ok(ReceiveMessageResponse {
+                            content: Some(receive_message_response::Content::DeliveryTimestamp(
+                                millis_to_proto_timestamp(now_millis() as i64),
+                            )),
+                        }))
+                        .await;
+                }
+                Err(e) => {
+                    let _ = tx
+                        .send(Ok(ReceiveMessageResponse {
+                            content: Some(receive_message_response::Content::Status(
+                                broker_err_to_status(e),
+                            )),
+                        }))
+                        .await;
+                }
+            }
+        });
+
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn ack_message(
+        &self,
+        request: Request<AckMessageRequest>,
+    ) -> std::result::Result<Response<AckMessageResponse>, TonicStatus> {
+        let req = request.into_inner();
+        let group = self.qualify_resource(req.group.as_ref());
+        let topic = self.qualify_resource(req.topic.as_ref());
+
+        let mut results = Vec::with_capacity(req.entries.len());
+        let mut any_err = false;
+        for entry in req.entries {
+            let st = match self
+                .broker
+                .ack_message(&group, &topic, &entry.receipt_handle)
+            {
+                Ok(()) => ok_status(),
+                Err(e) => {
+                    any_err = true;
+                    broker_err_to_status(e)
+                }
+            };
+            results.push(AckMessageResultEntry {
+                message_id: entry.message_id,
+                receipt_handle: entry.receipt_handle,
+                status: Some(st),
+            });
+        }
+
+        let top = if !any_err {
+            ok_status()
+        } else if results.len() == 1 {
+            results[0].status.clone().unwrap_or_else(ok_status)
+        } else {
+            status(Code::MultipleResults, "one or more acks failed")
+        };
+
+        Ok(Response::new(AckMessageResponse {
+            status: Some(top),
+            entries: results,
+        }))
+    }
+
+    async fn forward_message_to_dead_letter_queue(
+        &self,
+        request: Request<ForwardMessageToDeadLetterQueueRequest>,
+    ) -> std::result::Result<Response<ForwardMessageToDeadLetterQueueResponse>, TonicStatus> {
+        let req = request.into_inner();
+        let group = self.qualify_resource(req.group.as_ref());
+        let topic = self.qualify_resource(req.topic.as_ref());
+
+        let st = match self
+            .broker
+            .forward_to_dlq(&group, &topic, &req.receipt_handle)
+            .await
+        {
+            Ok(_) => ok_status(),
+            Err(e) => broker_err_to_status(e),
+        };
+        Ok(Response::new(ForwardMessageToDeadLetterQueueResponse {
+            status: Some(st),
+        }))
+    }
+
+    async fn end_transaction(
+        &self,
+        request: Request<EndTransactionRequest>,
+    ) -> std::result::Result<Response<EndTransactionResponse>, TonicStatus> {
+        let client_id = extract_client_id(&request);
+        let req = request.into_inner();
+        let commit_or_rollback = match TransactionResolution::try_from(req.resolution) {
+            Ok(TransactionResolution::Commit) => TransactionCommitState::Commit,
+            Ok(TransactionResolution::Rollback) => TransactionCommitState::Rollback,
+            _ => TransactionCommitState::Unknown,
+        };
+
+        let core_req = CoreEndTxReq {
+            producer_group: client_id,
+            tran_state_table_offset: -1,
+            commit_log_offset: -1,
+            commit_or_rollback,
+            from_transaction_check: req.source == proto::TransactionSource::SourceServerCheck as i32,
+            msg_id: (!req.message_id.is_empty()).then_some(req.message_id),
+            transaction_id: (!req.transaction_id.is_empty()).then_some(req.transaction_id),
+        };
+
+        let st = match self.broker.end_transaction(core_req).await {
+            Ok(()) => ok_status(),
+            Err(e) => broker_err_to_status(e),
+        };
+        Ok(Response::new(EndTransactionResponse { status: Some(st) }))
+    }
+
+    async fn change_invisible_duration(
+        &self,
+        request: Request<ChangeInvisibleDurationRequest>,
+    ) -> std::result::Result<Response<ChangeInvisibleDurationResponse>, TonicStatus> {
+        let req = request.into_inner();
+        let group = self.qualify_resource(req.group.as_ref());
+        let topic = self.qualify_resource(req.topic.as_ref());
+        let new_ms = req
+            .invisible_duration
+            .as_ref()
+            .map(proto_duration_to_millis)
+            .unwrap_or(60_000);
+
+        match self
+            .broker
+            .change_invisible_duration(&group, &topic, &req.receipt_handle, new_ms)
+        {
+            Ok(new_handle) => Ok(Response::new(ChangeInvisibleDurationResponse {
+                status: Some(ok_status()),
+                receipt_handle: new_handle,
+            })),
+            Err(e) => Ok(Response::new(ChangeInvisibleDurationResponse {
+                status: Some(broker_err_to_status(e)),
+                receipt_handle: String::new(),
+            })),
+        }
+    }
+
+    async fn notify_client_termination(
+        &self,
+        request: Request<NotifyClientTerminationRequest>,
+    ) -> std::result::Result<Response<NotifyClientTerminationResponse>, TonicStatus> {
+        let client_id = extract_client_id(&request);
+        let group = request
+            .into_inner()
+            .group
+            .as_ref()
+            .filter(|g| !g.name.is_empty())
+            .map(|g| self.broker.qualify_resource(&g.resource_namespace, &g.name));
+        self.broker
+            .unregister_client(&client_id, group.as_deref(), group.as_deref());
+        Ok(Response::new(NotifyClientTerminationResponse {
+            status: Some(ok_status()),
+        }))
+    }
+
+    async fn telemetry(
+        &self,
+        request: Request<Streaming<TelemetryCommand>>,
+    ) -> std::result::Result<Response<Self::TelemetryStream>, TonicStatus> {
+        let client_id = extract_client_id(&request);
+        let mut inbound = request.into_inner();
+        let (outbound_tx, outbound_rx) = mpsc::channel(64);
+        let broker = Arc::clone(&self.broker);
+        let fifo_groups = Arc::clone(&self.fifo_groups);
+
+        tokio::spawn(async move {
+            let mut registered_tx_listeners: Vec<(String, u64, tokio::task::JoinHandle<()>)> =
+                Vec::new();
+
+            // Register listener for client_id immediately so producer tx checks push over this stream.
+            register_grpc_tx_forwarder(
+                &broker,
+                &client_id,
+                &outbound_tx,
+                &mut registered_tx_listeners,
+            );
+
+            while let Some(item) = inbound.next().await {
+                let Ok(cmd) = item else {
+                    break;
+                };
+                match cmd.command {
+                    Some(telemetry_command::Command::Settings(mut s)) => {
+                        if let Some(settings::PubSub::Publishing(ref mut pub_cfg)) = s.pub_sub {
+                            if pub_cfg.max_body_size <= 0 {
+                                pub_cfg.max_body_size = 4 * 1024 * 1024;
+                            }
+                            for topic in &pub_cfg.topics {
+                                if !topic.name.is_empty() {
+                                    let q_topic = broker
+                                        .qualify_resource(&topic.resource_namespace, &topic.name);
+                                    register_grpc_tx_forwarder(
+                                        &broker,
+                                        &q_topic,
+                                        &outbound_tx,
+                                        &mut registered_tx_listeners,
+                                    );
+                                }
+                            }
+                        } else if let Some(settings::PubSub::Subscription(ref mut sub_cfg)) =
+                            s.pub_sub
+                        {
+                            if let Some(ref grp) = sub_cfg.group
+                                && !grp.name.is_empty()
+                                && let Some(fifo) = sub_cfg.fifo
+                            {
+                                let q_group =
+                                    broker.qualify_resource(&grp.resource_namespace, &grp.name);
+                                fifo_groups.insert(q_group, fifo);
+                            }
+                            if sub_cfg.receive_batch_size.is_none() {
+                                sub_cfg.receive_batch_size = Some(32);
+                            }
+                            if sub_cfg.long_polling_timeout.is_none() {
+                                sub_cfg.long_polling_timeout = Some(ProtoDuration {
+                                    seconds: 20,
+                                    nanos: 0,
+                                });
+                            }
+                        }
+                        if s.backoff_policy.is_none() {
+                            s.backoff_policy = Some(RetryPolicy {
+                                max_attempts: 16,
+                                strategy: Some(retry_policy::Strategy::ExponentialBackoff(
+                                    ExponentialBackoff {
+                                        initial: Some(ProtoDuration {
+                                            seconds: 1,
+                                            nanos: 0,
+                                        }),
+                                        max: Some(ProtoDuration {
+                                            seconds: 60,
+                                            nanos: 0,
+                                        }),
+                                        multiplier: 2.0,
+                                    },
+                                )),
+                            });
+                        }
+                        if s.request_timeout.is_none() {
+                            s.request_timeout = Some(ProtoDuration {
+                                seconds: 3,
+                                nanos: 0,
+                            });
+                        }
+
+                        let reply = TelemetryCommand {
+                            status: Some(ok_status()),
+                            command: Some(telemetry_command::Command::Settings(s)),
+                        };
+                        if outbound_tx.send(Ok(reply)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(telemetry_command::Command::VerifyMessageResult(res)) => {
+                        debug!(client_id = %client_id, nonce = %res.nonce, "received Telemetry VerifyMessageResult");
+                    }
+                    Some(telemetry_command::Command::ThreadStackTrace(trace)) => {
+                        debug!(client_id = %client_id, nonce = %trace.nonce, "received Telemetry ThreadStackTrace");
+                    }
+                    _ => {}
+                }
+            }
+
+            for (key, id, handle) in registered_tx_listeners {
+                broker.unregister_tx_check_listener(&key, id);
+                handle.abort();
+            }
+        });
+
+        Ok(Response::new(ReceiverStream::new(outbound_rx)))
+    }
+}
+
+fn register_grpc_tx_forwarder(
+    broker: &Arc<RocketMqBroker>,
+    key: &str,
+    outbound_tx: &mpsc::Sender<std::result::Result<TelemetryCommand, TonicStatus>>,
+    registered: &mut Vec<(String, u64, tokio::task::JoinHandle<()>)>,
+) {
+    if key.is_empty() || registered.iter().any(|(k, _, _)| k == key) {
+        return;
+    }
+    let (id, mut rx) = broker.register_tx_check_listener(key);
+    let tx = outbound_tx.clone();
+    let ns_isolated = broker.namespace_isolation();
+    let handle = tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            let proto_msg = message_ext_to_proto(&ev.message, None, None, ns_isolated);
+            let cmd = TelemetryCommand {
+                status: Some(ok_status()),
+                command: Some(
+                    telemetry_command::Command::RecoverOrphanedTransactionCommand(
+                        RecoverOrphanedTransactionCommand {
+                            message: Some(proto_msg),
+                            transaction_id: ev.transaction_id,
+                        },
+                    ),
+                ),
+            };
+            if tx.send(Ok(cmd)).await.is_err() {
+                break;
+            }
+        }
+    });
+    registered.push((key.to_string(), id, handle));
+}
+
+fn message_ext_to_proto(
+    msg: &MessageExt,
+    receipt_handle: Option<String>,
+    invisible_ms: Option<u64>,
+    namespace_isolation: bool,
+) -> ProtoMessage {
+    let mut user_properties: HashMap<String, String> = HashMap::new();
+    for (k, v) in &msg.properties {
+        if !matches!(
+            k.as_str(),
+            "TAGS"
+                | "KEYS"
+                | "UNIQ_KEY"
+                | "POP_CK"
+                | "REAL_TOPIC"
+                | "REAL_QID"
+                | "TRAN_MSG"
+                | "PGROUP"
+                | "RETRY_TOPIC"
+                | "__SHARDINGKEY"
+        ) {
+            user_properties.insert(k.clone(), v.clone());
+        }
+    }
+
+    let keys = msg
+        .properties
+        .get(PROPERTY_KEYS)
+        .map(|s| s.split_whitespace().map(ToOwned::to_owned).collect())
+        .unwrap_or_default();
+    let message_group = msg.properties.get(PROPERTY_SHARDING_KEY).cloned();
+    let checksum = format!("{:08X}", crc32(&msg.body));
+
+    let msg_type = if msg.properties.contains_key(PROPERTY_SHARDING_KEY) {
+        MessageType::Fifo
+    } else if msg.properties.contains_key(PROPERTY_TIMER_DELIVER_MS) {
+        MessageType::Delay
+    } else if (msg.sys_flag & SYS_FLAG_TRANSACTION_PREPARED_TYPE) != 0 {
+        MessageType::Transaction
+    } else {
+        MessageType::Normal
+    };
+
+    let body_encoding = if (msg.sys_flag & SYS_FLAG_COMPRESSED) != 0 {
+        Encoding::Gzip
+    } else {
+        Encoding::Identity
+    };
+
+    let (resource_namespace, topic_name) = if namespace_isolation {
+        let (ns, bare) = split_namespace(&msg.topic);
+        (ns.to_string(), bare.to_string())
+    } else {
+        (String::new(), msg.topic.clone())
+    };
+
+    ProtoMessage {
+        topic: Some(Resource {
+            resource_namespace,
+            name: topic_name,
+        }),
+        user_properties,
+        system_properties: Some(SystemProperties {
+            tag: msg.tags().map(ToOwned::to_owned),
+            keys,
+            message_id: msg.msg_id(),
+            body_digest: Some(Digest {
+                r#type: DigestType::Crc32 as i32,
+                checksum,
+            }),
+            body_encoding: body_encoding as i32,
+            message_type: msg_type as i32,
+            born_timestamp: Some(millis_to_proto_timestamp(msg.born_timestamp)),
+            born_host: msg.born_host.ip().to_string(),
+            store_timestamp: Some(millis_to_proto_timestamp(msg.store_timestamp)),
+            store_host: msg.store_host.ip().to_string(),
+            delivery_timestamp: None,
+            receipt_handle,
+            queue_id: msg.queue_id,
+            queue_offset: Some(msg.queue_offset),
+            invisible_duration: invisible_ms.map(millis_to_proto_duration),
+            delivery_attempt: msg.reconsume_times + 1,
+            message_group,
+            trace_context: None,
+            orphaned_transaction_recovery_duration: None,
+            dead_letter_queue: None,
+        }),
+        body: msg.body.to_vec(),
+    }
+}
+
+fn parse_endpoints(raw_addr: &str, fallback: SocketAddr) -> Endpoints {
+    let (host, port) = if let Ok(sa) = raw_addr.parse::<SocketAddr>() {
+        let p = if sa.port() == 0 {
+            fallback.port()
+        } else {
+            sa.port()
+        };
+        (sa.ip().to_string(), i32::from(p))
+    } else if let Some((h, p_str)) = raw_addr.rsplit_once(':') {
+        let p = p_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&v| v > 0)
+            .unwrap_or(fallback.port());
+        (h.trim_matches(['[', ']']).to_string(), i32::from(p))
+    } else {
+        (fallback.ip().to_string(), i32::from(fallback.port()))
+    };
+
+    let scheme = match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(_)) => AddressScheme::IPv4,
+        Ok(IpAddr::V6(_)) => AddressScheme::IPv6,
+        Err(_) => AddressScheme::DomainName,
+    };
+
+    Endpoints {
+        scheme: scheme as i32,
+        addresses: vec![Address { host, port }],
+    }
+}
+
+fn extract_client_id<T>(req: &Request<T>) -> String {
+    req.metadata()
+        .get("x-mq-client-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("grpc-client-{}", Uuid::new_v4().simple()))
+}
+
+fn ok_status() -> ProtoStatus {
+    status(Code::Ok, "OK")
+}
+
+fn status(code: Code, message: impl Into<String>) -> ProtoStatus {
+    ProtoStatus {
+        code: code as i32,
+        message: message.into(),
+    }
+}
+
+fn broker_err_to_status(err: BrokerError) -> ProtoStatus {
+    let code = match &err {
+        BrokerError::SystemBusy(_) => Code::TooManyRequests,
+        BrokerError::TopicNotExist(_) => Code::TopicNotFound,
+        BrokerError::NoPermission(_) => Code::Forbidden,
+        BrokerError::AuthFailed(_) => Code::Unauthorized,
+        BrokerError::QueryNotFound(_) => Code::MessageNotFound,
+        BrokerError::InvalidArgument(_) => Code::BadRequest,
+        BrokerError::MessageTooLarge(_) => Code::MessageBodyTooLarge,
+        BrokerError::InvalidReceiptHandle(_) => Code::InvalidReceiptHandle,
+        BrokerError::Internal(_) => Code::InternalServerError,
+    };
+    status(code, err.to_string())
+}
+
+fn proto_duration_to_millis(d: &ProtoDuration) -> u64 {
+    let secs_ms = d.seconds.max(0) as u64 * 1000;
+    let nanos_ms = (d.nanos.max(0) as u64) / 1_000_000;
+    secs_ms.saturating_add(nanos_ms)
+}
+
+fn millis_to_proto_duration(ms: u64) -> ProtoDuration {
+    ProtoDuration {
+        seconds: (ms / 1000) as i64,
+        nanos: ((ms % 1000) * 1_000_000) as i32,
+    }
+}
+
+fn proto_timestamp_to_millis(ts: &ProtoTimestamp) -> i64 {
+    ts.seconds
+        .saturating_mul(1000)
+        .saturating_add(i64::from(ts.nanos / 1_000_000))
+}
+
+fn millis_to_proto_timestamp(ms: i64) -> ProtoTimestamp {
+    ProtoTimestamp {
+        seconds: ms / 1000,
+        nanos: ((ms % 1000) * 1_000_000) as i32,
+    }
+}
+
+/// Re-exports `Settings` for external gRPC client/test convenience.
+pub type GrpcSettings = Settings;

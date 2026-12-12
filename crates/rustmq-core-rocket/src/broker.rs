@@ -1,0 +1,3847 @@
+//! `RocketMqBroker` — complete RocketMQ 4.x & 5.x core messaging engine.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use dashmap::DashMap;
+use parking_lot::{Mutex, RwLock};
+use rustmq_common::{Result, RustMqError, crc32, now_millis};
+use rustmq_config::RustMqConfig;
+use rustmq_storage::{
+    CONSUME_QUEUE_ENTRY_SIZE, ConsumeQueueEntry, FixedIndexLog, HashIndexLog, KvBatchOp,
+    KvNamespace, KvStore, RedbKvStore, SegmentLog, StorageHub,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+use crate::acl::{ACL_ACCESS_KEY, ACL_SIGNATURE, AclCredential, verify_signature};
+use crate::client_registry::{ClientRegistry, ConsumerGroupState};
+use crate::constants::{
+    AUTO_CREATE_TOPIC_KEY_TOPIC, DEFAULT_CLIENT_EXPIRE_MS, DEFAULT_MQ_LOCK_TTL_MS,
+    DEFAULT_TRANSACTION_CHECK_INTERVAL_MS, DEFAULT_TRANSACTION_CHECK_MAX,
+    DEFAULT_TRANSACTION_TIMEOUT_MS, PERM_INHERIT, PERM_READ, PERM_WRITE,
+    PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS, PROPERTY_CORRELATION_ID, PROPERTY_DELAY_TIME_LEVEL,
+    PROPERTY_DLQ_ORIGIN_MESSAGE_ID, PROPERTY_DLQ_ORIGIN_TOPIC, PROPERTY_INNER_MULTI_DISPATCH,
+    PROPERTY_KEYS, PROPERTY_MESSAGE_REPLY_TO_CLIENT, PROPERTY_MESSAGE_TYPE,
+    PROPERTY_ORIGIN_MESSAGE_ID, PROPERTY_POP_CK,
+    PROPERTY_PRODUCER_GROUP, PROPERTY_REAL_QUEUE_ID, PROPERTY_REAL_TOPIC, PROPERTY_RETRY_TOPIC,
+    PROPERTY_SHARDING_KEY, PROPERTY_TIMER_DELAY_MS, PROPERTY_TIMER_DELAY_SEC,
+    PROPERTY_TIMER_DELIVER_MS, PROPERTY_TIMER_DEQUEUE_MS, PROPERTY_TIMER_ENQUEUE_MS,
+    PROPERTY_TRANSACTION_ID, PROPERTY_TRANSACTION_PREPARED,
+    PROPERTY_TRANSACTION_PREPARED_QUEUE_OFFSET, PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX,
+    PULL_SYS_FLAG_COMMIT_OFFSET, PULL_SYS_FLAG_SUSPEND, RMQ_SYS_TIMER_TOPIC,
+    RMQ_SYS_TRANS_HALF_TOPIC, RMQ_SYS_TRANS_OP_HALF_TOPIC, SCHEDULE_TOPIC,
+    SYS_FLAG_TRANSACTION_COMMIT_TYPE, SYS_FLAG_TRANSACTION_PREPARED_TYPE,
+    SYS_FLAG_TRANSACTION_TYPE_MASK, dlq_topic, is_lmq, is_system_topic, qualify_with_namespace,
+    retry_topic,
+};
+use crate::message::{MessageExt, decode_message_id};
+use crate::sql92::{Sql92Expr, match_tag_expression};
+use crate::types::{
+    BrokerError, BrokerResult, BrokerRuntimeStats, BrokerStorageOptions, ClientConnectionInfo,
+    ClientHeartbeat, ClusterBrokerEndpoint, ConsumeStatsInfo, EndTransactionRequest, MessageQueue,
+    OffsetWrapper, PopCheckPoint, PopMessageItem, PopMessageRequest, PopMessageResult,
+    PullMessageRequest, PullMessageResult, PullStatus, PutBatchRequest, PutMessageRequest,
+    PutMessageResult, QueueTimeSpan, RocketMetaReplicationHook, RocketReplicatedCommand,
+    RocketSyncDataCommitHook, SendMsgBackRequest, SubscriptionFilter, SubscriptionGroupConfig,
+    TopicConfig, TopicOffsetInfo, TransactionCheckEvent, TransactionCommitState,
+};
+
+const KV_PREFIX_TOPIC: &str = "topic/";
+const KV_PREFIX_SUB_GROUP: &str = "sub_group/";
+const KV_PREFIX_KV_CONFIG: &str = "kv_config/";
+const KV_PREFIX_ACL: &str = "acl/";
+const KV_PREFIX_BROKER_CFG: &str = "broker_cfg/";
+const KV_PREFIX_DELAY: &str = "delay/";
+const KV_PREFIX_TX_HALF: &str = "tx_half/";
+const KV_PREFIX_POP_CK: &str = "pop_ck/";
+const KV_PREFIX_POP_OFFSET: &str = "pop_offset/";
+const KV_PREFIX_OFFSET: &str = "offset/";
+const KV_KEY_CLEAN_COMMIT_OFFSET: &[u8] = b"meta/clean_commit_offset";
+const UNIQ_INDEX_PREFIX: &str = "#UNIQ#";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DelayedTask {
+    deliver_ms: u64,
+    seq: u64,
+    commit_log_offset: i64,
+    real_topic: String,
+    real_queue_id: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HalfTxEntry {
+    commit_log_offset: i64,
+    tran_state_table_offset: i64,
+    producer_group: String,
+    real_topic: String,
+    real_queue_id: i32,
+    msg_id: String,
+    offset_msg_id: String,
+    transaction_id: String,
+    born_ms: u64,
+    next_check_ms: u64,
+    check_times: u32,
+}
+
+struct ConsumeQueueHandle {
+    log: FixedIndexLog<CONSUME_QUEUE_ENTRY_SIZE>,
+    write_lock: AsyncMutex<()>,
+    notify: Arc<Notify>,
+    last_update_ms: AtomicU64,
+}
+
+/// Core RocketMQ 4.x & 5.x broker engine backed by `StorageHub`.
+pub struct RocketMqBroker {
+    cluster_name: String,
+    broker_name: String,
+    store_host: SocketAddr,
+    auto_create_topic: AtomicBool,
+    auto_create_sub_group: AtomicBool,
+    acl_enabled: AtomicBool,
+    enable_lmq: AtomicBool,
+    namespace_isolation: AtomicBool,
+    message_retention_hours: AtomicU64,
+    retention_check_interval_secs: u64,
+    delay_levels: Vec<Duration>,
+    delay_levels_str: RwLock<String>,
+    consume_queue_dir: PathBuf,
+    cq_entries_per_segment: u64,
+    boot_timestamp_ms: u64,
+
+    meta_kv: Arc<RedbKvStore>,
+    commit_log: Arc<SegmentLog>,
+    hash_index: Arc<HashIndexLog>,
+
+    topics: DashMap<String, TopicConfig>,
+    sub_groups: DashMap<String, SubscriptionGroupConfig>,
+    offsets: DashMap<(String, String, i32), i64>,
+    pop_offsets: DashMap<(String, String, i32), i64>,
+    pop_locks: DashMap<(String, String), Arc<AsyncMutex<()>>>,
+    pop_checkpoints: DashMap<String, PopCheckPoint>,
+    /// Strict FIFO Pop lock keyed by `(group, logical_topic, message_group)` -> `receipt_handle`.
+    pop_fifo_locks: DashMap<(String, String, String), String>,
+    kv_configs: DashMap<(String, String), String>,
+    dynamic_broker_config: DashMap<String, String>,
+    acls: DashMap<String, AclCredential>,
+    consume_queues: DashMap<(String, i32), Arc<ConsumeQueueHandle>>,
+    queue_notifiers: DashMap<(String, i32), Arc<Notify>>,
+
+    delay_heap: Mutex<BinaryHeap<Reverse<(u64, u64, String)>>>,
+    delay_notify: Arc<Notify>,
+    delay_seq: AtomicU64,
+
+    half_txs: DashMap<i64, HalfTxEntry>,
+    tx_check_listeners: DashMap<String, Vec<(u64, mpsc::UnboundedSender<TransactionCheckEvent>)>>,
+    tx_listener_seq: AtomicU64,
+    tx_timeout_ms: AtomicU64,
+    tx_check_interval_ms: AtomicU64,
+
+    client_push_channels: DashMap<String, Vec<(u64, mpsc::UnboundedSender<MessageExt>)>>,
+    client_push_seq: AtomicU64,
+
+    meta_replication_hook: RwLock<Option<RocketMetaReplicationHook>>,
+    sync_data_commit_hook: RwLock<Option<RocketSyncDataCommitHook>>,
+
+    client_registry: ClientRegistry,
+    cluster_brokers: RwLock<Vec<ClusterBrokerEndpoint>>,
+    system_busy: AtomicBool,
+    pop_rr_counter: AtomicU64,
+    msg_put_total: AtomicU64,
+    msg_get_total: AtomicU64,
+
+    shutdown_tx: watch::Sender<bool>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl RocketMqBroker {
+    /// Opens and recovers the RocketMQ broker engine using `StorageHub`, spawning background
+    /// workers for delayed/scheduled delivery, 2PC transaction checks, 5.x Pop revive,
+    /// stale client reaping, and retention GC.
+    pub fn open(cfg: &RustMqConfig, storage: Arc<StorageHub>) -> Result<Arc<Self>> {
+        Self::open_with_storage_options(cfg, storage, BrokerStorageOptions::default())
+    }
+
+    /// Opens the RocketMQ broker engine with explicit low-level `HashIndexLog` and
+    /// `ConsumeQueue` segment sizing options.
+    pub fn open_with_storage_options(
+        cfg: &RustMqConfig,
+        storage: Arc<StorageHub>,
+        storage_opts: BrokerStorageOptions,
+    ) -> Result<Arc<Self>> {
+        let commit_log = storage.rocketmq_commit_log().ok_or_else(|| {
+            RustMqError::Config(
+                "RocketMQ engine cannot open because rocketmq.enabled is false in StorageHub"
+                    .into(),
+            )
+        })?;
+        let meta_kv = storage.meta_kv();
+        let delay_levels = cfg.rocketmq_delay_durations()?;
+        let consume_queue_dir = cfg.rocketmq_data_dir().join("consumequeue");
+        fs::create_dir_all(&consume_queue_dir)?;
+
+        let index_dir = cfg.rocketmq_data_dir().join("index");
+        let index_dir_had_files = dir_has_hidx_files(&index_dir);
+        let hash_index = Arc::new(HashIndexLog::open(&index_dir, storage_opts.hash_index_config)?);
+
+        let broker_name = format!("broker-{}", cfg.node.node_id);
+        let advertise_ip: IpAddr = cfg
+            .cluster
+            .advertise_addr
+            .parse()
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let store_host = SocketAddr::new(advertise_ip, cfg.rocketmq.broker_listen_addr.port());
+
+        let local_endpoint = ClusterBrokerEndpoint {
+            broker_name: broker_name.clone(),
+            broker_id: 0,
+            broker_addr: format!(
+                "{}:{}",
+                cfg.cluster.advertise_addr,
+                cfg.rocketmq.broker_listen_addr.port()
+            ),
+            grpc_addr: format!(
+                "{}:{}",
+                cfg.cluster.advertise_addr,
+                cfg.rocketmq.grpc_proxy_listen_addr.port()
+            ),
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let broker = Arc::new(Self {
+            cluster_name: cfg.rocketmq.cluster_name.clone(),
+            broker_name,
+            store_host,
+            auto_create_topic: AtomicBool::new(cfg.rocketmq.auto_create_topic),
+            auto_create_sub_group: AtomicBool::new(cfg.rocketmq.auto_create_subscription_group),
+            acl_enabled: AtomicBool::new(cfg.rocketmq.acl_enabled),
+            enable_lmq: AtomicBool::new(cfg.rocketmq.enable_lmq),
+            namespace_isolation: AtomicBool::new(cfg.rocketmq.namespace_isolation),
+            message_retention_hours: AtomicU64::new(u64::from(cfg.rocketmq.message_retention_hours)),
+            retention_check_interval_secs: cfg.storage.retention_check_interval_secs.max(1),
+            delay_levels,
+            delay_levels_str: RwLock::new(cfg.rocketmq.delay_levels.clone()),
+            consume_queue_dir,
+            cq_entries_per_segment: storage_opts.cq_entries_per_segment.max(1),
+            boot_timestamp_ms: now_millis(),
+            meta_kv,
+            commit_log,
+            hash_index,
+            topics: DashMap::new(),
+            sub_groups: DashMap::new(),
+            offsets: DashMap::new(),
+            pop_offsets: DashMap::new(),
+            pop_locks: DashMap::new(),
+            pop_checkpoints: DashMap::new(),
+            pop_fifo_locks: DashMap::new(),
+            kv_configs: DashMap::new(),
+            dynamic_broker_config: DashMap::new(),
+            acls: DashMap::new(),
+            consume_queues: DashMap::new(),
+            queue_notifiers: DashMap::new(),
+            delay_heap: Mutex::new(BinaryHeap::new()),
+            delay_notify: Arc::new(Notify::new()),
+            delay_seq: AtomicU64::new(1),
+            half_txs: DashMap::new(),
+            tx_check_listeners: DashMap::new(),
+            tx_listener_seq: AtomicU64::new(1),
+            tx_timeout_ms: AtomicU64::new(DEFAULT_TRANSACTION_TIMEOUT_MS),
+            tx_check_interval_ms: AtomicU64::new(DEFAULT_TRANSACTION_CHECK_INTERVAL_MS),
+            client_push_channels: DashMap::new(),
+            client_push_seq: AtomicU64::new(1),
+            meta_replication_hook: RwLock::new(None),
+            sync_data_commit_hook: RwLock::new(None),
+            client_registry: ClientRegistry::new(DEFAULT_CLIENT_EXPIRE_MS, DEFAULT_MQ_LOCK_TTL_MS),
+            cluster_brokers: RwLock::new(vec![local_endpoint]),
+            system_busy: AtomicBool::new(false),
+            pop_rr_counter: AtomicU64::new(0),
+            msg_put_total: AtomicU64::new(0),
+            msg_get_total: AtomicU64::new(0),
+            shutdown_tx,
+            workers: Mutex::new(Vec::new()),
+        });
+
+        // Seed static ACL accounts from configuration before overlaying persisted dynamic updates.
+        for acc in &cfg.rocketmq.acl_accounts {
+            let cred = AclCredential::from(acc);
+            broker.acls.insert(cred.access_key.clone(), cred);
+        }
+
+        broker.load_persisted_state()?;
+        broker.ensure_system_topics()?;
+        broker.recover_consume_queues_and_indexes(index_dir_had_files)?;
+        broker.spawn_background_workers(shutdown_rx);
+
+        info!(
+            cluster = %broker.cluster_name,
+            broker = %broker.broker_name,
+            topics = broker.topics.len(),
+            sub_groups = broker.sub_groups.len(),
+            offsets = broker.offsets.len(),
+            index_files = broker.hash_index.file_count(),
+            "RocketMqBroker opened and recovered"
+        );
+
+        Ok(broker)
+    }
+
+    /// Gracefully stops background workers, flushes ConsumeQueues & HashIndexLog, and records a clean checkpoint.
+    pub async fn shutdown(&self) -> Result<()> {
+        let _ = self.shutdown_tx.send(true);
+        self.delay_notify.notify_waiters();
+
+        let handles: Vec<JoinHandle<()>> = {
+            let mut guard = self.workers.lock();
+            std::mem::take(&mut *guard)
+        };
+        for handle in handles {
+            let _ = handle.await;
+        }
+
+        for entry in self.consume_queues.iter() {
+            entry.value().log.sync()?;
+        }
+        self.hash_index.sync()?;
+        self.commit_log.sync().await?;
+        let clean_offset = self.commit_log.committed_offset();
+        self.meta_kv.put(
+            KvNamespace::RocketMqMeta,
+            KV_KEY_CLEAN_COMMIT_OFFSET,
+            &clean_offset.to_be_bytes(),
+        )?;
+        Ok(())
+    }
+
+    pub fn cluster_name(&self) -> &str {
+        &self.cluster_name
+    }
+
+    pub fn broker_name(&self) -> &str {
+        &self.broker_name
+    }
+
+    pub fn store_host(&self) -> SocketAddr {
+        self.store_host
+    }
+
+    pub fn acl_enabled(&self) -> bool {
+        self.acl_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn enable_lmq(&self) -> bool {
+        self.enable_lmq.load(Ordering::Acquire)
+    }
+
+    pub fn namespace_isolation(&self) -> bool {
+        self.namespace_isolation.load(Ordering::Acquire)
+    }
+
+    /// Scopes `name` under `namespace` (`{namespace}%{name}`) when `namespace_isolation` is enabled.
+    pub fn qualify_resource(&self, namespace: &str, name: &str) -> String {
+        if !self.namespace_isolation() {
+            return name.to_string();
+        }
+        qualify_with_namespace(namespace, name)
+    }
+
+    /// Returns the number of segmented `.hidx` files currently managed by `HashIndexLog`.
+    pub fn hash_index_file_count(&self) -> usize {
+        self.hash_index.file_count()
+    }
+
+    /// Updates live Multi-Raft / cluster broker endpoints served by Embedded NameServer and 5.x `QueryRoute`.
+    pub fn update_cluster_brokers(&self, brokers: Vec<ClusterBrokerEndpoint>) {
+        if brokers.is_empty() {
+            return;
+        }
+        *self.cluster_brokers.write() = brokers;
+    }
+
+    /// Returns the active cluster broker endpoint list.
+    pub fn cluster_brokers(&self) -> Vec<ClusterBrokerEndpoint> {
+        self.cluster_brokers.read().clone()
+    }
+
+    /// Registers or updates an external broker endpoint (e.g. from NameServer `REGISTER_BROKER`).
+    pub fn register_external_broker(&self, endpoint: ClusterBrokerEndpoint) {
+        let mut brokers = self.cluster_brokers.write();
+        if let Some(existing) = brokers
+            .iter_mut()
+            .find(|b| b.broker_name == endpoint.broker_name && b.broker_id == endpoint.broker_id)
+        {
+            *existing = endpoint;
+        } else {
+            brokers.push(endpoint);
+        }
+    }
+
+    /// Removes an external broker endpoint (`UNREGISTER_BROKER`).
+    pub fn unregister_external_broker(&self, broker_name: &str, broker_id: u64) {
+        let mut brokers = self.cluster_brokers.write();
+        if brokers.len() <= 1 {
+            return;
+        }
+        brokers.retain(|b| !(b.broker_name == broker_name && b.broker_id == broker_id));
+    }
+
+    /// Backpressure hook: when `busy == true`, write paths fail fast with `BrokerError::SystemBusy`.
+    pub fn set_system_busy(&self, busy: bool) {
+        self.system_busy.store(busy, Ordering::Release);
+    }
+
+    pub fn is_system_busy(&self) -> bool {
+        self.system_busy.load(Ordering::Acquire)
+    }
+
+    /// Configures 2PC transaction check timeout & loop interval (useful for tuning and fast integration tests).
+    pub fn set_transaction_timing(&self, timeout: Duration, check_interval: Duration) {
+        self.tx_timeout_ms
+            .store(timeout.as_millis().max(10) as u64, Ordering::Release);
+        self.tx_check_interval_ms
+            .store(check_interval.as_millis().max(10) as u64, Ordering::Release);
+    }
+
+    // -------------------------------------------------------------------------
+    // ACL management & fine-grained authorization
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_acl_account(&self, cred: AclCredential) -> BrokerResult<()> {
+        if cred.access_key.trim().is_empty() || cred.secret_key.is_empty() {
+            return Err(BrokerError::InvalidArgument(
+                "ACL access_key and secret_key cannot be empty".into(),
+            ));
+        }
+        let key = format!("{KV_PREFIX_ACL}{}", cred.access_key);
+        let raw = serde_json::to_vec(&cred).map_err(|e| BrokerError::Internal(e.to_string()))?;
+        self.meta_kv
+            .put(KvNamespace::RocketMqMeta, key.as_bytes(), &raw)?;
+        self.acls.insert(cred.access_key.clone(), cred);
+        Ok(())
+    }
+
+    pub fn upsert_acl_credential(&self, cred: AclCredential) -> BrokerResult<()> {
+        self.upsert_acl_account(cred)
+    }
+
+    pub fn delete_acl_account(&self, access_key: &str) -> BrokerResult<bool> {
+        if access_key.trim().is_empty() {
+            return Err(BrokerError::InvalidArgument(
+                "ACL access_key cannot be empty".into(),
+            ));
+        }
+        let key = format!("{KV_PREFIX_ACL}{access_key}");
+        let existed_kv = self.meta_kv.delete(KvNamespace::RocketMqMeta, key.as_bytes())?;
+        let existed_mem = self.acls.remove(access_key).is_some();
+        Ok(existed_kv || existed_mem)
+    }
+
+    pub fn all_acl_accounts(&self) -> Vec<AclCredential> {
+        let mut list: Vec<AclCredential> = self.acls.iter().map(|e| e.value().clone()).collect();
+        list.sort_by(|a, b| a.access_key.cmp(&b.access_key));
+        list
+    }
+
+    pub fn verify_acl(
+        &self,
+        ext_fields: &BTreeMap<String, String>,
+        body: &[u8],
+    ) -> BrokerResult<()> {
+        self.authorize_acl(ext_fields, body, None, None, false, false)
+    }
+
+    /// Verifies BOTH RocketMQ HmacSHA1 signature AND fine-grained Topic/Group `PUB`/`SUB`/`DENY`
+    /// permissions when `acl_enabled` is true.
+    pub fn authorize_acl(
+        &self,
+        ext_fields: &BTreeMap<String, String>,
+        body: &[u8],
+        topic: Option<&str>,
+        group: Option<&str>,
+        need_pub: bool,
+        need_sub: bool,
+    ) -> BrokerResult<()> {
+        if !self.acl_enabled() {
+            return Ok(());
+        }
+        let cred = self.authenticate_acl(ext_fields, body)?;
+        cred.check_permissions(topic, group, need_pub, need_sub)
+    }
+
+    /// Verifies HmacSHA1 signature AND requires `admin == true` when `acl_enabled` is true.
+    pub fn authorize_acl_admin(
+        &self,
+        ext_fields: &BTreeMap<String, String>,
+        body: &[u8],
+    ) -> BrokerResult<()> {
+        if !self.acl_enabled() {
+            return Ok(());
+        }
+        let cred = self.authenticate_acl(ext_fields, body)?;
+        if !cred.admin {
+            return Err(BrokerError::NoPermission(format!(
+                "ACL access_key '{}' requires admin privilege",
+                cred.access_key
+            )));
+        }
+        Ok(())
+    }
+
+    fn authenticate_acl(
+        &self,
+        ext_fields: &BTreeMap<String, String>,
+        body: &[u8],
+    ) -> BrokerResult<AclCredential> {
+        let access_key = ext_fields
+            .get(ACL_ACCESS_KEY)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| BrokerError::AuthFailed("missing AccessKey".into()))?;
+        let signature = ext_fields
+            .get(ACL_SIGNATURE)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| BrokerError::AuthFailed("missing Signature".into()))?;
+        let cred = self
+            .acls
+            .get(access_key)
+            .map(|c| c.value().clone())
+            .ok_or_else(|| BrokerError::AuthFailed(format!("unknown AccessKey '{access_key}'")))?;
+        verify_signature(&cred.secret_key, ext_fields, body, signature)?;
+        Ok(cred)
+    }
+
+    // -------------------------------------------------------------------------
+    // Live Request-Reply Client Push Registry (`PUSH_REPLY_MESSAGE_TO_CLIENT`)
+    // -------------------------------------------------------------------------
+
+    /// Registers a live client outbound channel for immediate `PUSH_REPLY_MESSAGE_TO_CLIENT (326)` delivery.
+    pub fn register_client_push_channel(
+        &self,
+        client_id: String,
+        tx: mpsc::UnboundedSender<MessageExt>,
+    ) -> u64 {
+        let id = self.client_push_seq.fetch_add(1, Ordering::Relaxed);
+        self.client_push_channels
+            .entry(client_id)
+            .or_default()
+            .push((id, tx));
+        id
+    }
+
+    /// Unregisters a client push channel when the client disconnects or unregisters.
+    pub fn unregister_client_push_channel(&self, client_id: &str, listener_id: u64) {
+        let mut should_remove = false;
+        if let Some(mut list) = self.client_push_channels.get_mut(client_id) {
+            list.retain(|(id, _)| *id != listener_id);
+            should_remove = list.is_empty();
+        }
+        if should_remove {
+            self.client_push_channels
+                .remove_if(client_id, |_, v| v.is_empty());
+        }
+    }
+
+    fn dispatch_reply_message(&self, msg: &MessageExt) {
+        let Some(reply_to) = msg
+            .properties
+            .get(PROPERTY_MESSAGE_REPLY_TO_CLIENT)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        if !msg
+            .properties
+            .get(PROPERTY_CORRELATION_ID)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return;
+        }
+        // Never push an outbound request back to its sender; only push reply messages.
+        if msg
+            .properties
+            .get(PROPERTY_MESSAGE_TYPE)
+            .is_some_and(|t| t.eq_ignore_ascii_case(crate::constants::MESSAGE_TYPE_REQUEST))
+        {
+            return;
+        }
+
+        if let Some(mut list) = self.client_push_channels.get_mut(reply_to) {
+            list.retain(|(_, tx)| !tx.is_closed());
+            for (_, tx) in list.iter().rev() {
+                if tx.send(msg.clone()).is_ok() {
+                    return;
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Multi-Raft Cluster Replication & Synchronous Commit Hooks
+    // -------------------------------------------------------------------------
+
+    pub fn set_meta_replication_hook(&self, hook: Option<RocketMetaReplicationHook>) {
+        *self.meta_replication_hook.write() = hook;
+    }
+
+    pub fn set_sync_data_commit_hook(&self, hook: Option<RocketSyncDataCommitHook>) {
+        *self.sync_data_commit_hook.write() = hook;
+    }
+
+    fn emit_meta_replication(&self, cmd: RocketReplicatedCommand) {
+        let hook = self.meta_replication_hook.read().clone();
+        if let Some(h) = hook
+            && let Err(e) = h(cmd)
+        {
+            warn!(error = %e, "RocketMQ metadata replication hook returned error");
+        }
+    }
+
+    /// Applies a replicated Topic/Group/Offset/MessageExt state machine command on follower nodes
+    /// without re-emitting replication hooks.
+    pub async fn apply_replicated_command(&self, cmd: RocketReplicatedCommand) -> Result<()> {
+        match cmd {
+            RocketReplicatedCommand::UpsertTopic(cfg) => self
+                .upsert_topic_inner(cfg, false)
+                .map_err(broker_err_to_common),
+            RocketReplicatedCommand::DeleteTopic { topic } => self
+                .delete_topic_inner(&topic, false)
+                .map(|_| ())
+                .map_err(broker_err_to_common),
+            RocketReplicatedCommand::UpsertGroup(cfg) => self
+                .upsert_subscription_group_inner(cfg, false)
+                .map_err(broker_err_to_common),
+            RocketReplicatedCommand::DeleteGroup { group } => self
+                .delete_subscription_group_inner(&group, false)
+                .map(|_| ())
+                .map_err(broker_err_to_common),
+            RocketReplicatedCommand::UpdateOffset {
+                group,
+                topic,
+                queue_id,
+                offset,
+            } => self
+                .update_consumer_offset_inner(&group, &topic, queue_id, offset, false)
+                .map_err(broker_err_to_common),
+            RocketReplicatedCommand::ReplicateMessage {
+                topic,
+                queue_id,
+                wire_bytes,
+            } => {
+                let (msg, _) = MessageExt::decode(&wire_bytes)?;
+                self.put_direct_message_inner(
+                    &topic,
+                    queue_id,
+                    msg.sys_flag,
+                    msg.flag,
+                    msg.born_timestamp,
+                    Some(msg.store_timestamp),
+                    msg.born_host,
+                    msg.reconsume_times,
+                    msg.prepared_transaction_offset,
+                    msg.body,
+                    msg.properties,
+                    false,
+                )
+                .await
+                .map(|_| ())
+                .map_err(broker_err_to_common)
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Automatic Retention Cleaner (`message_retention_hours`)
+    // -------------------------------------------------------------------------
+
+    /// Runs one retention GC pass deleting sealed `CommitLog` segments older than `max_age`,
+    /// expired `HashIndexLog` segments, and obsolete sealed `ConsumeQueue` segments pointing
+    /// below `commit_log.min_offset()`. Returns total deleted segment files.
+    pub async fn run_retention_gc(&self, max_age: Duration) -> Result<usize> {
+        let cl_deleted = self.commit_log.truncate_older_than(max_age).await?;
+        let max_age_ms = i64::try_from(max_age.as_millis()).unwrap_or(i64::MAX);
+        let cutoff_ms = (now_millis() as i64).saturating_sub(max_age_ms);
+        let idx_deleted = self.hash_index.truncate_older_than(cutoff_ms)?;
+
+        let cl_min_offset = self.commit_log.min_offset() as i64;
+        let mut cq_deleted = 0usize;
+
+        let cqs: Vec<Arc<ConsumeQueueHandle>> = self
+            .consume_queues
+            .iter()
+            .map(|e| Arc::clone(e.value()))
+            .collect();
+        for cq in cqs {
+            let min_idx = cq.log.min_index();
+            let max_idx = cq.log.next_index();
+            if min_idx >= max_idx {
+                continue;
+            }
+            let mut first_valid = min_idx;
+            while first_valid < max_idx {
+                let batch = cq.log.read_batch(first_valid, 256)?;
+                if batch.is_empty() {
+                    break;
+                }
+                let mut hit_live = false;
+                for raw in batch {
+                    let entry = ConsumeQueueEntry::from_bytes(&raw);
+                    if entry.commit_log_offset >= cl_min_offset {
+                        hit_live = true;
+                        break;
+                    }
+                    first_valid += 1;
+                }
+                if hit_live {
+                    break;
+                }
+            }
+            if first_valid > min_idx {
+                cq_deleted += cq.log.truncate_before(first_valid)?;
+            }
+        }
+
+        let total = cl_deleted + idx_deleted + cq_deleted;
+        if total > 0 {
+            info!(
+                cl_deleted,
+                idx_deleted,
+                cq_deleted,
+                commit_log_min_offset = cl_min_offset,
+                "RocketMQ retention GC reclaimed expired segments"
+            );
+        }
+        Ok(total)
+    }
+
+    // -------------------------------------------------------------------------
+    // Topic, SubscriptionGroup, and KV Config management
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_topic(&self, config: TopicConfig) -> BrokerResult<()> {
+        self.upsert_topic_inner(config, true)
+    }
+
+    fn upsert_topic_inner(&self, config: TopicConfig, emit_hook: bool) -> BrokerResult<()> {
+        validate_topic_name(&config.topic_name)?;
+        let key = format!("{KV_PREFIX_TOPIC}{}", config.topic_name);
+        let val = serde_json::to_vec(&config).map_err(|e| BrokerError::Internal(e.to_string()))?;
+        self.meta_kv
+            .put(KvNamespace::RocketMqMeta, key.as_bytes(), &val)?;
+        self.topics.insert(config.topic_name.clone(), config.clone());
+        if emit_hook {
+            self.emit_meta_replication(RocketReplicatedCommand::UpsertTopic(config));
+        }
+        Ok(())
+    }
+
+    pub fn delete_topic(&self, topic: &str) -> BrokerResult<bool> {
+        self.delete_topic_inner(topic, true)
+    }
+
+    fn delete_topic_inner(&self, topic: &str, emit_hook: bool) -> BrokerResult<bool> {
+        if is_system_topic(topic) {
+            return Err(BrokerError::NoPermission(format!(
+                "cannot delete system topic '{topic}'"
+            )));
+        }
+        let key = format!("{KV_PREFIX_TOPIC}{topic}");
+        let existed = self.meta_kv.delete(KvNamespace::RocketMqMeta, key.as_bytes())?;
+        self.topics.remove(topic);
+        if emit_hook {
+            self.emit_meta_replication(RocketReplicatedCommand::DeleteTopic {
+                topic: topic.to_string(),
+            });
+        }
+        Ok(existed)
+    }
+
+    pub fn get_topic(&self, topic: &str) -> Option<TopicConfig> {
+        self.topics.get(topic).map(|v| v.clone())
+    }
+
+    /// Resolves a topic for route/assignment queries, auto-creating from `TBW102` when enabled.
+    /// Lightweight `%LMQ%...` queues resolve to a single-queue view without bloating user topics.
+    pub fn ensure_topic_for_route(&self, topic: &str) -> BrokerResult<TopicConfig> {
+        validate_topic_name(topic)?;
+        if is_lmq(topic) && self.enable_lmq() {
+            return Ok(TopicConfig::new(topic, 1, 1));
+        }
+        self.resolve_or_create_topic(topic, Some(AUTO_CREATE_TOPIC_KEY_TOPIC), None)
+    }
+
+    pub fn all_topics(&self) -> Vec<TopicConfig> {
+        let mut list: Vec<TopicConfig> = self.topics.iter().map(|e| e.value().clone()).collect();
+        list.sort_by(|a, b| a.topic_name.cmp(&b.topic_name));
+        list
+    }
+
+    /// Wipes write permission (`PERM_WRITE`) from all non-system topics (`WIPE_WRITE_PERM_OF_BROKER`).
+    pub fn wipe_write_perm(&self) -> BrokerResult<usize> {
+        let mut count = 0usize;
+        let names: Vec<String> = self.topics.iter().map(|e| e.key().clone()).collect();
+        for name in names {
+            if is_system_topic(&name) {
+                continue;
+            }
+            if let Some(mut entry) = self.topics.get_mut(&name)
+                && (entry.perm & PERM_WRITE) != 0
+            {
+                entry.perm &= !PERM_WRITE;
+                let cfg = entry.clone();
+                drop(entry);
+                self.upsert_topic(cfg)?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn upsert_subscription_group(&self, cfg: SubscriptionGroupConfig) -> BrokerResult<()> {
+        self.upsert_subscription_group_inner(cfg, true)
+    }
+
+    fn upsert_subscription_group_inner(
+        &self,
+        cfg: SubscriptionGroupConfig,
+        emit_hook: bool,
+    ) -> BrokerResult<()> {
+        if cfg.group_name.trim().is_empty() {
+            return Err(BrokerError::InvalidArgument(
+                "subscription group name cannot be empty".into(),
+            ));
+        }
+        let group_name = cfg.group_name.clone();
+        let retry_queues = cfg.retry_queue_nums.max(1);
+        let key = format!("{KV_PREFIX_SUB_GROUP}{group_name}");
+        let raw = serde_json::to_vec(&cfg).map_err(|e| BrokerError::Internal(e.to_string()))?;
+        self.meta_kv
+            .put(KvNamespace::RocketMqMeta, key.as_bytes(), &raw)?;
+        self.sub_groups.insert(group_name.clone(), cfg.clone());
+        if emit_hook {
+            self.emit_meta_replication(RocketReplicatedCommand::UpsertGroup(cfg));
+        }
+
+        // Automatically ensure the group's `%RETRY%` topic exists so consumers can rebalance immediately.
+        let retry_topic = retry_topic(&group_name);
+        if !self.topics.contains_key(&retry_topic) {
+            let _ = self.upsert_topic_inner(
+                TopicConfig::new(retry_topic, retry_queues, retry_queues),
+                emit_hook,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn delete_subscription_group(&self, group: &str) -> BrokerResult<bool> {
+        self.delete_subscription_group_inner(group, true)
+    }
+
+    fn delete_subscription_group_inner(&self, group: &str, emit_hook: bool) -> BrokerResult<bool> {
+        let key = format!("{KV_PREFIX_SUB_GROUP}{group}");
+        let existed = self.meta_kv.delete(KvNamespace::RocketMqMeta, key.as_bytes())?;
+        self.sub_groups.remove(group);
+        if emit_hook {
+            self.emit_meta_replication(RocketReplicatedCommand::DeleteGroup {
+                group: group.to_string(),
+            });
+        }
+        Ok(existed)
+    }
+
+    pub fn get_subscription_group(&self, group: &str) -> Option<SubscriptionGroupConfig> {
+        self.sub_groups.get(group).map(|g| g.clone())
+    }
+
+    pub fn all_subscription_groups(&self) -> Vec<SubscriptionGroupConfig> {
+        let mut list: Vec<SubscriptionGroupConfig> =
+            self.sub_groups.iter().map(|e| e.value().clone()).collect();
+        list.sort_by(|a, b| a.group_name.cmp(&b.group_name));
+        list
+    }
+
+    pub fn ensure_subscription_group(&self, group: &str) -> BrokerResult<SubscriptionGroupConfig> {
+        if let Some(existing) = self.get_subscription_group(group) {
+            return Ok(existing);
+        }
+        if !self.auto_create_sub_group.load(Ordering::Acquire) {
+            return Err(BrokerError::QueryNotFound(format!(
+                "subscription group '{group}' does not exist"
+            )));
+        }
+        let cfg = SubscriptionGroupConfig::default_for_group(group);
+        self.upsert_subscription_group(cfg.clone())?;
+        Ok(cfg)
+    }
+
+    pub fn put_kv_config(&self, namespace: &str, key: &str, value: &str) -> BrokerResult<()> {
+        let full_key = format!("{KV_PREFIX_KV_CONFIG}{namespace}/{key}");
+        self.meta_kv
+            .put(KvNamespace::RocketMqMeta, full_key.as_bytes(), value.as_bytes())?;
+        self.kv_configs
+            .insert((namespace.to_string(), key.to_string()), value.to_string());
+        Ok(())
+    }
+
+    pub fn get_kv_config(&self, namespace: &str, key: &str) -> Option<String> {
+        self.kv_configs
+            .get(&(namespace.to_string(), key.to_string()))
+            .map(|v| v.clone())
+    }
+
+    pub fn delete_kv_config(&self, namespace: &str, key: &str) -> BrokerResult<bool> {
+        let full_key = format!("{KV_PREFIX_KV_CONFIG}{namespace}/{key}");
+        let existed = self
+            .meta_kv
+            .delete(KvNamespace::RocketMqMeta, full_key.as_bytes())?;
+        self.kv_configs
+            .remove(&(namespace.to_string(), key.to_string()));
+        Ok(existed)
+    }
+
+    // -------------------------------------------------------------------------
+    // Core Message Production (Normal, Delay/Timer, Transaction Half, Batch)
+    // -------------------------------------------------------------------------
+
+    /// Publishes a single RocketMQ message, handling topic validation/auto-create,
+    /// 2PC Transaction Prepared routing, 4.x 18-level Delay, and 5.x TimerWheel scheduling.
+    pub async fn put_message(&self, mut req: PutMessageRequest) -> BrokerResult<PutMessageResult> {
+        if self.is_system_busy() {
+            return Err(BrokerError::SystemBusy(
+                "broker backpressure active (disk/memory watermark reached)".into(),
+            ));
+        }
+        validate_topic_name(&req.topic)?;
+
+        let topic_cfg = self.resolve_or_create_topic(
+            &req.topic,
+            req.default_topic.as_deref(),
+            req.default_topic_queue_nums,
+        )?;
+        if (topic_cfg.perm & PERM_WRITE) == 0 {
+            return Err(BrokerError::NoPermission(format!(
+                "topic '{}' does not allow writes",
+                req.topic
+            )));
+        }
+
+        let target_qid = self.pick_write_queue_id(&topic_cfg, req.queue_id);
+
+        // Ensure UNIQ_KEY exists for idempotency & key lookups.
+        if !req
+            .properties
+            .contains_key(PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX)
+        {
+            let uniq = Uuid::new_v4().simple().to_string().to_uppercase();
+            req.properties
+                .insert(PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX.to_string(), uniq);
+        }
+
+        // 1. Check 2PC Transaction Prepared (Half) flag.
+        let is_tx_prepared = (req.sys_flag & SYS_FLAG_TRANSACTION_TYPE_MASK)
+            == SYS_FLAG_TRANSACTION_PREPARED_TYPE
+            || req
+                .properties
+                .get(PROPERTY_TRANSACTION_PREPARED)
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+
+        if is_tx_prepared {
+            return self.put_transaction_half_message(req, target_qid).await;
+        }
+
+        // 2. Check 4.x fixed delay level or 5.x arbitrary millisecond timer delivery.
+        if let Some((deliver_ms, schedule_topic, schedule_qid)) =
+            self.extract_delay_schedule(&req.properties)
+        {
+            return self
+                .put_delayed_message(req, target_qid, deliver_ms, schedule_topic, schedule_qid)
+                .await;
+        }
+
+        // 3. Direct append to target topic & queue.
+        self.put_direct_message(
+            &req.topic,
+            target_qid,
+            req.sys_flag,
+            req.flag,
+            req.born_timestamp,
+            req.born_host,
+            req.reconsume_times,
+            0,
+            req.body,
+            req.properties,
+        )
+        .await
+    }
+
+    /// Publishes a batch of messages (`SEND_BATCH_MESSAGE`) to the same topic and queue.
+    pub async fn put_batch_messages(
+        &self,
+        req: PutBatchRequest,
+    ) -> BrokerResult<Vec<PutMessageResult>> {
+        if self.is_system_busy() {
+            return Err(BrokerError::SystemBusy(
+                "broker backpressure active".into(),
+            ));
+        }
+        if req.items.is_empty() {
+            return Err(BrokerError::InvalidArgument(
+                "batch message payload contains zero messages".into(),
+            ));
+        }
+        validate_topic_name(&req.topic)?;
+        let topic_cfg = self.resolve_or_create_topic(
+            &req.topic,
+            req.default_topic.as_deref(),
+            req.default_topic_queue_nums,
+        )?;
+        if (topic_cfg.perm & PERM_WRITE) == 0 {
+            return Err(BrokerError::NoPermission(format!(
+                "topic '{}' does not allow writes",
+                req.topic
+            )));
+        }
+        let target_qid = self.pick_write_queue_id(&topic_cfg, req.queue_id);
+
+        let mut results = Vec::with_capacity(req.items.len());
+        for mut item in req.items {
+            if !item
+                .properties
+                .contains_key(PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX)
+            {
+                item.properties.insert(
+                    PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX.to_string(),
+                    Uuid::new_v4().simple().to_string().to_uppercase(),
+                );
+            }
+            if !req.producer_group.is_empty()
+                && !item.properties.contains_key(PROPERTY_PRODUCER_GROUP)
+            {
+                item.properties.insert(
+                    PROPERTY_PRODUCER_GROUP.to_string(),
+                    req.producer_group.clone(),
+                );
+            }
+            let res = self
+                .put_direct_message(
+                    &req.topic,
+                    target_qid,
+                    req.sys_flag,
+                    item.flag,
+                    req.born_timestamp,
+                    req.born_host,
+                    0,
+                    0,
+                    item.body,
+                    item.properties,
+                )
+                .await?;
+            results.push(res);
+        }
+        Ok(results)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn put_direct_message(
+        &self,
+        topic: &str,
+        queue_id: i32,
+        sys_flag: i32,
+        flag: i32,
+        born_timestamp: i64,
+        born_host: SocketAddr,
+        reconsume_times: i32,
+        prepared_transaction_offset: i64,
+        body: Bytes,
+        properties: BTreeMap<String, String>,
+    ) -> BrokerResult<PutMessageResult> {
+        self.put_direct_message_inner(
+            topic,
+            queue_id,
+            sys_flag,
+            flag,
+            born_timestamp,
+            None,
+            born_host,
+            reconsume_times,
+            prepared_transaction_offset,
+            body,
+            properties,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn put_direct_message_inner(
+        &self,
+        topic: &str,
+        queue_id: i32,
+        sys_flag: i32,
+        flag: i32,
+        born_timestamp: i64,
+        store_timestamp_override: Option<i64>,
+        born_host: SocketAddr,
+        reconsume_times: i32,
+        prepared_transaction_offset: i64,
+        body: Bytes,
+        properties: BTreeMap<String, String>,
+        emit_sync_hook: bool,
+    ) -> BrokerResult<PutMessageResult> {
+        let cq = self.get_or_open_consume_queue(topic, queue_id)?;
+        let _guard = cq.write_lock.lock().await;
+
+        let queue_offset = cq.log.next_index() as i64;
+        let store_timestamp = store_timestamp_override.unwrap_or_else(|| now_millis() as i64);
+        let born_ts = if born_timestamp > 0 {
+            born_timestamp
+        } else {
+            store_timestamp
+        };
+        let body_crc = crc32(&body) as i32;
+
+        let mut msg = MessageExt {
+            topic: topic.to_string(),
+            queue_id,
+            flag,
+            queue_offset,
+            physical_offset: 0,
+            sys_flag,
+            born_timestamp: born_ts,
+            born_host,
+            store_timestamp,
+            store_host: self.store_host,
+            reconsume_times,
+            prepared_transaction_offset,
+            body,
+            body_crc,
+            properties,
+        };
+        let tags_code = msg.tags_code();
+        let encoded = msg.encode()?;
+        let msg_wire_size = encoded.len() as i32;
+
+        if emit_sync_hook {
+            let sync_hook = self.sync_data_commit_hook.read().clone();
+            if let Some(hook) = sync_hook {
+                let cmd = RocketReplicatedCommand::ReplicateMessage {
+                    topic: topic.to_string(),
+                    queue_id,
+                    wire_bytes: encoded.to_vec(),
+                };
+                hook(cmd).await?;
+            }
+        }
+
+        let loc = self.commit_log.append(encoded).await?;
+        let physical_offset = loc.offset as i64;
+        msg.physical_offset = physical_offset;
+
+        let cq_entry = ConsumeQueueEntry {
+            commit_log_offset: physical_offset,
+            size: msg_wire_size,
+            tags_code,
+        };
+        let assigned_index = cq.log.append(&cq_entry.to_bytes())?;
+        debug_assert_eq!(assigned_index as i64, queue_offset);
+        cq.last_update_ms
+            .store(store_timestamp as u64, Ordering::Release);
+
+        // Index UNIQ_KEY and space-separated KEYS into segmented HashIndexLog.
+        self.index_message_keys(topic, &msg.properties, physical_offset, store_timestamp)?;
+
+        drop(_guard);
+
+        // Lightweight Message Queue (LMQ) multi-dispatch: single CommitLog append -> multiple %LMQ% queue 0 entries.
+        if self.enable_lmq()
+            && let Some(raw_targets) = msg.properties.get(PROPERTY_INNER_MULTI_DISPATCH)
+        {
+            self.dispatch_lmq_entries(topic, raw_targets, cq_entry, store_timestamp as u64)
+                .await?;
+        }
+
+        self.msg_put_total.fetch_add(1, Ordering::Relaxed);
+        cq.notify.notify_waiters();
+
+        // Request-Reply push-back: immediately push reply message to waiting client socket if registered.
+        self.dispatch_reply_message(&msg);
+
+        let offset_msg_id = msg.offset_msg_id();
+        let msg_id = msg.msg_id();
+        Ok(PutMessageResult {
+            msg_id,
+            offset_msg_id,
+            queue_id,
+            queue_offset,
+            commit_log_offset: physical_offset,
+            transaction_id: None,
+        })
+    }
+
+    async fn dispatch_lmq_entries(
+        &self,
+        primary_topic: &str,
+        raw_targets: &str,
+        cq_entry: ConsumeQueueEntry,
+        store_timestamp_ms: u64,
+    ) -> BrokerResult<()> {
+        let mut seen = HashSet::new();
+        for token in raw_targets.split(',') {
+            let lmq_name = token.trim();
+            if !is_lmq(lmq_name) || lmq_name == primary_topic || !seen.insert(lmq_name) {
+                continue;
+            }
+            if validate_topic_name(lmq_name).is_err() {
+                continue;
+            }
+            let lmq_cq = self.get_or_open_consume_queue(lmq_name, 0)?;
+            let _lmq_guard = lmq_cq.write_lock.lock().await;
+            lmq_cq.log.append(&cq_entry.to_bytes())?;
+            lmq_cq
+                .last_update_ms
+                .store(store_timestamp_ms, Ordering::Release);
+            drop(_lmq_guard);
+            lmq_cq.notify.notify_waiters();
+        }
+        Ok(())
+    }
+
+    async fn put_delayed_message(
+        &self,
+        mut req: PutMessageRequest,
+        real_queue_id: i32,
+        deliver_ms: u64,
+        schedule_topic: &str,
+        schedule_qid: i32,
+    ) -> BrokerResult<PutMessageResult> {
+        let now = now_millis();
+        req.properties
+            .insert(PROPERTY_REAL_TOPIC.to_string(), req.topic.clone());
+        req.properties
+            .insert(PROPERTY_REAL_QUEUE_ID.to_string(), real_queue_id.to_string());
+        req.properties
+            .insert(PROPERTY_TIMER_ENQUEUE_MS.to_string(), now.to_string());
+
+        let mut res = self
+            .put_direct_message(
+                schedule_topic,
+                schedule_qid,
+                req.sys_flag,
+                req.flag,
+                req.born_timestamp,
+                req.born_host,
+                req.reconsume_times,
+                0,
+                req.body,
+                req.properties,
+            )
+            .await?;
+
+        let seq = self.delay_seq.fetch_add(1, Ordering::Relaxed);
+        let kv_key = format!("{KV_PREFIX_DELAY}{deliver_ms:020}/{seq:020}");
+        let task = DelayedTask {
+            deliver_ms,
+            seq,
+            commit_log_offset: res.commit_log_offset,
+            real_topic: req.topic,
+            real_queue_id,
+        };
+        let raw = serde_json::to_vec(&task).map_err(|e| BrokerError::Internal(e.to_string()))?;
+        self.meta_kv
+            .put(KvNamespace::RocketMqMeta, kv_key.as_bytes(), &raw)?;
+
+        {
+            let mut heap = self.delay_heap.lock();
+            heap.push(Reverse((deliver_ms, seq, kv_key)));
+        }
+        self.delay_notify.notify_one();
+
+        // Report target queue_id back to producer (consistent with RocketMQ schedule response).
+        res.queue_id = real_queue_id;
+        Ok(res)
+    }
+
+    async fn put_transaction_half_message(
+        &self,
+        mut req: PutMessageRequest,
+        real_queue_id: i32,
+    ) -> BrokerResult<PutMessageResult> {
+        let tx_id = req
+            .properties
+            .get(PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX)
+            .cloned()
+            .unwrap_or_else(|| Uuid::new_v4().simple().to_string().to_uppercase());
+        req.properties
+            .insert(PROPERTY_REAL_TOPIC.to_string(), req.topic.clone());
+        req.properties
+            .insert(PROPERTY_REAL_QUEUE_ID.to_string(), real_queue_id.to_string());
+        req.properties
+            .insert(PROPERTY_PRODUCER_GROUP.to_string(), req.producer_group.clone());
+        req.properties
+            .insert(PROPERTY_TRANSACTION_ID.to_string(), tx_id.clone());
+
+        let immunity_ms = req
+            .properties
+            .get(PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS)
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|s| s.saturating_mul(1000))
+            .unwrap_or_else(|| self.tx_timeout_ms.load(Ordering::Acquire));
+
+        let mut res = self
+            .put_direct_message(
+                RMQ_SYS_TRANS_HALF_TOPIC,
+                0,
+                req.sys_flag | SYS_FLAG_TRANSACTION_PREPARED_TYPE,
+                req.flag,
+                req.born_timestamp,
+                req.born_host,
+                req.reconsume_times,
+                0,
+                req.body,
+                req.properties,
+            )
+            .await?;
+
+        let now = now_millis();
+        let entry = HalfTxEntry {
+            commit_log_offset: res.commit_log_offset,
+            tran_state_table_offset: res.queue_offset,
+            producer_group: req.producer_group,
+            real_topic: req.topic,
+            real_queue_id,
+            msg_id: res.msg_id.clone(),
+            offset_msg_id: res.offset_msg_id.clone(),
+            transaction_id: tx_id.clone(),
+            born_ms: now,
+            next_check_ms: now.saturating_add(immunity_ms),
+            check_times: 0,
+        };
+        let kv_key = format!("{KV_PREFIX_TX_HALF}{:020}", entry.commit_log_offset);
+        let raw = serde_json::to_vec(&entry).map_err(|e| BrokerError::Internal(e.to_string()))?;
+        self.meta_kv
+            .put(KvNamespace::RocketMqMeta, kv_key.as_bytes(), &raw)?;
+        self.half_txs.insert(entry.commit_log_offset, entry);
+
+        res.transaction_id = Some(tx_id);
+        Ok(res)
+    }
+
+    // -------------------------------------------------------------------------
+    // Core PullMessage with real async Long Polling + Tag & SQL92 Filtering
+    // -------------------------------------------------------------------------
+
+    /// Pulls up to `req.max_msg_nums` messages from `(topic, queue_id)` starting at `queue_offset`,
+    /// applying Tag or SQL92 filtering and holding asynchronously via `Notify` if no new messages
+    /// are available yet.
+    pub async fn pull_message(&self, req: PullMessageRequest) -> BrokerResult<PullMessageResult> {
+        validate_topic_name(&req.topic)?;
+
+        if (req.sys_flag & PULL_SYS_FLAG_COMMIT_OFFSET) != 0 && req.commit_offset >= 0 {
+            let _ = self.update_consumer_offset(
+                &req.consumer_group,
+                &req.topic,
+                req.queue_id,
+                req.commit_offset,
+            );
+        }
+
+        // Pre-compile SQL92 filter fail-fast before waiting.
+        let compiled_filter = CompiledFilter::compile(&req.filter)?;
+
+        let suspend_enabled = (req.sys_flag & PULL_SYS_FLAG_SUSPEND) != 0 && req.suspend_timeout_ms > 0;
+        let deadline = if suspend_enabled {
+            Some(tokio::time::Instant::now() + Duration::from_millis(req.suspend_timeout_ms))
+        } else {
+            None
+        };
+
+        let notifier = self.get_or_create_notifier(&req.topic, req.queue_id);
+
+        loop {
+            // Register notification BEFORE checking queue state to eliminate lost wakeups.
+            let notified = notifier.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let attempt = self.try_pull_once(&req, &compiled_filter)?;
+            match attempt.status {
+                PullStatus::Found | PullStatus::NoMatchedMsg | PullStatus::OffsetIllegal => {
+                    return Ok(attempt);
+                }
+                PullStatus::NoNewMsg => {
+                    let Some(dl) = deadline else {
+                        return Ok(attempt);
+                    };
+                    let now = tokio::time::Instant::now();
+                    if now >= dl {
+                        return Ok(attempt);
+                    }
+                    let mut shutdown_rx = self.shutdown_tx.subscribe();
+                    tokio::select! {
+                        () = notified => {
+                            // New message arrived; immediately re-read!
+                            continue;
+                        }
+                        () = tokio::time::sleep_until(dl) => {
+                            return self.try_pull_once(&req, &compiled_filter);
+                        }
+                        _ = shutdown_rx.changed() => {
+                            return Ok(attempt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn try_pull_once(
+        &self,
+        req: &PullMessageRequest,
+        filter: &CompiledFilter,
+    ) -> BrokerResult<PullMessageResult> {
+        let Some(cq) = self.get_existing_consume_queue(&req.topic, req.queue_id) else {
+            // Topic exists but queue has no messages yet (or topic auto-creates lazily).
+            return Ok(PullMessageResult {
+                status: PullStatus::NoNewMsg,
+                next_begin_offset: req.queue_offset.max(0),
+                min_offset: 0,
+                max_offset: 0,
+                messages: Vec::new(),
+            });
+        };
+
+        let min_offset = cq.log.min_index() as i64;
+        let max_offset = cq.log.next_index() as i64;
+
+        if req.queue_offset < min_offset {
+            return Ok(PullMessageResult {
+                status: PullStatus::OffsetIllegal,
+                next_begin_offset: min_offset,
+                min_offset,
+                max_offset,
+                messages: Vec::new(),
+            });
+        }
+        if req.queue_offset > max_offset {
+            return Ok(PullMessageResult {
+                status: PullStatus::OffsetIllegal,
+                next_begin_offset: max_offset,
+                min_offset,
+                max_offset,
+                messages: Vec::new(),
+            });
+        }
+        if req.queue_offset == max_offset {
+            return Ok(PullMessageResult {
+                status: PullStatus::NoNewMsg,
+                next_begin_offset: max_offset,
+                min_offset,
+                max_offset,
+                messages: Vec::new(),
+            });
+        }
+
+        let max_nums = req.max_msg_nums.clamp(1, 1024) as usize;
+        // Scan up to a bounded window so filtered-out messages still advance next_begin_offset cleanly.
+        let scan_limit = (max_nums * 8).min(2048);
+        let raw_entries = cq.log.read_batch(req.queue_offset as u64, scan_limit)?;
+        let mut messages = Vec::with_capacity(max_nums);
+        let mut cursor = req.queue_offset;
+
+        for raw in raw_entries {
+            let entry = ConsumeQueueEntry::from_bytes(&raw);
+            let current_q_offset = cursor;
+            cursor += 1;
+
+            // Fast-path tag hash pre-check when filter is a single non-wildcard tag.
+            if !filter.fast_tag_hash_might_match(entry.tags_code) {
+                continue;
+            }
+
+            let msg = match self.read_message_at(entry.commit_log_offset, Some(current_q_offset)) {
+                Ok(m) => m,
+                Err(e) => {
+                    warn!(
+                        topic = %req.topic,
+                        queue_id = req.queue_id,
+                        offset = entry.commit_log_offset,
+                        error = %e,
+                        "skipping unreadable commitlog entry during pull"
+                    );
+                    continue;
+                }
+            };
+
+            if filter.matches(&msg) {
+                messages.push(msg);
+                if messages.len() >= max_nums {
+                    break;
+                }
+            }
+        }
+
+        if messages.is_empty() {
+            Ok(PullMessageResult {
+                status: PullStatus::NoMatchedMsg,
+                next_begin_offset: cursor,
+                min_offset,
+                max_offset,
+                messages,
+            })
+        } else {
+            self.msg_get_total
+                .fetch_add(messages.len() as u64, Ordering::Relaxed);
+            Ok(PullMessageResult {
+                status: PullStatus::Found,
+                next_begin_offset: cursor,
+                min_offset,
+                max_offset,
+                messages,
+            })
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5.x Stateless Pop / Ack / ChangeInvisibleDuration / ForwardToDLQ
+    // -------------------------------------------------------------------------
+
+    /// Stateless 5.x Pop consumption: atomically advances pop offset, assigns an opaque receipt
+    /// handle with invisible timeout, persists a `PopCheckPoint` for the Revive worker, and
+    /// supports async long polling.
+    pub async fn pop_message(&self, req: PopMessageRequest) -> BrokerResult<PopMessageResult> {
+        validate_topic_name(&req.topic)?;
+        let _ = self.ensure_subscription_group(&req.consumer_group);
+
+        let compiled_filter = CompiledFilter::compile(&req.filter)?;
+        let invisible_ms = req.invisible_time_ms.clamp(100, 43_200_000);
+        let deadline = if req.poll_time_ms > 0 {
+            Some(tokio::time::Instant::now() + Duration::from_millis(req.poll_time_ms))
+        } else {
+            None
+        };
+
+        let retry_t = retry_topic(&req.consumer_group);
+        let retry_notifier = self.get_or_create_notifier(&retry_t, 0);
+
+        loop {
+            let topic_cfg = self.get_topic(&req.topic);
+            let read_q_nums = topic_cfg.as_ref().map_or(1, |t| t.read_queue_nums.max(1));
+            let watch_qid = if req.queue_id >= 0 { req.queue_id } else { 0 };
+            let primary_notifier = self.get_or_create_notifier(&req.topic, watch_qid);
+
+            let n_primary = primary_notifier.notified();
+            let n_retry = retry_notifier.notified();
+            tokio::pin!(n_primary);
+            tokio::pin!(n_retry);
+            n_primary.as_mut().enable();
+            n_retry.as_mut().enable();
+
+            let result = self
+                .try_pop_once(&req, &compiled_filter, read_q_nums, invisible_ms)
+                .await?;
+            if !result.items.is_empty() {
+                return Ok(result);
+            }
+
+            let Some(dl) = deadline else {
+                return Ok(result);
+            };
+            let now = tokio::time::Instant::now();
+            if now >= dl {
+                return Ok(result);
+            }
+
+            // When queue_id == -1 across multiple queues, poll on short interval alongside
+            // primary/retry notify so arrivals on any queue wake quickly.
+            let step_deadline = if req.queue_id < 0 && read_q_nums > 1 {
+                dl.min(now + Duration::from_millis(25))
+            } else {
+                dl
+            };
+            let mut shutdown_rx = self.shutdown_tx.subscribe();
+            tokio::select! {
+                () = n_primary => continue,
+                () = n_retry => continue,
+                () = tokio::time::sleep_until(step_deadline) => {
+                    if tokio::time::Instant::now() >= dl {
+                        return self.try_pop_once(&req, &compiled_filter, read_q_nums, invisible_ms).await;
+                    }
+                    continue;
+                }
+                _ = shutdown_rx.changed() => return Ok(result),
+            }
+        }
+    }
+
+    async fn try_pop_once(
+        &self,
+        req: &PopMessageRequest,
+        filter: &CompiledFilter,
+        read_q_nums: u32,
+        invisible_ms: u64,
+    ) -> BrokerResult<PopMessageResult> {
+        let lock_key = (req.consumer_group.clone(), req.topic.clone());
+        let group_lock = self
+            .pop_locks
+            .entry(lock_key)
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone();
+        let _guard = group_lock.lock().await;
+
+        let max_nums = req.max_msg_nums.clamp(1, 256) as usize;
+        let pop_time_ms = now_millis();
+        let mut items = Vec::new();
+        let mut total_rest: i64 = 0;
+
+        // 1. Check %RETRY%{group} first for revived messages belonging to req.topic.
+        let retry_t = retry_topic(&req.consumer_group);
+        if self.get_existing_consume_queue(&retry_t, 0).is_some() {
+            let (mut retry_items, rest) = self.pop_from_single_queue(
+                &req.consumer_group,
+                &req.topic,
+                &retry_t,
+                0,
+                max_nums - items.len(),
+                invisible_ms,
+                pop_time_ms,
+                filter,
+                true,
+                req.order,
+            )?;
+            items.append(&mut retry_items);
+            total_rest += rest;
+        }
+
+        // 2. Pop from target topic queue(s).
+        let candidate_queues: Vec<i32> = if req.queue_id >= 0 {
+            vec![req.queue_id]
+        } else {
+            let start = (self.pop_rr_counter.fetch_add(1, Ordering::Relaxed) as usize)
+                % (read_q_nums as usize);
+            (0..read_q_nums as usize)
+                .map(|i| ((start + i) % (read_q_nums as usize)) as i32)
+                .collect()
+        };
+
+        for qid in candidate_queues {
+            if items.len() >= max_nums {
+                if let Some(cq) = self.get_existing_consume_queue(&req.topic, qid) {
+                    let cur = self.current_pop_offset(&req.consumer_group, &req.topic, qid, &cq);
+                    total_rest += (cq.log.next_index() as i64 - cur).max(0);
+                }
+                continue;
+            }
+            let (mut q_items, rest) = self.pop_from_single_queue(
+                &req.consumer_group,
+                &req.topic,
+                &req.topic,
+                qid,
+                max_nums - items.len(),
+                invisible_ms,
+                pop_time_ms,
+                filter,
+                false,
+                req.order,
+            )?;
+            items.append(&mut q_items);
+            total_rest += rest;
+        }
+
+        if !items.is_empty() {
+            self.msg_get_total
+                .fetch_add(items.len() as u64, Ordering::Relaxed);
+        }
+
+        Ok(PopMessageResult {
+            items,
+            rest_num: total_rest,
+            pop_time_ms,
+            invisible_time_ms: invisible_ms,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pop_from_single_queue(
+        &self,
+        group: &str,
+        logical_topic: &str,
+        source_topic: &str,
+        queue_id: i32,
+        limit: usize,
+        invisible_ms: u64,
+        pop_time_ms: u64,
+        filter: &CompiledFilter,
+        is_retry_queue: bool,
+        order: bool,
+    ) -> BrokerResult<(Vec<PopMessageItem>, i64)> {
+        if limit == 0 {
+            return Ok((Vec::new(), 0));
+        }
+        let Some(cq) = self.get_existing_consume_queue(source_topic, queue_id) else {
+            return Ok((Vec::new(), 0));
+        };
+        let min_offset = cq.log.min_index() as i64;
+        let max_offset = cq.log.next_index() as i64;
+        let initial_cursor = self
+            .current_pop_offset(group, source_topic, queue_id, &cq)
+            .max(min_offset);
+        let mut cursor = initial_cursor;
+        if cursor >= max_offset {
+            return Ok((Vec::new(), 0));
+        }
+
+        let scan_count = ((max_offset - cursor) as usize).min(limit * 8);
+        let raw_entries = cq.log.read_batch(cursor as u64, scan_count)?;
+        let mut items = Vec::new();
+        let mut batch_ops = Vec::new();
+        let mut new_checkpoints = Vec::new();
+        let mut acquired_fifo_locks: Vec<(String, String)> = Vec::new();
+
+        for raw in raw_entries {
+            let entry = ConsumeQueueEntry::from_bytes(&raw);
+            let q_offset = cursor;
+
+            let mut msg = match self.read_message_at(entry.commit_log_offset, Some(q_offset)) {
+                Ok(m) => m,
+                Err(_) => {
+                    cursor += 1;
+                    continue;
+                }
+            };
+
+            if is_retry_queue {
+                // Only pop retry messages belonging to the requested logical topic.
+                if msg
+                    .properties
+                    .get(PROPERTY_RETRY_TOPIC)
+                    .map(String::as_str)
+                    != Some(logical_topic)
+                {
+                    cursor += 1;
+                    continue;
+                }
+                msg.topic = logical_topic.to_string();
+            }
+
+            if !filter.matches(&msg) {
+                cursor += 1;
+                continue;
+            }
+
+            // Enforce strict single-in-flight FIFO ordering per (group, topic, message_group)
+            // when the message carries SHARDING_KEY (MessageGroup) or `order == true`.
+            let origin_qid = if is_retry_queue {
+                msg.properties
+                    .get(PROPERTY_REAL_QUEUE_ID)
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .unwrap_or(queue_id)
+            } else {
+                queue_id
+            };
+            let fifo_group = msg
+                .properties
+                .get(PROPERTY_SHARDING_KEY)
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .or_else(|| order.then(|| format!("__queue_{origin_qid}")));
+
+            if let Some(ref mg) = fifo_group {
+                let lock_key = (group.to_string(), logical_topic.to_string(), mg.clone());
+                let already_locked = self.pop_fifo_locks.contains_key(&lock_key)
+                    || acquired_fifo_locks.iter().any(|(m, _)| m == mg);
+                if already_locked {
+                    // Stop before advancing cursor so this message stays pending until
+                    // the in-flight predecessor is acked or revived.
+                    break;
+                }
+            }
+
+            cursor += 1;
+
+            let nonce = Uuid::new_v4().simple().to_string();
+            let receipt_handle = format!(
+                "{pop_time_ms} {invisible_ms} 0 {} {queue_id} {q_offset} {nonce}",
+                self.broker_name
+            );
+            msg.properties
+                .insert(PROPERTY_POP_CK.to_string(), receipt_handle.clone());
+
+            if let Some(ref mg) = fifo_group {
+                acquired_fifo_locks.push((mg.clone(), receipt_handle.clone()));
+            }
+
+            let ck = PopCheckPoint {
+                receipt_handle: receipt_handle.clone(),
+                group: group.to_string(),
+                topic: logical_topic.to_string(),
+                source_topic: source_topic.to_string(),
+                queue_id,
+                queue_offset: q_offset,
+                commit_log_offset: entry.commit_log_offset,
+                pop_time_ms,
+                invisible_time_ms: invisible_ms,
+                expire_at_ms: pop_time_ms.saturating_add(invisible_ms),
+                reconsume_times: msg.reconsume_times,
+                msg_id: msg.msg_id(),
+                message_group: fifo_group,
+                origin_queue_id: Some(origin_qid),
+            };
+            let ck_key = format!("{KV_PREFIX_POP_CK}{receipt_handle}");
+            let ck_val = serde_json::to_vec(&ck).map_err(|e| BrokerError::Internal(e.to_string()))?;
+            batch_ops.push(KvBatchOp::Put {
+                namespace: KvNamespace::RocketMqMeta,
+                key: ck_key.into_bytes(),
+                value: ck_val,
+            });
+            new_checkpoints.push(ck);
+
+            items.push(PopMessageItem {
+                message: msg,
+                receipt_handle,
+                pop_time_ms,
+                invisible_time_ms: invisible_ms,
+            });
+
+            if items.len() >= limit {
+                break;
+            }
+        }
+
+        if cursor != initial_cursor || !batch_ops.is_empty() {
+            // Persist updated pop cursor + checkpoints atomically in redb.
+            let pop_off_key = format!("{KV_PREFIX_POP_OFFSET}{group}/{source_topic}/{queue_id}");
+            batch_ops.push(KvBatchOp::Put {
+                namespace: KvNamespace::RocketMqMeta,
+                key: pop_off_key.into_bytes(),
+                value: cursor.to_be_bytes().to_vec(),
+            });
+            self.meta_kv.write_batch(&batch_ops)?;
+
+            self.pop_offsets
+                .insert((group.to_string(), source_topic.to_string(), queue_id), cursor);
+            for (mg, handle) in acquired_fifo_locks {
+                self.pop_fifo_locks.insert(
+                    (group.to_string(), logical_topic.to_string(), mg),
+                    handle,
+                );
+            }
+            for ck in new_checkpoints {
+                self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
+            }
+        }
+
+        let rest = (max_offset - cursor).max(0);
+        Ok((items, rest))
+    }
+
+    fn release_fifo_lock(&self, ck: &PopCheckPoint) {
+        if let Some(ref mg) = ck.message_group {
+            let lock_key = (ck.group.clone(), ck.topic.clone(), mg.clone());
+            self.pop_fifo_locks
+                .remove_if(&lock_key, |_, held| held == &ck.receipt_handle);
+            let origin_qid = ck.origin_queue_id.unwrap_or(ck.queue_id);
+            self.notify_queue(&ck.topic, origin_qid);
+            if origin_qid != 0 {
+                self.notify_queue(&ck.topic, 0);
+            }
+            if ck.source_topic != ck.topic {
+                self.notify_queue(&ck.source_topic, ck.queue_id);
+            }
+        }
+    }
+
+    fn notify_queue(&self, topic: &str, queue_id: i32) {
+        if let Some(notifier) = self.queue_notifiers.get(&(topic.to_string(), queue_id)) {
+            notifier.notify_waiters();
+        }
+    }
+
+    fn current_pop_offset(
+        &self,
+        group: &str,
+        source_topic: &str,
+        queue_id: i32,
+        cq: &ConsumeQueueHandle,
+    ) -> i64 {
+        if let Some(off) = self
+            .pop_offsets
+            .get(&(group.to_string(), source_topic.to_string(), queue_id))
+        {
+            return *off;
+        }
+        if let Some(off) = self.query_consumer_offset(group, source_topic, queue_id) {
+            return off;
+        }
+        cq.log.min_index() as i64
+    }
+
+    /// Acknowledges a popped message by receipt handle, removing it from Revive tracking
+    /// and releasing any strict FIFO `MessageGroup` lock.
+    pub fn ack_message(
+        &self,
+        group: &str,
+        topic: &str,
+        receipt_handle: &str,
+    ) -> BrokerResult<()> {
+        let Some((_, ck)) = self.pop_checkpoints.remove(receipt_handle) else {
+            return Err(BrokerError::InvalidReceiptHandle(format!(
+                "receipt handle not found or already expired/acked: '{receipt_handle}'"
+            )));
+        };
+        if !group.is_empty() && ck.group != group {
+            self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
+            return Err(BrokerError::InvalidReceiptHandle(
+                "receipt handle group mismatch".into(),
+            ));
+        }
+        if !topic.is_empty() && ck.topic != topic && ck.source_topic != topic {
+            self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
+            return Err(BrokerError::InvalidReceiptHandle(
+                "receipt handle topic mismatch".into(),
+            ));
+        }
+
+        let ck_key = format!("{KV_PREFIX_POP_CK}{receipt_handle}");
+        self.meta_kv
+            .delete(KvNamespace::RocketMqMeta, ck_key.as_bytes())?;
+
+        self.release_fifo_lock(&ck);
+
+        // Advance committed consumer offset watermark if no older checkpoint remains in flight.
+        let has_older_inflight = self.pop_checkpoints.iter().any(|e| {
+            let v = e.value();
+            v.group == ck.group
+                && v.source_topic == ck.source_topic
+                && v.queue_id == ck.queue_id
+                && v.queue_offset < ck.queue_offset
+        });
+        if !has_older_inflight {
+            let next = ck.queue_offset + 1;
+            let cur = self
+                .query_consumer_offset(&ck.group, &ck.source_topic, ck.queue_id)
+                .unwrap_or(0);
+            if next > cur {
+                let _ = self.update_consumer_offset(&ck.group, &ck.source_topic, ck.queue_id, next);
+            }
+        }
+        Ok(())
+    }
+
+    /// Extends or shortens a popped message's invisible duration and returns a rotated receipt handle.
+    pub fn change_invisible_duration(
+        &self,
+        group: &str,
+        topic: &str,
+        receipt_handle: &str,
+        new_invisible_ms: u64,
+    ) -> BrokerResult<String> {
+        let Some((_, mut ck)) = self.pop_checkpoints.remove(receipt_handle) else {
+            return Err(BrokerError::InvalidReceiptHandle(format!(
+                "receipt handle not found or expired: '{receipt_handle}'"
+            )));
+        };
+        if (!group.is_empty() && ck.group != group)
+            || (!topic.is_empty() && ck.topic != topic && ck.source_topic != topic)
+        {
+            self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
+            return Err(BrokerError::InvalidReceiptHandle(
+                "receipt handle group/topic mismatch".into(),
+            ));
+        }
+
+        let now = now_millis();
+        let bounded = new_invisible_ms.clamp(50, 43_200_000);
+        let new_nonce = Uuid::new_v4().simple().to_string();
+        let new_handle = format!(
+            "{now} {bounded} 0 {} {} {} {new_nonce}",
+            self.broker_name, ck.queue_id, ck.queue_offset
+        );
+        let old_key = format!("{KV_PREFIX_POP_CK}{receipt_handle}");
+        let new_key = format!("{KV_PREFIX_POP_CK}{new_handle}");
+
+        ck.receipt_handle = new_handle.clone();
+        ck.pop_time_ms = now;
+        ck.invisible_time_ms = bounded;
+        ck.expire_at_ms = now.saturating_add(bounded);
+
+        let raw = serde_json::to_vec(&ck).map_err(|e| BrokerError::Internal(e.to_string()))?;
+        self.meta_kv.write_batch(&[
+            KvBatchOp::Delete {
+                namespace: KvNamespace::RocketMqMeta,
+                key: old_key.into_bytes(),
+            },
+            KvBatchOp::Put {
+                namespace: KvNamespace::RocketMqMeta,
+                key: new_key.into_bytes(),
+                value: raw,
+            },
+        ])?;
+        if let Some(ref mg) = ck.message_group {
+            self.pop_fifo_locks.insert(
+                (ck.group.clone(), ck.topic.clone(), mg.clone()),
+                new_handle.clone(),
+            );
+        }
+        self.pop_checkpoints.insert(new_handle.clone(), ck);
+        Ok(new_handle)
+    }
+
+    /// Directly forwards an in-flight popped message to `%DLQ%{group}` (`ForwardMessageToDeadLetterQueue`).
+    pub async fn forward_to_dlq(
+        &self,
+        group: &str,
+        topic: &str,
+        receipt_handle: &str,
+    ) -> BrokerResult<PutMessageResult> {
+        let Some((_, ck)) = self.pop_checkpoints.remove(receipt_handle) else {
+            return Err(BrokerError::InvalidReceiptHandle(format!(
+                "receipt handle not found: '{receipt_handle}'"
+            )));
+        };
+        let ck_key = format!("{KV_PREFIX_POP_CK}{receipt_handle}");
+        self.meta_kv
+            .delete(KvNamespace::RocketMqMeta, ck_key.as_bytes())?;
+
+        self.release_fifo_lock(&ck);
+
+        let orig = self.read_message_at(ck.commit_log_offset, Some(ck.queue_offset))?;
+        self.write_to_dlq(group, topic, orig, ck.reconsume_times + 1)
+            .await
+    }
+
+    // -------------------------------------------------------------------------
+    // Retry & DLQ (`CONSUMER_SEND_MSG_BACK`)
+    // -------------------------------------------------------------------------
+
+    /// Handles `CONSUMER_SEND_MSG_BACK`: routes to `%RETRY%{group}` with delay level
+    /// (`delayLevel == 0` -> `3 + reconsumeTimes`, `< 0` -> immediate DLQ) or `%DLQ%{group}`
+    /// once `reconsumeTimes >= maxReconsumeTimes`.
+    pub async fn send_msg_back(&self, req: SendMsgBackRequest) -> BrokerResult<PutMessageResult> {
+        let orig = self.read_message_at(req.commit_log_offset, None)?;
+        let sub_group = self.ensure_subscription_group(&req.group)?;
+        let max_reconsume = req.max_reconsume_times.unwrap_or(sub_group.retry_max_times);
+        let orig_topic = orig
+            .properties
+            .get(PROPERTY_RETRY_TOPIC)
+            .cloned()
+            .or(req.origin_topic)
+            .unwrap_or_else(|| orig.topic.clone());
+
+        if req.delay_level < 0 || orig.reconsume_times >= max_reconsume {
+            let next_reconsume = orig.reconsume_times + 1;
+            return self
+                .write_to_dlq(&req.group, &orig_topic, orig, next_reconsume)
+                .await;
+        }
+
+        let retry_t = retry_topic(&req.group);
+        if self.get_topic(&retry_t).is_none() {
+            let cfg = TopicConfig::new(
+                &retry_t,
+                sub_group.retry_queue_nums.max(1),
+                sub_group.retry_queue_nums.max(1),
+            );
+            self.upsert_topic(cfg)?;
+        }
+
+        let delay_level = if req.delay_level == 0 {
+            (3 + orig.reconsume_times).max(1) as usize
+        } else {
+            req.delay_level as usize
+        };
+        let clamped_level = delay_level.clamp(1, self.delay_levels.len());
+
+        let mut props = orig.properties.clone();
+        props.insert(PROPERTY_RETRY_TOPIC.to_string(), orig_topic);
+        props.insert(
+            PROPERTY_ORIGIN_MESSAGE_ID.to_string(),
+            req.origin_msg_id.unwrap_or_else(|| orig.msg_id()),
+        );
+        props.insert(
+            PROPERTY_DELAY_TIME_LEVEL.to_string(),
+            clamped_level.to_string(),
+        );
+        props.remove(PROPERTY_TIMER_DELIVER_MS);
+        props.remove(PROPERTY_TIMER_DELAY_SEC);
+        props.remove(PROPERTY_TIMER_DELAY_MS);
+        props.remove(PROPERTY_REAL_TOPIC);
+        props.remove(PROPERTY_REAL_QUEUE_ID);
+
+        self.put_message(PutMessageRequest {
+            producer_group: req.group,
+            topic: retry_t,
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: orig.sys_flag & !SYS_FLAG_TRANSACTION_TYPE_MASK,
+            flag: orig.flag,
+            born_timestamp: orig.born_timestamp,
+            born_host: orig.born_host,
+            reconsume_times: orig.reconsume_times + 1,
+            body: orig.body,
+            properties: props,
+        })
+        .await
+    }
+
+    async fn write_to_dlq(
+        &self,
+        group: &str,
+        orig_topic: &str,
+        orig: MessageExt,
+        reconsume_times: i32,
+    ) -> BrokerResult<PutMessageResult> {
+        let dlq_t = dlq_topic(group);
+        if self.get_topic(&dlq_t).is_none() {
+            let cfg = TopicConfig::new(&dlq_t, 1, 1);
+            self.upsert_topic(cfg)?;
+        }
+
+        let mut props = orig.properties.clone();
+        props.insert(PROPERTY_DLQ_ORIGIN_TOPIC.to_string(), orig_topic.to_string());
+        props.insert(PROPERTY_DLQ_ORIGIN_MESSAGE_ID.to_string(), orig.msg_id());
+        props.remove(PROPERTY_DELAY_TIME_LEVEL);
+        props.remove(PROPERTY_TIMER_DELIVER_MS);
+        props.remove(PROPERTY_TIMER_DELAY_SEC);
+        props.remove(PROPERTY_TIMER_DELAY_MS);
+        props.remove(PROPERTY_REAL_TOPIC);
+        props.remove(PROPERTY_REAL_QUEUE_ID);
+
+        self.put_direct_message(
+            &dlq_t,
+            0,
+            orig.sys_flag & !SYS_FLAG_TRANSACTION_TYPE_MASK,
+            orig.flag,
+            orig.born_timestamp,
+            orig.born_host,
+            reconsume_times,
+            0,
+            orig.body,
+            props,
+        )
+        .await
+    }
+
+    // -------------------------------------------------------------------------
+    // 2PC Transaction Management (`END_TRANSACTION` + Check Listeners)
+    // -------------------------------------------------------------------------
+
+    /// Registers a live producer listener channel for server-initiated `CHECK_TRANSACTION_STATE`.
+    pub fn register_tx_check_listener(
+        &self,
+        producer_group: &str,
+    ) -> (u64, mpsc::UnboundedReceiver<TransactionCheckEvent>) {
+        let id = self.tx_listener_seq.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.tx_check_listeners
+            .entry(producer_group.to_string())
+            .or_default()
+            .push((id, tx));
+        (id, rx)
+    }
+
+    /// Unregisters a previously registered transaction check listener (on connection close).
+    pub fn unregister_tx_check_listener(&self, producer_group: &str, listener_id: u64) {
+        if let Some(mut list) = self.tx_check_listeners.get_mut(producer_group) {
+            list.retain(|(id, _)| *id != listener_id);
+        }
+    }
+
+    /// Resolves a prepared (Half) transaction message (`COMMIT`, `ROLLBACK`, or `UNKNOWN`).
+    pub async fn end_transaction(&self, req: EndTransactionRequest) -> BrokerResult<()> {
+        if req.commit_or_rollback == TransactionCommitState::Unknown {
+            return Ok(());
+        }
+
+        // Locate HalfTxEntry by commit_log_offset, or fallback by transaction_id / msg_id.
+        let target_offset = if self.half_txs.contains_key(&req.commit_log_offset) {
+            Some(req.commit_log_offset)
+        } else {
+            self.half_txs.iter().find_map(|e| {
+                let v = e.value();
+                let by_tx = req
+                    .transaction_id
+                    .as_deref()
+                    .is_some_and(|tid| !tid.is_empty() && v.transaction_id == tid);
+                let by_msg = req
+                    .msg_id
+                    .as_deref()
+                    .is_some_and(|mid| !mid.is_empty() && (v.msg_id == mid || v.offset_msg_id == mid));
+                let by_table =
+                    req.tran_state_table_offset >= 0 && v.tran_state_table_offset == req.tran_state_table_offset;
+                if by_tx || by_msg || (req.commit_log_offset == 0 && by_table) {
+                    Some(v.commit_log_offset)
+                } else {
+                    None
+                }
+            })
+        };
+
+        let Some(offset) = target_offset else {
+            return Err(BrokerError::QueryNotFound(format!(
+                "prepared transaction message not found (offset={}, tx_id={:?})",
+                req.commit_log_offset, req.transaction_id
+            )));
+        };
+
+        let Some((_, entry)) = self.half_txs.remove(&offset) else {
+            return Ok(());
+        };
+        let kv_key = format!("{KV_PREFIX_TX_HALF}{:020}", entry.commit_log_offset);
+        self.meta_kv
+            .delete(KvNamespace::RocketMqMeta, kv_key.as_bytes())?;
+
+        // Record op marker in RMQ_SYS_TRANS_OP_HALF_TOPIC.
+        let op_body = Bytes::from(format!("{}", entry.tran_state_table_offset));
+        let mut op_props = BTreeMap::new();
+        op_props.insert("TAGS".to_string(), "d".to_string());
+        let _ = self
+            .put_direct_message(
+                RMQ_SYS_TRANS_OP_HALF_TOPIC,
+                0,
+                0,
+                0,
+                now_millis() as i64,
+                self.store_host,
+                0,
+                entry.tran_state_table_offset,
+                op_body,
+                op_props,
+            )
+            .await;
+
+        match req.commit_or_rollback {
+            TransactionCommitState::Commit => {
+                let half_msg =
+                    self.read_message_at(entry.commit_log_offset, Some(entry.tran_state_table_offset))?;
+                let mut props = half_msg.properties;
+                props.remove(PROPERTY_REAL_TOPIC);
+                props.remove(PROPERTY_REAL_QUEUE_ID);
+                props.remove(PROPERTY_TRANSACTION_PREPARED);
+                props.insert(
+                    PROPERTY_TRANSACTION_PREPARED_QUEUE_OFFSET.to_string(),
+                    entry.tran_state_table_offset.to_string(),
+                );
+                let sys_flag = (half_msg.sys_flag & !SYS_FLAG_TRANSACTION_TYPE_MASK)
+                    | SYS_FLAG_TRANSACTION_COMMIT_TYPE;
+
+                self.put_direct_message(
+                    &entry.real_topic,
+                    entry.real_queue_id,
+                    sys_flag,
+                    half_msg.flag,
+                    half_msg.born_timestamp,
+                    half_msg.born_host,
+                    half_msg.reconsume_times,
+                    entry.tran_state_table_offset,
+                    half_msg.body,
+                    props,
+                )
+                .await?;
+            }
+            TransactionCommitState::Rollback | TransactionCommitState::Unknown => {
+                // Discarded; never appended to real target topic.
+            }
+        }
+
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Consumer Offsets, Timestamps, and Message Lookup
+    // -------------------------------------------------------------------------
+
+    pub fn query_consumer_offset(&self, group: &str, topic: &str, queue_id: i32) -> Option<i64> {
+        self.offsets
+            .get(&(group.to_string(), topic.to_string(), queue_id))
+            .map(|v| *v)
+    }
+
+    pub fn update_consumer_offset(
+        &self,
+        group: &str,
+        topic: &str,
+        queue_id: i32,
+        offset: i64,
+    ) -> BrokerResult<()> {
+        self.update_consumer_offset_inner(group, topic, queue_id, offset, true)
+    }
+
+    fn update_consumer_offset_inner(
+        &self,
+        group: &str,
+        topic: &str,
+        queue_id: i32,
+        offset: i64,
+        emit_hook: bool,
+    ) -> BrokerResult<()> {
+        let key = format!("{KV_PREFIX_OFFSET}{group}/{topic}/{queue_id}");
+        self.meta_kv.put(
+            KvNamespace::RocketMqOffsets,
+            key.as_bytes(),
+            &offset.to_be_bytes(),
+        )?;
+        self.offsets
+            .insert((group.to_string(), topic.to_string(), queue_id), offset);
+        if emit_hook {
+            self.emit_meta_replication(RocketReplicatedCommand::UpdateOffset {
+                group: group.to_string(),
+                topic: topic.to_string(),
+                queue_id,
+                offset,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn get_max_offset(&self, topic: &str, queue_id: i32) -> i64 {
+        self.get_existing_consume_queue(topic, queue_id)
+            .map_or(0, |cq| cq.log.next_index() as i64)
+    }
+
+    pub fn get_min_offset(&self, topic: &str, queue_id: i32) -> i64 {
+        self.get_existing_consume_queue(topic, queue_id)
+            .map_or(0, |cq| cq.log.min_index() as i64)
+    }
+
+    pub fn get_earliest_msg_storetime(&self, topic: &str, queue_id: i32) -> i64 {
+        let Some(cq) = self.get_existing_consume_queue(topic, queue_id) else {
+            return -1;
+        };
+        let min_idx = cq.log.min_index();
+        let max_idx = cq.log.next_index();
+        if min_idx >= max_idx {
+            return -1;
+        }
+        let Ok(raw) = cq.log.read(min_idx) else {
+            return -1;
+        };
+        let entry = ConsumeQueueEntry::from_bytes(&raw);
+        self.read_message_at(entry.commit_log_offset, Some(min_idx as i64))
+            .map_or(-1, |m| m.store_timestamp)
+    }
+
+    /// Binary-searches the ConsumeQueue for the earliest offset whose `store_timestamp >= timestamp_ms`.
+    pub fn search_offset_by_timestamp(
+        &self,
+        topic: &str,
+        queue_id: i32,
+        timestamp_ms: i64,
+    ) -> i64 {
+        let Some(cq) = self.get_existing_consume_queue(topic, queue_id) else {
+            return 0;
+        };
+        let mut low = cq.log.min_index();
+        let high = cq.log.next_index();
+        if low >= high {
+            return high as i64;
+        }
+        let mut right = high;
+        while low < right {
+            let mid = low + (right - low) / 2;
+            let ts = cq
+                .log
+                .read(mid)
+                .ok()
+                .and_then(|raw| {
+                    let e = ConsumeQueueEntry::from_bytes(&raw);
+                    self.read_message_at(e.commit_log_offset, Some(mid as i64)).ok()
+                })
+                .map_or(i64::MAX, |m| m.store_timestamp);
+            if ts < timestamp_ms {
+                low = mid + 1;
+            } else {
+                right = mid;
+            }
+        }
+        low as i64
+    }
+
+    /// Resets consumer group offsets for every queue of `topic` to `search_offset_by_timestamp`.
+    pub fn reset_consumer_offset(
+        &self,
+        group: &str,
+        topic: &str,
+        timestamp_ms: i64,
+    ) -> BrokerResult<HashMap<MessageQueue, i64>> {
+        let Some(cfg) = self.get_topic(topic) else {
+            return Err(BrokerError::TopicNotExist(topic.to_string()));
+        };
+        let mut updated = HashMap::new();
+        for qid in 0..cfg.read_queue_nums as i32 {
+            let new_off = if timestamp_ms < 0 {
+                self.get_max_offset(topic, qid)
+            } else {
+                self.search_offset_by_timestamp(topic, qid, timestamp_ms)
+            };
+            self.update_consumer_offset(group, topic, qid, new_off)?;
+            updated.insert(
+                MessageQueue {
+                    topic: topic.to_string(),
+                    broker_name: self.broker_name.clone(),
+                    queue_id: qid,
+                },
+                new_off,
+            );
+        }
+        Ok(updated)
+    }
+
+    /// Reads a message directly by its CommitLog physical offset (`VIEW_MESSAGE_BY_ID`).
+    pub fn view_message_by_offset(&self, physical_offset: i64) -> BrokerResult<MessageExt> {
+        self.read_message_at(physical_offset, None)
+    }
+
+    /// Resolves a message by broker offset `MessageId` or `UNIQ_KEY` using `HashIndexLog`.
+    pub fn view_message_by_id(&self, topic: Option<&str>, msg_id: &str) -> BrokerResult<MessageExt> {
+        if let Ok((_, physical_offset)) = decode_message_id(msg_id)
+            && let Ok(msg) = self.read_message_at(physical_offset, None)
+        {
+            return Ok(msg);
+        }
+
+        let lookup_key = match topic {
+            Some(t) if !t.is_empty() => format!("{t}#{msg_id}"),
+            _ => format!("{UNIQ_INDEX_PREFIX}{msg_id}"),
+        };
+        let offsets = self.hash_index.query_key(&lookup_key, 32, 0, i64::MAX)?;
+        let mut seen = HashSet::new();
+        for phy_offset in offsets {
+            if !seen.insert(phy_offset) {
+                continue;
+            }
+            if let Ok(msg) = self.read_message_at(phy_offset as i64, None) {
+                let topic_matches = topic.is_none_or(|t| t.is_empty() || msg.topic == t);
+                if topic_matches && msg.uniq_key() == Some(msg_id) {
+                    return Ok(msg);
+                }
+            }
+        }
+
+        Err(BrokerError::QueryNotFound(format!(
+            "message '{msg_id}' not found"
+        )))
+    }
+
+    /// Queries messages indexed by `KEYS` or `UNIQ_KEY` in `HashIndexLog` within an optional
+    /// millisecond timestamp window (`QUERY_MESSAGE`).
+    pub fn query_messages_by_key(
+        &self,
+        topic: &str,
+        key: &str,
+        max_num: usize,
+        begin_timestamp: i64,
+        end_timestamp: i64,
+    ) -> BrokerResult<Vec<MessageExt>> {
+        if topic.is_empty() || key.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = max_num.clamp(1, 256);
+        let fetch_limit = (limit * 8).max(64);
+        // HashIndexLog stores 1-second truncated time_diff; widen coarse bounds by 1s and
+        // enforce exact millisecond bounds after reading MessageExt from CommitLog.
+        let idx_begin = if begin_timestamp <= 0 {
+            0
+        } else {
+            begin_timestamp.saturating_sub(1_000)
+        };
+        let idx_end = if end_timestamp <= 0 {
+            i64::MAX
+        } else {
+            end_timestamp.saturating_add(1_000)
+        };
+
+        let index_key = format!("{topic}#{key}");
+        let candidate_offsets =
+            self.hash_index
+                .query_key(&index_key, fetch_limit, idx_begin, idx_end)?;
+
+        let mut seen = HashSet::new();
+        let mut msgs = Vec::with_capacity(limit.min(candidate_offsets.len()));
+        for phy_offset in candidate_offsets {
+            if !seen.insert(phy_offset) {
+                continue;
+            }
+            if let Ok(msg) = self.read_message_at(phy_offset as i64, None) {
+                if msg.topic != topic {
+                    continue;
+                }
+                let exact_key_match = msg.uniq_key() == Some(key)
+                    || msg
+                        .properties
+                        .get(PROPERTY_KEYS)
+                        .is_some_and(|ks| ks.split_whitespace().any(|tok| tok == key));
+                if !exact_key_match {
+                    continue;
+                }
+                let in_range = (begin_timestamp <= 0 || msg.store_timestamp >= begin_timestamp)
+                    && (end_timestamp <= 0 || msg.store_timestamp <= end_timestamp);
+                if in_range {
+                    msgs.push(msg);
+                    if msgs.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(msgs)
+    }
+
+    // -------------------------------------------------------------------------
+    // Client Registry & MQ Lock Facade
+    // -------------------------------------------------------------------------
+
+    pub fn record_heartbeat(&self, hb: &ClientHeartbeat) {
+        self.client_registry.record_heartbeat(hb);
+    }
+
+    pub fn unregister_client(
+        &self,
+        client_id: &str,
+        producer_group: Option<&str>,
+        consumer_group: Option<&str>,
+    ) {
+        self.client_registry
+            .unregister_client(client_id, producer_group, consumer_group);
+    }
+
+    pub fn consumer_ids_by_group(&self, group: &str) -> Vec<String> {
+        self.client_registry.consumer_ids_by_group(group)
+    }
+
+    pub fn consumer_connection(&self, group: &str) -> Option<ConsumerGroupState> {
+        self.client_registry.consumer_connection(group)
+    }
+
+    pub fn producer_connections(&self, group: &str) -> Vec<ClientConnectionInfo> {
+        self.client_registry.producer_connections(group)
+    }
+
+    pub fn lock_batch_mq(
+        &self,
+        group: &str,
+        client_id: &str,
+        mqs: &[MessageQueue],
+    ) -> HashSet<MessageQueue> {
+        self.client_registry.lock_batch_mq(group, client_id, mqs)
+    }
+
+    pub fn unlock_batch_mq(&self, group: &str, client_id: &str, mqs: &[MessageQueue]) {
+        self.client_registry.unlock_batch_mq(group, client_id, mqs);
+    }
+
+    // -------------------------------------------------------------------------
+    // Admin Stats (`GET_TOPIC_STATS_INFO`, `GET_CONSUME_STATS`, `GET_BROKER_RUNTIME_INFO`)
+    // -------------------------------------------------------------------------
+
+    pub fn topic_stats(&self, topic: &str) -> BrokerResult<HashMap<MessageQueue, TopicOffsetInfo>> {
+        let Some(cfg) = self.get_topic(topic) else {
+            return Err(BrokerError::TopicNotExist(topic.to_string()));
+        };
+        let mut table = HashMap::new();
+        for qid in 0..cfg.read_queue_nums as i32 {
+            let (min_offset, max_offset, last_update_timestamp) =
+                match self.get_existing_consume_queue(topic, qid) {
+                    Some(cq) => (
+                        cq.log.min_index() as i64,
+                        cq.log.next_index() as i64,
+                        cq.last_update_ms.load(Ordering::Acquire) as i64,
+                    ),
+                    None => (0, 0, 0),
+                };
+            table.insert(
+                MessageQueue {
+                    topic: topic.to_string(),
+                    broker_name: self.broker_name.clone(),
+                    queue_id: qid,
+                },
+                TopicOffsetInfo {
+                    min_offset,
+                    max_offset,
+                    last_update_timestamp,
+                },
+            );
+        }
+        Ok(table)
+    }
+
+    pub fn consume_stats(&self, group: &str, topic_filter: Option<&str>) -> ConsumeStatsInfo {
+        let mut offset_table = HashMap::new();
+        for entry in self.offsets.iter() {
+            let (g, t, qid) = entry.key();
+            if g != group {
+                continue;
+            }
+            if let Some(filter_topic) = topic_filter
+                && !filter_topic.is_empty()
+                && t != filter_topic
+            {
+                continue;
+            }
+            let broker_offset = self.get_max_offset(t, *qid);
+            let last_ts = self
+                .get_existing_consume_queue(t, *qid)
+                .map_or(0, |cq| cq.last_update_ms.load(Ordering::Acquire) as i64);
+            offset_table.insert(
+                MessageQueue {
+                    topic: t.clone(),
+                    broker_name: self.broker_name.clone(),
+                    queue_id: *qid,
+                },
+                OffsetWrapper {
+                    broker_offset,
+                    consumer_offset: *entry.value(),
+                    last_timestamp: last_ts,
+                },
+            );
+        }
+        ConsumeStatsInfo {
+            offset_table,
+            consume_tps: 0.0,
+        }
+    }
+
+    pub fn runtime_stats(&self) -> BrokerRuntimeStats {
+        let cl = self.commit_log.stats();
+        BrokerRuntimeStats {
+            broker_name: self.broker_name.clone(),
+            cluster_name: self.cluster_name.clone(),
+            msg_put_total: self.msg_put_total.load(Ordering::Relaxed),
+            msg_get_total: self.msg_get_total.load(Ordering::Relaxed),
+            commit_log_min_offset: cl.min_offset,
+            commit_log_max_offset: cl.committed_offset,
+            topic_count: self.topics.len(),
+            group_count: self.sub_groups.len(),
+            boot_timestamp_ms: self.boot_timestamp_ms,
+        }
+    }
+
+    /// Returns live RocketMQ broker configuration properties (`GET_BROKER_CONFIG`).
+    pub fn get_broker_config_properties(&self) -> BTreeMap<String, String> {
+        let mut props = BTreeMap::new();
+        props.insert("brokerClusterName".into(), self.cluster_name.clone());
+        props.insert("brokerName".into(), self.broker_name.clone());
+        props.insert("brokerId".into(), "0".into());
+        props.insert("listenPort".into(), self.store_host.port().to_string());
+        props.insert(
+            "autoCreateTopicEnable".into(),
+            self.auto_create_topic.load(Ordering::Acquire).to_string(),
+        );
+        props.insert(
+            "autoCreateSubscriptionGroup".into(),
+            self.auto_create_sub_group.load(Ordering::Acquire).to_string(),
+        );
+        props.insert("aclEnable".into(), self.acl_enabled().to_string());
+        props.insert("enableLmq".into(), self.enable_lmq().to_string());
+        props.insert(
+            "namespaceIsolation".into(),
+            self.namespace_isolation().to_string(),
+        );
+        props.insert(
+            "fileReservedTime".into(),
+            self.message_retention_hours
+                .load(Ordering::Acquire)
+                .to_string(),
+        );
+        props.insert(
+            "messageDelayLevel".into(),
+            self.delay_levels_str.read().clone(),
+        );
+        for entry in self.dynamic_broker_config.iter() {
+            props.insert(entry.key().clone(), entry.value().clone());
+        }
+        props
+    }
+
+    /// Dynamically updates broker runtime configuration properties (`UPDATE_BROKER_CONFIG`).
+    pub fn update_broker_config(&self, updates: BTreeMap<String, String>) {
+        let mut ops = Vec::with_capacity(updates.len());
+        for (k, v) in updates {
+            self.apply_dynamic_config_entry(&k, &v);
+            let kv_key = format!("{KV_PREFIX_BROKER_CFG}{k}");
+            ops.push(KvBatchOp::Put {
+                namespace: KvNamespace::RocketMqMeta,
+                key: kv_key.into_bytes(),
+                value: v.as_bytes().to_vec(),
+            });
+            self.dynamic_broker_config.insert(k, v);
+        }
+        if !ops.is_empty()
+            && let Err(e) = self.meta_kv.write_batch(&ops)
+        {
+            warn!(error = %e, "failed to persist dynamic broker config updates");
+        }
+    }
+
+    fn apply_dynamic_config_entry(&self, key: &str, value: &str) {
+        match key {
+            "autoCreateTopicEnable" => {
+                if let Ok(b) = value.trim().parse::<bool>() {
+                    self.auto_create_topic.store(b, Ordering::Release);
+                }
+            }
+            "autoCreateSubscriptionGroup" => {
+                if let Ok(b) = value.trim().parse::<bool>() {
+                    self.auto_create_sub_group.store(b, Ordering::Release);
+                }
+            }
+            "aclEnable" => {
+                if let Ok(b) = value.trim().parse::<bool>() {
+                    self.acl_enabled.store(b, Ordering::Release);
+                }
+            }
+            "enableLmq" => {
+                if let Ok(b) = value.trim().parse::<bool>() {
+                    self.enable_lmq.store(b, Ordering::Release);
+                }
+            }
+            "namespaceIsolation" => {
+                if let Ok(b) = value.trim().parse::<bool>() {
+                    self.namespace_isolation.store(b, Ordering::Release);
+                }
+            }
+            "fileReservedTime" => {
+                if let Ok(hours) = value.trim().parse::<u64>()
+                    && hours > 0
+                {
+                    self.message_retention_hours.store(hours, Ordering::Release);
+                }
+            }
+            "messageDelayLevel" if !value.trim().is_empty() => {
+                *self.delay_levels_str.write() = value.trim().to_string();
+            }
+            _ => {}
+        }
+    }
+
+    /// Clones consumer offsets for `topic` from `src_group` to `dest_group` (`CLONE_GROUP_OFFSET`).
+    pub fn clone_group_offset(
+        &self,
+        src_group: &str,
+        dest_group: &str,
+        topic: &str,
+        _is_offline: bool,
+    ) -> BrokerResult<()> {
+        if src_group.trim().is_empty()
+            || dest_group.trim().is_empty()
+            || topic.trim().is_empty()
+        {
+            return Err(BrokerError::InvalidArgument(
+                "src_group, dest_group, and topic must be non-empty".into(),
+            ));
+        }
+        let src_offsets: Vec<(i32, i64)> = self
+            .offsets
+            .iter()
+            .filter_map(|e| {
+                let (g, t, qid) = e.key();
+                (g == src_group && t == topic).then_some((*qid, *e.value()))
+            })
+            .collect();
+        if src_offsets.is_empty() && self.get_topic(topic).is_none() {
+            return Err(BrokerError::TopicNotExist(topic.to_string()));
+        }
+        for (qid, off) in src_offsets {
+            self.update_consumer_offset(dest_group, topic, qid, off)?;
+        }
+        Ok(())
+    }
+
+    /// Returns all consumer groups subscribed to or holding offsets for `topic`
+    /// (`QUERY_TOPIC_CONSUME_BY_WHO`).
+    pub fn query_topic_consume_by_who(&self, topic: &str) -> Vec<String> {
+        let mut groups = BTreeSet::new();
+        for g in self.client_registry.groups_subscribing_topic(topic) {
+            groups.insert(g);
+        }
+        for entry in self.offsets.iter() {
+            let (g, t, _) = entry.key();
+            if t == topic {
+                groups.insert(g.clone());
+            }
+        }
+        groups.into_iter().collect()
+    }
+
+    /// Returns all consumer offsets in Apache RocketMQ `topic@group -> {queueId -> offset}` format
+    /// (`GET_ALL_CONSUMER_OFFSET`).
+    pub fn all_consumer_offsets(&self) -> BTreeMap<String, BTreeMap<i32, i64>> {
+        let mut table: BTreeMap<String, BTreeMap<i32, i64>> = BTreeMap::new();
+        for entry in self.offsets.iter() {
+            let (group, topic, qid) = entry.key();
+            let key = format!("{topic}@{group}");
+            table.entry(key).or_default().insert(*qid, *entry.value());
+        }
+        table
+    }
+
+    /// Returns per-delay-level queue offsets (`1..=delay_levels.len()`) (`GET_ALL_DELAY_OFFSET`).
+    pub fn all_delay_offsets(&self) -> BTreeMap<i32, i64> {
+        let mut table = BTreeMap::new();
+        for level in 1..=self.delay_levels.len() as i32 {
+            let off = self.get_max_offset(SCHEDULE_TOPIC, level - 1);
+            table.insert(level, off);
+        }
+        table
+    }
+
+    /// Computes per-queue min/max/consume timestamps and consumption delay (`QUERY_CONSUME_TIME_SPAN`).
+    pub fn query_consume_time_span(&self, topic: &str, group: &str) -> Vec<QueueTimeSpan> {
+        let Some(cfg) = self.get_topic(topic) else {
+            return Vec::new();
+        };
+        let mut spans = Vec::with_capacity(cfg.read_queue_nums as usize);
+        for qid in 0..cfg.read_queue_nums as i32 {
+            let (min_ts, max_ts, consume_ts) =
+                if let Some(cq) = self.get_existing_consume_queue(topic, qid) {
+                    let min_idx = cq.log.min_index();
+                    let max_idx = cq.log.next_index();
+                    if min_idx >= max_idx {
+                        (0, 0, 0)
+                    } else {
+                        let min_ts = self
+                            .read_queue_msg_timestamp(&cq, min_idx)
+                            .unwrap_or(0);
+                        let max_ts = self
+                            .read_queue_msg_timestamp(&cq, max_idx - 1)
+                            .unwrap_or(min_ts);
+                        let consume_ts = match self.query_consumer_offset(group, topic, qid) {
+                            Some(off) if off >= max_idx as i64 => max_ts,
+                            Some(off) if off >= min_idx as i64 => self
+                                .read_queue_msg_timestamp(&cq, off as u64)
+                                .unwrap_or(min_ts),
+                            _ => min_ts,
+                        };
+                        (min_ts, max_ts, consume_ts)
+                    }
+                } else {
+                    (0, 0, 0)
+                };
+            let delay_time = (max_ts - consume_ts).max(0);
+            spans.push(QueueTimeSpan {
+                message_queue: MessageQueue {
+                    topic: topic.to_string(),
+                    broker_name: self.broker_name.clone(),
+                    queue_id: qid,
+                },
+                min_timestamp: min_ts,
+                max_timestamp: max_ts,
+                consume_timestamp: consume_ts,
+                delay_time,
+            });
+        }
+        spans
+    }
+
+    fn read_queue_msg_timestamp(&self, cq: &ConsumeQueueHandle, index: u64) -> Option<i64> {
+        let raw = cq.log.read(index).ok()?;
+        let entry = ConsumeQueueEntry::from_bytes(&raw);
+        let msg = self
+            .read_message_at(entry.commit_log_offset, Some(index as i64))
+            .ok()?;
+        Some(msg.store_timestamp)
+    }
+
+    /// Returns sorted list of RocketMQ system topics managed by this broker
+    /// (`GET_SYSTEM_TOPIC_LIST_FROM_NS` / `GET_SYSTEM_TOPIC_LIST_FROM_BROKER`).
+    pub fn system_topics(&self) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        set.insert(AUTO_CREATE_TOPIC_KEY_TOPIC.to_string());
+        set.insert(SCHEDULE_TOPIC.to_string());
+        set.insert(RMQ_SYS_TRANS_HALF_TOPIC.to_string());
+        set.insert(RMQ_SYS_TRANS_OP_HALF_TOPIC.to_string());
+        set.insert(RMQ_SYS_TIMER_TOPIC.to_string());
+        set.insert(self.cluster_name.clone());
+        set.into_iter().collect()
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal helpers: storage recovery, ConsumeQueues, indexing, background workers
+    // -------------------------------------------------------------------------
+
+    fn load_persisted_state(&self) -> Result<()> {
+        for (_, v) in self
+            .meta_kv
+            .scan_prefix(KvNamespace::RocketMqMeta, KV_PREFIX_TOPIC.as_bytes())?
+        {
+            if let Ok(cfg) = serde_json::from_slice::<TopicConfig>(&v) {
+                self.topics.insert(cfg.topic_name.clone(), cfg);
+            }
+        }
+
+        for (_, v) in self
+            .meta_kv
+            .scan_prefix(KvNamespace::RocketMqMeta, KV_PREFIX_SUB_GROUP.as_bytes())?
+        {
+            if let Ok(cfg) = serde_json::from_slice::<SubscriptionGroupConfig>(&v) {
+                self.sub_groups.insert(cfg.group_name.clone(), cfg);
+            }
+        }
+
+        for (k, v) in self
+            .meta_kv
+            .scan_prefix(KvNamespace::RocketMqMeta, KV_PREFIX_KV_CONFIG.as_bytes())?
+        {
+            if let Ok(ks) = std::str::from_utf8(&k)
+                && let Some(rest) = ks.strip_prefix(KV_PREFIX_KV_CONFIG)
+                && let Some((ns, key)) = rest.split_once('/')
+                && let Ok(val) = String::from_utf8(v)
+            {
+                self.kv_configs
+                    .insert((ns.to_string(), key.to_string()), val);
+            }
+        }
+
+        for (_, v) in self
+            .meta_kv
+            .scan_prefix(KvNamespace::RocketMqMeta, KV_PREFIX_ACL.as_bytes())?
+        {
+            if let Ok(cred) = serde_json::from_slice::<AclCredential>(&v) {
+                self.acls.insert(cred.access_key.clone(), cred);
+            }
+        }
+
+        for (k, v) in self
+            .meta_kv
+            .scan_prefix(KvNamespace::RocketMqMeta, KV_PREFIX_BROKER_CFG.as_bytes())?
+        {
+            if let Ok(ks) = std::str::from_utf8(&k)
+                && let Some(prop_key) = ks.strip_prefix(KV_PREFIX_BROKER_CFG)
+                && let Ok(val) = String::from_utf8(v)
+            {
+                self.apply_dynamic_config_entry(prop_key, &val);
+                self.dynamic_broker_config
+                    .insert(prop_key.to_string(), val);
+            }
+        }
+
+        for (k, v) in self
+            .meta_kv
+            .scan_prefix(KvNamespace::RocketMqOffsets, KV_PREFIX_OFFSET.as_bytes())?
+        {
+            if v.len() == 8
+                && let Ok(ks) = std::str::from_utf8(&k)
+                && let Some((g, t, q)) = parse_offset_key(ks, KV_PREFIX_OFFSET)
+            {
+                let off = i64::from_be_bytes(v.try_into().unwrap());
+                self.offsets.insert((g, t, q), off);
+            }
+        }
+
+        for (k, v) in self
+            .meta_kv
+            .scan_prefix(KvNamespace::RocketMqMeta, KV_PREFIX_POP_OFFSET.as_bytes())?
+        {
+            if v.len() == 8
+                && let Ok(ks) = std::str::from_utf8(&k)
+                && let Some((g, t, q)) = parse_offset_key(ks, KV_PREFIX_POP_OFFSET)
+            {
+                let off = i64::from_be_bytes(v.try_into().unwrap());
+                self.pop_offsets.insert((g, t, q), off);
+            }
+        }
+
+        for (_, v) in self
+            .meta_kv
+            .scan_prefix(KvNamespace::RocketMqMeta, KV_PREFIX_POP_CK.as_bytes())?
+        {
+            if let Ok(ck) = serde_json::from_slice::<PopCheckPoint>(&v) {
+                if let Some(ref mg) = ck.message_group {
+                    self.pop_fifo_locks.insert(
+                        (ck.group.clone(), ck.topic.clone(), mg.clone()),
+                        ck.receipt_handle.clone(),
+                    );
+                }
+                self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
+            }
+        }
+
+        let mut max_delay_seq = 0u64;
+        {
+            let mut heap = self.delay_heap.lock();
+            for (k, v) in self
+                .meta_kv
+                .scan_prefix(KvNamespace::RocketMqMeta, KV_PREFIX_DELAY.as_bytes())?
+            {
+                if let (Ok(ks), Ok(task)) =
+                    (String::from_utf8(k), serde_json::from_slice::<DelayedTask>(&v))
+                {
+                    max_delay_seq = max_delay_seq.max(task.seq);
+                    heap.push(Reverse((task.deliver_ms, task.seq, ks)));
+                }
+            }
+        }
+        self.delay_seq.store(max_delay_seq + 1, Ordering::Release);
+
+        for (_, v) in self
+            .meta_kv
+            .scan_prefix(KvNamespace::RocketMqMeta, KV_PREFIX_TX_HALF.as_bytes())?
+        {
+            if let Ok(entry) = serde_json::from_slice::<HalfTxEntry>(&v) {
+                self.half_txs.insert(entry.commit_log_offset, entry);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn ensure_system_topics(&self) -> Result<()> {
+        let mut defaults = vec![
+            TopicConfig {
+                topic_name: AUTO_CREATE_TOPIC_KEY_TOPIC.to_string(),
+                read_queue_nums: 8,
+                write_queue_nums: 8,
+                perm: PERM_READ | PERM_WRITE | PERM_INHERIT,
+                topic_filter_type: "SINGLE_TAG".to_string(),
+                topic_sys_flag: 0,
+                order: false,
+                attributes: BTreeMap::new(),
+            },
+            TopicConfig::new(
+                SCHEDULE_TOPIC,
+                self.delay_levels.len().max(1) as u32,
+                self.delay_levels.len().max(1) as u32,
+            ),
+            TopicConfig::new(RMQ_SYS_TRANS_HALF_TOPIC, 1, 1),
+            TopicConfig::new(RMQ_SYS_TRANS_OP_HALF_TOPIC, 1, 1),
+            TopicConfig::new(RMQ_SYS_TIMER_TOPIC, 1, 1),
+            TopicConfig::new(&self.cluster_name, 1, 1),
+        ];
+
+        for cfg in defaults.drain(..) {
+            if !self.topics.contains_key(&cfg.topic_name) {
+                self.upsert_topic_inner(cfg, false)
+                    .map_err(|e| RustMqError::Kv(e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn recover_consume_queues_and_indexes(&self, index_dir_had_files: bool) -> Result<()> {
+        // 1. Discover and open all existing ConsumeQueue directories on disk.
+        if let Ok(topic_dirs) = fs::read_dir(&self.consume_queue_dir) {
+            for topic_entry in topic_dirs.flatten() {
+                let topic_path = topic_entry.path();
+                if !topic_path.is_dir() {
+                    continue;
+                }
+                let Some(topic_name) = topic_path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if let Ok(q_dirs) = fs::read_dir(&topic_path) {
+                    for q_entry in q_dirs.flatten() {
+                        let q_path = q_entry.path();
+                        if !q_path.is_dir() {
+                            continue;
+                        }
+                        let Some(qid) = q_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .and_then(|s| s.parse::<i32>().ok())
+                        else {
+                            continue;
+                        };
+                        let _ = self.get_or_open_consume_queue(topic_name, qid);
+                    }
+                }
+            }
+        }
+
+        // 2. Check clean shutdown checkpoint; if behind CommitLog committed_offset (or if either
+        //    ConsumeQueue or HashIndex directories were wiped), replay missing ConsumeQueue entries,
+        //    LMQ entries, and HashIndexLog entries without duplicating existing CQ entries.
+        let committed = self.commit_log.committed_offset();
+        let min_commit = self.commit_log.min_offset();
+        let clean_offset =
+            if committed > min_commit && (self.consume_queues.is_empty() || !index_dir_had_files) {
+                None
+            } else {
+                self.meta_kv
+                    .get(KvNamespace::RocketMqMeta, KV_KEY_CLEAN_COMMIT_OFFSET)?
+                    .and_then(|raw| {
+                        (raw.len() == 8).then(|| u64::from_be_bytes(raw.try_into().unwrap()))
+                    })
+            };
+
+        if clean_offset == Some(committed) {
+            return Ok(());
+        }
+
+        let mut scan_cursor = clean_offset.unwrap_or(min_commit).max(min_commit);
+        let mut rebuilt_count = 0usize;
+        let lmq_enabled = self.enable_lmq();
+
+        while scan_cursor < committed {
+            let batch = self.commit_log.scan_from(scan_cursor, 256)?;
+            if batch.is_empty() {
+                break;
+            }
+            for rec in batch {
+                scan_cursor = rec.offset + u64::from(rec.total_bytes);
+                let Ok((mut msg, _)) = MessageExt::decode(&rec.payload) else {
+                    warn!(offset = rec.offset, "skipping corrupted MessageExt during recovery");
+                    continue;
+                };
+                let phys_off = rec.offset as i64;
+                msg.physical_offset = phys_off;
+
+                let entry = ConsumeQueueEntry {
+                    commit_log_offset: phys_off,
+                    size: rec.payload.len() as i32,
+                    tags_code: msg.tags_code(),
+                };
+
+                let cq = self
+                    .get_or_open_consume_queue(&msg.topic, msg.queue_id)
+                    .map_err(|e| RustMqError::Io(std::io::Error::other(e.to_string())))?;
+
+                if !consume_queue_contains_offset(&cq.log, phys_off) {
+                    cq.log.append(&entry.to_bytes())?;
+                    cq.last_update_ms
+                        .store(msg.store_timestamp as u64, Ordering::Release);
+                    rebuilt_count += 1;
+                }
+
+                if lmq_enabled
+                    && let Some(raw_targets) = msg.properties.get(PROPERTY_INNER_MULTI_DISPATCH)
+                {
+                    let mut seen = HashSet::new();
+                    for token in raw_targets.split(',') {
+                        let lmq_name = token.trim();
+                        if !is_lmq(lmq_name)
+                            || lmq_name == msg.topic
+                            || !seen.insert(lmq_name)
+                            || validate_topic_name(lmq_name).is_err()
+                        {
+                            continue;
+                        }
+                        if let Ok(lmq_cq) = self.get_or_open_consume_queue(lmq_name, 0)
+                            && !consume_queue_contains_offset(&lmq_cq.log, phys_off)
+                        {
+                            lmq_cq.log.append(&entry.to_bytes())?;
+                            lmq_cq
+                                .last_update_ms
+                                .store(msg.store_timestamp as u64, Ordering::Release);
+                            rebuilt_count += 1;
+                        }
+                    }
+                }
+
+                let _ = self.index_message_keys(
+                    &msg.topic,
+                    &msg.properties,
+                    phys_off,
+                    msg.store_timestamp,
+                );
+            }
+        }
+
+        if rebuilt_count > 0 {
+            info!(
+                rebuilt_count,
+                "rebuilt ConsumeQueue and HashIndex entries from CommitLog"
+            );
+        }
+        Ok(())
+    }
+
+    fn spawn_background_workers(self: &Arc<Self>, shutdown_rx: watch::Receiver<bool>) {
+        let mut workers = self.workers.lock();
+
+        // 1. Delay & TimerWheel worker
+        {
+            let broker = Arc::clone(self);
+            let mut rx = shutdown_rx.clone();
+            workers.push(tokio::spawn(async move {
+                broker.run_delay_worker(&mut rx).await;
+            }));
+        }
+
+        // 2. 2PC Transaction Check worker
+        {
+            let broker = Arc::clone(self);
+            let mut rx = shutdown_rx.clone();
+            workers.push(tokio::spawn(async move {
+                broker.run_transaction_check_worker(&mut rx).await;
+            }));
+        }
+
+        // 3. 5.x Pop Revive worker
+        {
+            let broker = Arc::clone(self);
+            let mut rx = shutdown_rx.clone();
+            workers.push(tokio::spawn(async move {
+                broker.run_pop_revive_worker(&mut rx).await;
+            }));
+        }
+
+        // 4. Stale client & MQ lock reaper
+        {
+            let broker = Arc::clone(self);
+            let mut rx = shutdown_rx.clone();
+            workers.push(tokio::spawn(async move {
+                broker.run_reaper_worker(&mut rx).await;
+            }));
+        }
+
+        // 5. Automatic retention GC worker
+        {
+            let broker = Arc::clone(self);
+            let mut rx = shutdown_rx;
+            workers.push(tokio::spawn(async move {
+                broker.run_retention_worker(&mut rx).await;
+            }));
+        }
+    }
+
+    async fn run_delay_worker(self: &Arc<Self>, shutdown: &mut watch::Receiver<bool>) {
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            let next_due = {
+                let heap = self.delay_heap.lock();
+                heap.peek().map(|Reverse((ms, _, _))| *ms)
+            };
+
+            let now = now_millis();
+            match next_due {
+                Some(deliver_ms) if deliver_ms <= now => {
+                    let popped = {
+                        let mut heap = self.delay_heap.lock();
+                        heap.pop()
+                    };
+                    if let Some(Reverse((_, _, kv_key))) = popped {
+                        self.fire_delayed_task(&kv_key).await;
+                    }
+                }
+                Some(deliver_ms) => {
+                    let wait = Duration::from_millis(deliver_ms.saturating_sub(now).min(1000));
+                    let notified = self.delay_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    tokio::select! {
+                        () = notified => {},
+                        () = tokio::time::sleep(wait) => {},
+                        _ = shutdown.changed() => break,
+                    }
+                }
+                None => {
+                    let notified = self.delay_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    tokio::select! {
+                        () = notified => {},
+                        _ = shutdown.changed() => break,
+                    }
+                }
+            }
+        }
+    }
+
+    async fn fire_delayed_task(&self, kv_key: &str) {
+        let Ok(Some(raw)) = self
+            .meta_kv
+            .get(KvNamespace::RocketMqMeta, kv_key.as_bytes())
+        else {
+            return;
+        };
+        let Ok(task) = serde_json::from_slice::<DelayedTask>(&raw) else {
+            let _ = self
+                .meta_kv
+                .delete(KvNamespace::RocketMqMeta, kv_key.as_bytes());
+            return;
+        };
+
+        if let Ok(orig) = self.read_message_at(task.commit_log_offset, None) {
+            let mut props = orig.properties;
+            props.remove(PROPERTY_DELAY_TIME_LEVEL);
+            props.remove(PROPERTY_TIMER_DELIVER_MS);
+            props.remove(PROPERTY_TIMER_DELAY_SEC);
+            props.remove(PROPERTY_TIMER_DELAY_MS);
+            props.remove(PROPERTY_REAL_TOPIC);
+            props.remove(PROPERTY_REAL_QUEUE_ID);
+            props.insert(
+                PROPERTY_TIMER_DEQUEUE_MS.to_string(),
+                now_millis().to_string(),
+            );
+
+            if let Err(e) = self
+                .put_direct_message(
+                    &task.real_topic,
+                    task.real_queue_id,
+                    orig.sys_flag,
+                    orig.flag,
+                    orig.born_timestamp,
+                    orig.born_host,
+                    orig.reconsume_times,
+                    0,
+                    orig.body,
+                    props,
+                )
+                .await
+            {
+                warn!(
+                    topic = %task.real_topic,
+                    error = %e,
+                    "failed to deliver delayed message to target topic"
+                );
+            } else {
+                debug!(
+                    topic = %task.real_topic,
+                    queue_id = task.real_queue_id,
+                    "delivered delayed message"
+                );
+            }
+        }
+
+        let _ = self
+            .meta_kv
+            .delete(KvNamespace::RocketMqMeta, kv_key.as_bytes());
+    }
+
+    async fn run_transaction_check_worker(self: &Arc<Self>, shutdown: &mut watch::Receiver<bool>) {
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            let interval =
+                Duration::from_millis(self.tx_check_interval_ms.load(Ordering::Acquire).max(20));
+            tokio::select! {
+                () = tokio::time::sleep(interval) => {},
+                _ = shutdown.changed() => break,
+            }
+
+            let now = now_millis();
+            let timeout_ms = self.tx_timeout_ms.load(Ordering::Acquire);
+            let due_offsets: Vec<i64> = self
+                .half_txs
+                .iter()
+                .filter(|e| e.value().next_check_ms <= now)
+                .map(|e| *e.key())
+                .collect();
+
+            for offset in due_offsets {
+                let mut discard = false;
+                let event = if let Some(mut entry) = self.half_txs.get_mut(&offset) {
+                    if entry.check_times >= DEFAULT_TRANSACTION_CHECK_MAX {
+                        discard = true;
+                        None
+                    } else {
+                        entry.check_times += 1;
+                        entry.next_check_ms = now.saturating_add(timeout_ms);
+                        let snapshot = entry.clone();
+                        let kv_key = format!("{KV_PREFIX_TX_HALF}{:020}", snapshot.commit_log_offset);
+                        if let Ok(raw) = serde_json::to_vec(&snapshot) {
+                            let _ = self.meta_kv.put(
+                                KvNamespace::RocketMqMeta,
+                                kv_key.as_bytes(),
+                                &raw,
+                            );
+                        }
+                        self.read_message_at(
+                            snapshot.commit_log_offset,
+                            Some(snapshot.tran_state_table_offset),
+                        )
+                        .ok()
+                        .map(|mut msg| {
+                            msg.topic = snapshot.real_topic.clone();
+                            msg.queue_id = snapshot.real_queue_id;
+                            TransactionCheckEvent {
+                                producer_group: snapshot.producer_group,
+                                tran_state_table_offset: snapshot.tran_state_table_offset,
+                                commit_log_offset: snapshot.commit_log_offset,
+                                msg_id: snapshot.msg_id,
+                                offset_msg_id: snapshot.offset_msg_id,
+                                transaction_id: snapshot.transaction_id,
+                                message: msg,
+                            }
+                        })
+                    }
+                } else {
+                    None
+                };
+
+                if discard {
+                    self.half_txs.remove(&offset);
+                    let kv_key = format!("{KV_PREFIX_TX_HALF}{offset:020}");
+                    let _ = self
+                        .meta_kv
+                        .delete(KvNamespace::RocketMqMeta, kv_key.as_bytes());
+                    continue;
+                }
+
+                if let Some(ev) = event {
+                    self.dispatch_tx_check_event(ev);
+                }
+            }
+        }
+    }
+
+    fn dispatch_tx_check_event(&self, event: TransactionCheckEvent) {
+        if let Some(mut listeners) = self.tx_check_listeners.get_mut(&event.producer_group) {
+            listeners.retain(|(_, tx)| !tx.is_closed());
+            if let Some((_, tx)) = listeners.first() {
+                let _ = tx.send(event);
+                return;
+            }
+        }
+        // Fallback: if producer registered under wildcard/topic group (5.x gRPC Telemetry),
+        // also check listeners registered under topic name.
+        if let Some(mut listeners) = self.tx_check_listeners.get_mut(&event.message.topic) {
+            listeners.retain(|(_, tx)| !tx.is_closed());
+            if let Some((_, tx)) = listeners.first() {
+                let _ = tx.send(event);
+            }
+        }
+    }
+
+    async fn run_pop_revive_worker(self: &Arc<Self>, shutdown: &mut watch::Receiver<bool>) {
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(50)) => {},
+                _ = shutdown.changed() => break,
+            }
+
+            let now = now_millis();
+            let expired_handles: Vec<String> = self
+                .pop_checkpoints
+                .iter()
+                .filter(|e| e.value().expire_at_ms <= now)
+                .map(|e| e.key().clone())
+                .collect();
+
+            for handle in expired_handles {
+                let Some((_, ck)) = self.pop_checkpoints.remove(&handle) else {
+                    continue;
+                };
+                let ck_key = format!("{KV_PREFIX_POP_CK}{handle}");
+                let _ = self
+                    .meta_kv
+                    .delete(KvNamespace::RocketMqMeta, ck_key.as_bytes());
+
+                let Ok(orig) = self.read_message_at(ck.commit_log_offset, Some(ck.queue_offset))
+                else {
+                    self.release_fifo_lock(&ck);
+                    continue;
+                };
+
+                let max_retries = self
+                    .get_subscription_group(&ck.group)
+                    .map_or(crate::constants::DEFAULT_MAX_RECONSUME_TIMES, |g| g.retry_max_times);
+                let next_reconsume = ck.reconsume_times + 1;
+
+                if ck.reconsume_times >= max_retries {
+                    let _ = self
+                        .write_to_dlq(&ck.group, &ck.topic, orig, next_reconsume)
+                        .await;
+                } else {
+                    let retry_t = retry_topic(&ck.group);
+                    if self.get_topic(&retry_t).is_none() {
+                        let _ = self.upsert_topic(TopicConfig::new(&retry_t, 1, 1));
+                    }
+                    let mut props = orig.properties;
+                    props.insert(PROPERTY_RETRY_TOPIC.to_string(), ck.topic.clone());
+                    props.insert(
+                        PROPERTY_REAL_QUEUE_ID.to_string(),
+                        ck.origin_queue_id.unwrap_or(ck.queue_id).to_string(),
+                    );
+                    props.insert(PROPERTY_ORIGIN_MESSAGE_ID.to_string(), ck.msg_id.clone());
+                    props.remove(PROPERTY_POP_CK);
+
+                    if let Err(e) = self
+                        .put_direct_message(
+                            &retry_t,
+                            0,
+                            orig.sys_flag & !SYS_FLAG_TRANSACTION_TYPE_MASK,
+                            orig.flag,
+                            orig.born_timestamp,
+                            orig.born_host,
+                            next_reconsume,
+                            0,
+                            orig.body,
+                            props,
+                        )
+                        .await
+                    {
+                        warn!(
+                            group = %ck.group,
+                            topic = %ck.topic,
+                            error = %e,
+                            "failed to revive expired pop message"
+                        );
+                    }
+                }
+
+                // Release FIFO lock ONLY AFTER the revived message is durably appended to
+                // %RETRY% (or %DLQ%) so subsequent messages in the same MessageGroup cannot
+                // overtake the revived predecessor.
+                self.release_fifo_lock(&ck);
+            }
+        }
+    }
+
+    async fn run_reaper_worker(self: &Arc<Self>, shutdown: &mut watch::Receiver<bool>) {
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(5)) => {
+                    self.client_registry.reap_expired();
+                }
+                _ = shutdown.changed() => break,
+            }
+        }
+    }
+
+    async fn run_retention_worker(self: &Arc<Self>, shutdown: &mut watch::Receiver<bool>) {
+        let interval = Duration::from_secs(self.retention_check_interval_secs.max(1));
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(interval) => {
+                    let hours = self.message_retention_hours.load(Ordering::Acquire).max(1);
+                    let max_age = Duration::from_secs(hours.saturating_mul(3600));
+                    if let Err(e) = self.run_retention_gc(max_age).await {
+                        warn!(error = %e, "background retention GC failed");
+                    }
+                }
+                _ = shutdown.changed() => break,
+            }
+        }
+    }
+
+    fn resolve_or_create_topic(
+        &self,
+        topic: &str,
+        default_topic: Option<&str>,
+        default_queue_nums: Option<u32>,
+    ) -> BrokerResult<TopicConfig> {
+        if let Some(cfg) = self.get_topic(topic) {
+            return Ok(cfg);
+        }
+        if !self.auto_create_topic.load(Ordering::Acquire) {
+            return Err(BrokerError::TopicNotExist(topic.to_string()));
+        }
+        let template_queues = default_topic
+            .and_then(|dt| self.get_topic(dt))
+            .map(|t| t.write_queue_nums)
+            .unwrap_or(crate::constants::DEFAULT_TOPIC_QUEUE_NUMS);
+        let qnums = default_queue_nums
+            .filter(|&n| n > 0)
+            .map(|n| n.min(template_queues))
+            .unwrap_or(template_queues)
+            .max(1);
+        let cfg = TopicConfig::new(topic, qnums, qnums);
+        self.upsert_topic(cfg.clone())?;
+        Ok(cfg)
+    }
+
+    fn pick_write_queue_id(&self, cfg: &TopicConfig, requested: Option<i32>) -> i32 {
+        let max_q = cfg.write_queue_nums.max(1) as i32;
+        match requested {
+            Some(qid) if qid >= 0 && qid < max_q => qid,
+            _ => (self.msg_put_total.load(Ordering::Relaxed) as i32).rem_euclid(max_q),
+        }
+    }
+
+    fn extract_delay_schedule(
+        &self,
+        props: &BTreeMap<String, String>,
+    ) -> Option<(u64, &'static str, i32)> {
+        let now = now_millis();
+
+        if let Some(v) = props.get(PROPERTY_TIMER_DELIVER_MS)
+            && let Ok(deliver_ms) = v.parse::<u64>()
+            && deliver_ms > now
+        {
+            return Some((deliver_ms, RMQ_SYS_TIMER_TOPIC, 0));
+        }
+
+        if let Some(v) = props.get(PROPERTY_TIMER_DELAY_MS)
+            && let Ok(delay_ms) = v.parse::<u64>()
+            && delay_ms > 0
+        {
+            return Some((now.saturating_add(delay_ms), RMQ_SYS_TIMER_TOPIC, 0));
+        }
+
+        if let Some(v) = props.get(PROPERTY_TIMER_DELAY_SEC)
+            && let Ok(delay_sec) = v.parse::<u64>()
+            && delay_sec > 0
+        {
+            return Some((
+                now.saturating_add(delay_sec.saturating_mul(1000)),
+                RMQ_SYS_TIMER_TOPIC,
+                0,
+            ));
+        }
+
+        if let Some(v) = props.get(PROPERTY_DELAY_TIME_LEVEL)
+            && let Ok(level) = v.parse::<usize>()
+            && level >= 1
+            && !self.delay_levels.is_empty()
+        {
+            let clamped = level.min(self.delay_levels.len());
+            let dur = self.delay_levels[clamped - 1];
+            let deliver_ms = now.saturating_add(dur.as_millis() as u64);
+            return Some((deliver_ms, SCHEDULE_TOPIC, (clamped - 1) as i32));
+        }
+
+        None
+    }
+
+    fn get_or_create_notifier(&self, topic: &str, queue_id: i32) -> Arc<Notify> {
+        self.queue_notifiers
+            .entry((topic.to_string(), queue_id))
+            .or_insert_with(|| Arc::new(Notify::new()))
+            .clone()
+    }
+
+    fn get_existing_consume_queue(&self, topic: &str, queue_id: i32) -> Option<Arc<ConsumeQueueHandle>> {
+        self.consume_queues
+            .get(&(topic.to_string(), queue_id))
+            .map(|h| Arc::clone(h.value()))
+    }
+
+    fn get_or_open_consume_queue(
+        &self,
+        topic: &str,
+        queue_id: i32,
+    ) -> BrokerResult<Arc<ConsumeQueueHandle>> {
+        let key = (topic.to_string(), queue_id);
+        if let Some(existing) = self.consume_queues.get(&key) {
+            return Ok(Arc::clone(existing.value()));
+        }
+        let dir = self
+            .consume_queue_dir
+            .join(topic)
+            .join(queue_id.to_string());
+        let log = FixedIndexLog::<CONSUME_QUEUE_ENTRY_SIZE>::open(
+            &dir,
+            self.cq_entries_per_segment,
+        )?;
+        let notify = self.get_or_create_notifier(topic, queue_id);
+        let handle = Arc::new(ConsumeQueueHandle {
+            log,
+            write_lock: AsyncMutex::new(()),
+            notify,
+            last_update_ms: AtomicU64::new(0),
+        });
+        let entry = self.consume_queues.entry(key).or_insert(handle);
+        Ok(Arc::clone(entry.value()))
+    }
+
+    fn read_message_at(
+        &self,
+        commit_log_offset: i64,
+        queue_offset_override: Option<i64>,
+    ) -> BrokerResult<MessageExt> {
+        if commit_log_offset < 0 {
+            return Err(BrokerError::QueryNotFound(format!(
+                "invalid negative physical offset {commit_log_offset}"
+            )));
+        }
+        let rec = self
+            .commit_log
+            .read_at(commit_log_offset as u64)
+            .map_err(|e| match e {
+                RustMqError::OffsetOutOfRange { .. } => {
+                    BrokerError::QueryNotFound(format!("offset {commit_log_offset} not found"))
+                }
+                other => BrokerError::from(other),
+            })?;
+        let (mut msg, _) = MessageExt::decode(&rec.payload)?;
+        msg.physical_offset = rec.offset as i64;
+        if let Some(q_off) = queue_offset_override {
+            msg.queue_offset = q_off;
+        }
+        Ok(msg)
+    }
+
+    fn index_message_keys(
+        &self,
+        topic: &str,
+        props: &BTreeMap<String, String>,
+        physical_offset: i64,
+        store_timestamp: i64,
+    ) -> BrokerResult<()> {
+        if physical_offset < 0 {
+            return Ok(());
+        }
+        let phy_u64 = physical_offset as u64;
+        let uniq_opt = props
+            .get(PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty());
+
+        if let Some(uniq) = uniq_opt {
+            let scoped = format!("{topic}#{uniq}");
+            self.hash_index.put_key(&scoped, phy_u64, store_timestamp)?;
+            let global_uniq = format!("{UNIQ_INDEX_PREFIX}{uniq}");
+            self.hash_index
+                .put_key(&global_uniq, phy_u64, store_timestamp)?;
+        }
+
+        if let Some(keys) = props.get(PROPERTY_KEYS) {
+            let mut seen = HashSet::new();
+            for token in keys.split_whitespace() {
+                if token.is_empty() || uniq_opt == Some(token) || !seen.insert(token) {
+                    continue;
+                }
+                let scoped = format!("{topic}#{token}");
+                self.hash_index.put_key(&scoped, phy_u64, store_timestamp)?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+enum CompiledFilter {
+    All,
+    SingleTag { tag: String, hash: i64 },
+    MultiTag(String),
+    Sql92(Sql92Expr),
+}
+
+impl CompiledFilter {
+    fn compile(filter: &SubscriptionFilter) -> BrokerResult<Self> {
+        match filter {
+            SubscriptionFilter::Tag(expr) => {
+                let t = expr.trim();
+                if t.is_empty() || t == "*" {
+                    Ok(Self::All)
+                } else if !t.contains("||") {
+                    Ok(Self::SingleTag {
+                        tag: t.to_string(),
+                        hash: crate::message::java_string_hash_code(t) as i64,
+                    })
+                } else {
+                    Ok(Self::MultiTag(t.to_string()))
+                }
+            }
+            SubscriptionFilter::Sql92(expr) => {
+                let compiled = Sql92Expr::parse(expr)?;
+                Ok(Self::Sql92(compiled))
+            }
+        }
+    }
+
+    fn fast_tag_hash_might_match(&self, tags_code: i64) -> bool {
+        match self {
+            Self::SingleTag { hash, .. } => *hash == tags_code,
+            _ => true,
+        }
+    }
+
+    fn matches(&self, msg: &MessageExt) -> bool {
+        match self {
+            Self::All => true,
+            Self::SingleTag { tag, .. } => msg.tags() == Some(tag.as_str()),
+            Self::MultiTag(expr) => match_tag_expression(expr, msg.tags()),
+            Self::Sql92(sql) => sql.evaluate(&msg.properties),
+        }
+    }
+}
+
+fn validate_topic_name(topic: &str) -> BrokerResult<()> {
+    if topic.is_empty() || topic.len() > 127 {
+        return Err(BrokerError::InvalidArgument(format!(
+            "invalid topic name length: '{}'",
+            topic
+        )));
+    }
+    if topic.contains('/') || topic.contains('\\') || topic.contains('\0') || topic.contains("..") {
+        return Err(BrokerError::InvalidArgument(format!(
+            "illegal path characters in topic name '{topic}'"
+        )));
+    }
+    // Check path component safety as well.
+    if Path::new(topic).components().count() != 1 {
+        return Err(BrokerError::InvalidArgument(format!(
+            "invalid topic name '{topic}'"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_offset_key(full_key: &str, prefix: &str) -> Option<(String, String, i32)> {
+    let rest = full_key.strip_prefix(prefix)?;
+    let (group_topic, q_str) = rest.rsplit_once('/')?;
+    let (group, topic) = group_topic.split_once('/')?;
+    let qid: i32 = q_str.parse().ok()?;
+    Some((group.to_string(), topic.to_string(), qid))
+}
+
+fn dir_has_hidx_files(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let p = e.path();
+        p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("hidx")
+    })
+}
+
+fn broker_err_to_common(err: BrokerError) -> RustMqError {
+    match err {
+        BrokerError::InvalidArgument(msg) | BrokerError::InvalidReceiptHandle(msg) => {
+            RustMqError::Protocol(msg)
+        }
+        other => RustMqError::Io(std::io::Error::other(other.to_string())),
+    }
+}
+
+fn consume_queue_contains_offset(
+    cq: &FixedIndexLog<CONSUME_QUEUE_ENTRY_SIZE>,
+    commit_log_offset: i64,
+) -> bool {
+    let min_idx = cq.min_index();
+    let max_idx = cq.next_index();
+    if min_idx >= max_idx {
+        return false;
+    }
+    let last_idx = max_idx - 1;
+    let Ok(last_raw) = cq.read(last_idx) else {
+        return false;
+    };
+    let last_entry = ConsumeQueueEntry::from_bytes(&last_raw);
+    if commit_log_offset > last_entry.commit_log_offset {
+        return false;
+    }
+    // Scan backwards from tail (handles both monotonic and slightly out-of-order concurrent appends).
+    let mut idx = last_idx;
+    loop {
+        if let Ok(raw) = cq.read(idx) {
+            let e = ConsumeQueueEntry::from_bytes(&raw);
+            if e.commit_log_offset == commit_log_offset {
+                return true;
+            }
+            if e.commit_log_offset < commit_log_offset {
+                return false;
+            }
+        }
+        if idx == min_idx {
+            break;
+        }
+        idx -= 1;
+    }
+    false
+}

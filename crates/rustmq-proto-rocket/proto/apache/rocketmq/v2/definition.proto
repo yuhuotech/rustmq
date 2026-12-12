@@ -1,0 +1,275 @@
+syntax = "proto3";
+
+package apache.rocketmq.v2;
+
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/duration.proto";
+
+enum FilterType {
+  FILTER_TYPE_UNSPECIFIED = 0;
+  TAG = 1;
+  SQL = 2;
+}
+
+message FilterExpression {
+  FilterType type = 1;
+  string expression = 2;
+}
+
+message RetryPolicy {
+  int32 max_attempts = 1;
+  oneof strategy {
+    ExponentialBackoff exponential_backoff = 2;
+    CustomizedBackoff customized_backoff = 3;
+  }
+}
+
+message ExponentialBackoff {
+  google.protobuf.Duration initial = 1;
+  google.protobuf.Duration max = 2;
+  float multiplier = 3;
+}
+
+message CustomizedBackoff {
+  repeated google.protobuf.Duration next = 1;
+}
+
+message Resource {
+  string resource_namespace = 1;
+  string name = 2;
+}
+
+message SubscriptionEntry {
+  Resource topic = 1;
+  FilterExpression expression = 2;
+}
+
+enum AddressScheme {
+  ADDRESS_SCHEME_UNSPECIFIED = 0;
+  IPv4 = 1;
+  IPv6 = 2;
+  DOMAIN_NAME = 3;
+}
+
+message Address {
+  string host = 1;
+  int32 port = 2;
+}
+
+message Endpoints {
+  AddressScheme scheme = 1;
+  repeated Address addresses = 2;
+}
+
+message Broker {
+  string name = 1;
+  int32 id = 2;
+  Endpoints endpoints = 3;
+}
+
+enum Permission {
+  PERMISSION_UNSPECIFIED = 0;
+  NONE = 1;
+  READ = 2;
+  WRITE = 3;
+  READ_WRITE = 4;
+}
+
+enum MessageType {
+  MESSAGE_TYPE_UNSPECIFIED = 0;
+  NORMAL = 1;
+  FIFO = 2;
+  DELAY = 3;
+  TRANSACTION = 4;
+}
+
+enum DigestType {
+  DIGEST_TYPE_UNSPECIFIED = 0;
+  CRC32 = 1;
+  MD5 = 2;
+  SHA1 = 3;
+}
+
+message Digest {
+  DigestType type = 1;
+  string checksum = 2;
+}
+
+enum ClientType {
+  CLIENT_TYPE_UNSPECIFIED = 0;
+  PRODUCER = 1;
+  PUSH_CONSUMER = 2;
+  SIMPLE_CONSUMER = 3;
+  PULL_CONSUMER = 4;
+  LITE_PUSH_CONSUMER = 5;
+}
+
+enum Encoding {
+  ENCODING_UNSPECIFIED = 0;
+  IDENTITY = 1;
+  GZIP = 2;
+}
+
+message MessageQueue {
+  Resource topic = 1;
+  int32 id = 2;
+  Permission permission = 3;
+  Broker broker = 4;
+  repeated MessageType accept_message_types = 5;
+}
+
+message DeadLetterQueue {
+  string topic = 1;
+  string message_id = 2;
+}
+
+message SystemProperties {
+  optional string tag = 1;
+  repeated string keys = 2;
+  string message_id = 3;
+  Digest body_digest = 4;
+  Encoding body_encoding = 5;
+  MessageType message_type = 6;
+  google.protobuf.Timestamp born_timestamp = 7;
+  string born_host = 8;
+  optional google.protobuf.Timestamp store_timestamp = 9;
+  string store_host = 10;
+  optional google.protobuf.Timestamp delivery_timestamp = 11;
+  optional string receipt_handle = 12;
+  int32 queue_id = 13;
+  optional int64 queue_offset = 14;
+  optional google.protobuf.Duration invisible_duration = 15;
+  int32 delivery_attempt = 16;
+  optional string message_group = 17;
+  optional string trace_context = 18;
+  optional google.protobuf.Duration orphaned_transaction_recovery_duration = 19;
+  optional DeadLetterQueue dead_letter_queue = 20;
+}
+
+message Message {
+  Resource topic = 1;
+  map<string, string> user_properties = 2;
+  SystemProperties system_properties = 3;
+  bytes body = 4;
+}
+
+message Assignment {
+  MessageQueue message_queue = 1;
+}
+
+enum TransactionResolution {
+  TRANSACTION_RESOLUTION_UNSPECIFIED = 0;
+  COMMIT = 1;
+  ROLLBACK = 2;
+}
+
+enum TransactionSource {
+  SOURCE_UNSPECIFIED = 0;
+  SOURCE_CLIENT = 1;
+  SOURCE_SERVER_CHECK = 2;
+}
+
+enum Code {
+  CODE_UNSPECIFIED = 0;
+  OK = 20000;
+  MULTIPLE_RESULTS = 30000;
+  BAD_REQUEST = 40000;
+  ILLEGAL_ACCESS_POINT = 40001;
+  ILLEGAL_TOPIC = 40002;
+  ILLEGAL_CONSUMER_GROUP = 40003;
+  ILLEGAL_MESSAGE_TAG = 40004;
+  ILLEGAL_MESSAGE_KEY = 40005;
+  ILLEGAL_MESSAGE_GROUP = 40006;
+  ILLEGAL_MESSAGE_PROPERTY_KEY = 40007;
+  INVALID_TRANSACTION_ID = 40008;
+  ILLEGAL_MESSAGE_ID = 40009;
+  ILLEGAL_FILTER_EXPRESSION = 40010;
+  ILLEGAL_INVISIBLE_TIME = 40011;
+  ILLEGAL_DELIVERY_TIME = 40012;
+  INVALID_RECEIPT_HANDLE = 40013;
+  MESSAGE_PROPERTY_CONFLICT_WITH_TYPE = 40014;
+  UNRECOGNIZED_CLIENT_TYPE = 40015;
+  MESSAGE_CORRUPTED = 40016;
+  CLIENT_ID_REQUIRED = 40017;
+  UNAUTHORIZED = 40100;
+  FORBIDDEN = 40300;
+  NOT_FOUND = 40400;
+  MESSAGE_NOT_FOUND = 40401;
+  TOPIC_NOT_FOUND = 40402;
+  CONSUMER_GROUP_NOT_FOUND = 40403;
+  REQUEST_TIMEOUT = 40800;
+  PAYLOAD_TOO_LARGE = 41300;
+  MESSAGE_BODY_TOO_LARGE = 41301;
+  PRECONDITION_FAILED = 42800;
+  TOO_MANY_REQUESTS = 42900;
+  INTERNAL_ERROR = 50000;
+  INTERNAL_SERVER_ERROR = 50001;
+  HA_NOT_AVAILABLE = 50002;
+  PROXY_TIMEOUT = 50400;
+  MASTER_PERSISTENCE_TIMEOUT = 50401;
+  SLAVE_PERSISTENCE_TIMEOUT = 50402;
+  UNSUPPORTED = 50500;
+  VERSION_UNSUPPORTED = 50501;
+  VERIFY_FIFO_MESSAGE_UNSUPPORTED = 50502;
+  FAILED_TO_CONSUME_MESSAGE = 60000;
+}
+
+message Status {
+  Code code = 1;
+  string message = 2;
+}
+
+enum Language {
+  LANGUAGE_UNSPECIFIED = 0;
+  JAVA = 1;
+  CPP = 2;
+  DOT_NET = 3;
+  GOLANG = 4;
+  RUST = 5;
+  PYTHON = 6;
+  PHP = 7;
+  NODE_JS = 8;
+  RUBY = 9;
+  OBJECTIVE_C = 10;
+  DART = 11;
+  KOTLIN = 12;
+}
+
+message UA {
+  Language language = 1;
+  string version = 2;
+  string platform = 3;
+  string hostname = 4;
+}
+
+message Publishing {
+  repeated Resource topics = 1;
+  int32 max_body_size = 2;
+  bool validate_message_type = 3;
+}
+
+message Subscription {
+  Resource group = 1;
+  repeated SubscriptionEntry subscriptions = 2;
+  optional bool fifo = 3;
+  optional int32 receive_batch_size = 4;
+  optional google.protobuf.Duration long_polling_timeout = 5;
+}
+
+message Metric {
+  bool on = 1;
+  optional Endpoints endpoints = 2;
+}
+
+message Settings {
+  optional ClientType client_type = 1;
+  optional Endpoints access_point = 2;
+  optional RetryPolicy backoff_policy = 3;
+  optional google.protobuf.Duration request_timeout = 4;
+  oneof pub_sub {
+    Publishing publishing = 5;
+    Subscription subscription = 6;
+  }
+  UA user_agent = 7;
+  Metric metric = 8;
+}
