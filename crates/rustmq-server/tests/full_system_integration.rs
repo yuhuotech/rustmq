@@ -15,7 +15,7 @@ use rustmq_proto_amqp::{
 };
 use rustmq_proto_rocket::proto::messaging_service_client::MessagingServiceClient;
 use rustmq_proto_rocket::proto::{
-    AckMessageEntry, AckMessageRequest, FilterExpression, FilterType, Message as ProtoMessage,
+    AckMessageEntry, AckMessageRequest, Code, FilterExpression, FilterType, Message as ProtoMessage,
     MessageQueue, QueryRouteRequest, ReceiveMessageRequest, Resource, SendMessageRequest,
     SystemProperties, receive_message_response,
 };
@@ -417,6 +417,10 @@ async fn standalone_all_protocols_live_simultaneously_and_recover_across_restart
         .await
         .unwrap()
         .into_inner();
+    assert_eq!(
+        route_5x.status.as_ref().map(|s| s.code),
+        Some(Code::Ok as i32)
+    );
     assert!(!route_5x.message_queues.is_empty());
 
     let send_5x = grpc_client
@@ -438,7 +442,15 @@ async fn standalone_all_protocols_live_simultaneously_and_recover_across_restart
         .await
         .unwrap()
         .into_inner();
+    assert_eq!(
+        send_5x.status.as_ref().map(|s| s.code),
+        Some(Code::Ok as i32)
+    );
     assert_eq!(send_5x.entries.len(), 1);
+    assert_eq!(
+        send_5x.entries[0].status.as_ref().map(|s| s.code),
+        Some(Code::Ok as i32)
+    );
 
     let mut recv_stream = grpc_client
         .receive_message(ReceiveMessageRequest {
@@ -513,7 +525,15 @@ async fn standalone_all_protocols_live_simultaneously_and_recover_across_restart
         .await
         .unwrap()
         .into_inner();
+    assert_eq!(
+        ack_resp.status.as_ref().map(|s| s.code),
+        Some(Code::Ok as i32)
+    );
     assert_eq!(ack_resp.entries.len(), 1);
+    assert_eq!(
+        ack_resp.entries[0].status.as_ref().map(|s| s.code),
+        Some(Code::Ok as i32)
+    );
 
     // 7. Shut down cleanly and restart from the SAME data dir: verify BOTH RabbitMQ and RocketMQ persisted state!
     server.shutdown().await.unwrap();

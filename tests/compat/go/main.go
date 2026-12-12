@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Azure/go-amqp"
@@ -144,7 +145,9 @@ func testAmqp091OfficialSDK() error {
 	}); err != nil {
 		return err
 	}
-	<-confirms
+	if c := <-confirms; !c.Ack {
+		return fmt.Errorf("consistent-hash publish nacked")
+	}
 	m3 := <-deliveries
 	if string(m3.Body) != "hashed-msg" {
 		return fmt.Errorf("consistent-hash delivery mismatch: %q", string(m3.Body))
@@ -164,7 +167,9 @@ func testAmqp091OfficialSDK() error {
 	}); err != nil {
 		return err
 	}
-	<-confirms
+	if c := <-confirms; !c.Ack {
+		return fmt.Errorf("delayed publish nacked")
+	}
 	dd, err := ch.Consume("go.delayed.q", "go-delay-c", true, false, false, false, nil)
 	if err != nil {
 		return err
@@ -264,13 +269,12 @@ func testRabbitMQStreamOfficialSDK() error {
 	}
 	chConfirm := prod.NotifyPublishConfirmation()
 	confirmDone := make(chan struct{})
-	var confirmed int
+	var confirmed atomic.Int32
 	go func() {
 		for batch := range chConfirm {
 			for _, c := range batch {
 				if c.IsConfirmed() {
-					confirmed++
-					if confirmed == 3 {
+					if confirmed.Add(1) == 3 {
 						close(confirmDone)
 						return
 					}
@@ -287,7 +291,7 @@ func testRabbitMQStreamOfficialSDK() error {
 	select {
 	case <-confirmDone:
 	case <-time.After(5 * time.Second):
-		return fmt.Errorf("timed out waiting for stream confirms (%d/3)", confirmed)
+		return fmt.Errorf("timed out waiting for stream confirms (%d/3)", confirmed.Load())
 	}
 	_ = prod.Close()
 
@@ -312,11 +316,17 @@ func testRabbitMQStreamOfficialSDK() error {
 	select {
 	case <-recvDone:
 	case <-time.After(5 * time.Second):
-		return fmt.Errorf("timed out waiting for stream deliveries (%v)", got)
+		mu.Lock()
+		gotCopy := append([]string(nil), got...)
+		mu.Unlock()
+		return fmt.Errorf("timed out waiting for stream deliveries (%v)", gotCopy)
 	}
 	_ = cons.Close()
 
-	log.Printf("[Go 3/7] PASS: rabbitmq/rabbitmq-stream-go-client (%v)", got)
+	mu.Lock()
+	gotFinal := append([]string(nil), got...)
+	mu.Unlock()
+	log.Printf("[Go 3/7] PASS: rabbitmq/rabbitmq-stream-go-client (%v)", gotFinal)
 	return nil
 }
 
@@ -329,7 +339,9 @@ func testMqttOfficialSDK() error {
 		SetUsername("guest").
 		SetPassword("guest")
 	client := mqtt.NewClient(opts)
-	if tok := client.Connect(); tok.WaitTimeout(5*time.Second) && tok.Error() != nil {
+	if tok := client.Connect(); !tok.WaitTimeout(5 * time.Second) {
+		return fmt.Errorf("mqtt connect timed out")
+	} else if tok.Error() != nil {
 		return fmt.Errorf("mqtt connect failed: %w", tok.Error())
 	}
 	defer client.Disconnect(250)
@@ -337,14 +349,20 @@ func testMqttOfficialSDK() error {
 	msgCh := make(chan string, 4)
 	if tok := client.Subscribe("iot/+/temp", 1, func(_ mqtt.Client, m mqtt.Message) {
 		msgCh <- fmt.Sprintf("%s=%s", m.Topic(), string(m.Payload()))
-	}); tok.WaitTimeout(5*time.Second) && tok.Error() != nil {
+	}); !tok.WaitTimeout(5 * time.Second) {
+		return fmt.Errorf("mqtt subscribe timed out")
+	} else if tok.Error() != nil {
 		return fmt.Errorf("mqtt subscribe failed: %w", tok.Error())
 	}
 
-	if tok := client.Publish("iot/lab1/temp", 1, false, "23.5C"); tok.WaitTimeout(5*time.Second) && tok.Error() != nil {
+	if tok := client.Publish("iot/lab1/temp", 1, false, "23.5C"); !tok.WaitTimeout(5 * time.Second) {
+		return fmt.Errorf("mqtt publish qos1 timed out")
+	} else if tok.Error() != nil {
 		return fmt.Errorf("mqtt publish qos1 failed: %w", tok.Error())
 	}
-	if tok := client.Publish("iot/lab2/temp", 2, false, "24.0C"); tok.WaitTimeout(5*time.Second) && tok.Error() != nil {
+	if tok := client.Publish("iot/lab2/temp", 2, false, "24.0C"); !tok.WaitTimeout(5 * time.Second) {
+		return fmt.Errorf("mqtt publish qos2 timed out")
+	} else if tok.Error() != nil {
 		return fmt.Errorf("mqtt publish qos2 failed: %w", tok.Error())
 	}
 
@@ -474,7 +492,10 @@ func testRocketMQ4xOfficialSDK() error {
 		log.Println("[Go 6/7] PASS: apache/rocketmq-client-go/v2")
 		return nil
 	case <-time.After(15 * time.Second):
-		return fmt.Errorf("rocketmq 4.x timed out, got %d/3", len(got))
+		mu.Lock()
+		count := len(got)
+		mu.Unlock()
+		return fmt.Errorf("rocketmq 4.x timed out, got %d/3", count)
 	}
 }
 
