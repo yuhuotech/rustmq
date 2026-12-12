@@ -69,7 +69,9 @@ pub(crate) struct StreamQueueLog {
     flush_policy: FlushPolicy,
     log: SegmentLog,
     index: FixedIndexLog<STREAM_INDEX_ENTRY_SIZE>,
-    write_lock: AsyncMutex<()>,
+    /// Guards log+index appends and stores the last written timestamp so index timestamps
+    /// remain monotonically non-decreasing for binary search (`StreamOffsetSpec::Timestamp`).
+    write_lock: AsyncMutex<u64>,
     notify: Arc<Notify>,
 }
 
@@ -88,6 +90,14 @@ impl StreamQueueLog {
             dir.join("index"),
             STREAM_INDEX_ENTRIES_PER_SEGMENT,
         )?;
+        let last_ts = if index.next_index() > index.min_index() {
+            index
+                .read(index.next_index() - 1)
+                .map(|raw| decode_index_entry(&raw).1)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         Ok(Self {
             vhost: vhost.to_owned(),
             name: name.to_owned(),
@@ -95,7 +105,7 @@ impl StreamQueueLog {
             flush_policy,
             log,
             index,
-            write_lock: AsyncMutex::new(()),
+            write_lock: AsyncMutex::new(last_ts),
             notify: Arc::new(Notify::new()),
         })
     }
@@ -137,18 +147,20 @@ impl StreamQueueLog {
         properties: &BasicProperties,
         body: &Bytes,
     ) -> Result<u64> {
-        let timestamp_ms = now_millis();
         let encoded = encode_stream_record(exchange, routing_key, properties, body)?;
 
-        // Serialize log + index appends so logical stream offsets match physical log order.
-        let _guard = self.write_lock.lock().await;
+        // Serialize log + index appends so logical stream offsets match physical log order,
+        // and capture timestamp AFTER acquiring the lock so timestamps stay monotonic.
+        let mut last_ts = self.write_lock.lock().await;
+        let timestamp_ms = now_millis().max(*last_ts);
         let loc = self.log.append(encoded).await?;
         let idx_entry = encode_index_entry(loc.offset, timestamp_ms);
         let offset = self.index.append(&idx_entry)?;
+        *last_ts = timestamp_ms;
         if matches!(self.flush_policy, FlushPolicy::Sync | FlushPolicy::GroupCommit) {
             self.index.sync()?;
         }
-        drop(_guard);
+        drop(last_ts);
 
         self.notify.notify_waiters();
         Ok(offset)

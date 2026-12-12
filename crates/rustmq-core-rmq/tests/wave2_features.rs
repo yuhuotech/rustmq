@@ -1622,3 +1622,370 @@ async fn jwt_isolation_anchored_scopes_nbf_and_nul_name_rejection() {
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn rmq_core_exclusive_cleanup_stream_guards_policy_types_quorum_overflow_nack_and_gc() {
+    let dir = tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let (storage, broker) = open_broker(&cfg);
+
+    // 1) Exclusive queue deleted then recreated by another connection must NOT be deleted when conn1 closes.
+    let (c1, ch1, _rx1) = register_channel(&broker, "/", "guest");
+    let (c2, ch2, _rx2) = register_channel(&broker, "/", "guest");
+    broker
+        .declare_queue(
+            Some(c1),
+            Some("guest"),
+            "/",
+            "reuse.excl",
+            QueueDeclareOptions {
+                exclusive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker
+        .delete_queue(Some(c1), Some("guest"), "/", "reuse.excl", false, false, false)
+        .unwrap();
+    broker
+        .declare_queue(
+            Some(c2),
+            Some("guest"),
+            "/",
+            "reuse.excl",
+            QueueDeclareOptions::default(),
+        )
+        .unwrap();
+    broker.close_connection(c1);
+    assert!(
+        broker.get_queue_stats("/", "reuse.excl").is_some(),
+        "closing conn1 must not delete conn2's recreated queue with the same name"
+    );
+
+    // 2) Stream delete_queue(if_empty=true) must fail when non-empty, and basic_get must return PRECONDITION_FAILED.
+    let mut sargs = FieldTable::new();
+    sargs.insert("x-queue-type".into(), FieldValue::LongString("stream".into()));
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "s.guard",
+            QueueDeclareOptions {
+                durable: true,
+                arguments: sargs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker
+        .stream_append("/", "s.guard", BasicProperties::default(), Bytes::from_static(b"m1"))
+        .await
+        .unwrap();
+    let del_err = broker
+        .delete_queue(None, Some("guest"), "/", "s.guard", false, true, false)
+        .unwrap_err();
+    assert_eq!(del_err.code, reply_code::PRECONDITION_FAILED);
+    let get_err = broker.basic_get(c2, ch2, "s.guard", true).await.unwrap_err();
+    assert_eq!(get_err.code, reply_code::PRECONDITION_FAILED);
+
+    // 3) matching_policy must respect classic_queues vs quorum_queues vs streams.
+    let mut pol_def = BTreeMap::new();
+    pol_def.insert("max-length".into(), json!(1));
+    broker
+        .put_policy(PolicyMeta {
+            vhost: "/".into(),
+            name: "quorum-only-limit".into(),
+            pattern: "^pol\\.".into(),
+            apply_to: "quorum_queues".into(),
+            definition: pol_def,
+            priority: 10,
+        })
+        .unwrap();
+    broker
+        .declare_queue(None, Some("guest"), "/", "pol.classic", QueueDeclareOptions::default())
+        .unwrap();
+    let mut qargs = FieldTable::new();
+    qargs.insert("x-queue-type".into(), FieldValue::LongString("quorum".into()));
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "pol.quorum",
+            QueueDeclareOptions {
+                durable: true,
+                arguments: qargs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for i in 0..2 {
+        for q in ["pol.classic", "pol.quorum"] {
+            broker
+                .management_publish(
+                    "guest",
+                    "/",
+                    PublishRequest {
+                        exchange: String::new(),
+                        routing_key: q.into(),
+                        mandatory: false,
+                        immediate: false,
+                        properties: BasicProperties::default(),
+                        body: Bytes::from(format!("m-{i}")),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        broker.get_queue_stats("/", "pol.classic").unwrap().messages_ready,
+        2,
+        "quorum_queues policy must not cap classic queues"
+    );
+    assert_eq!(
+        broker.get_queue_stats("/", "pol.quorum").unwrap().messages_ready,
+        1,
+        "quorum_queues policy must cap quorum queues"
+    );
+
+    // 4) Quorum queue reject-publish must reject BEFORE invoking quorum_commit_hook.
+    let mut qfull_args = FieldTable::new();
+    qfull_args.insert("x-queue-type".into(), FieldValue::LongString("quorum".into()));
+    qfull_args.insert("x-max-length".into(), FieldValue::LongInt(1));
+    qfull_args.insert(
+        "x-overflow".into(),
+        FieldValue::LongString("reject-publish".into()),
+    );
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "qq.full",
+            QueueDeclareOptions {
+                durable: true,
+                arguments: qfull_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let commit_calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&commit_calls);
+    broker.set_quorum_commit_hook(Some(Arc::new(move |_cmd| {
+        calls_ref.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    })));
+    let o1 = broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "qq.full".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"ok1"),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!o1.rejected_by_overflow);
+    assert_eq!(commit_calls.load(Ordering::SeqCst), 1);
+
+    let o2 = broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "qq.full".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"overflow2"),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(o2.rejected_by_overflow);
+    assert_eq!(
+        commit_calls.load(Ordering::SeqCst),
+        1,
+        "quorum_commit_hook must NOT replicate a message that will be rejected by x-overflow"
+    );
+    broker.set_quorum_commit_hook(None);
+
+    // 5) RmqCommand::Nack { requeue: false } must remove the item from in-memory q.store as well as KV.
+    let dir_nack = tempdir().unwrap();
+    let cfg_nack = test_config(dir_nack.path());
+    let (st_nack, br_nack) = open_broker(&cfg_nack);
+    br_nack
+        .declare_queue(None, Some("guest"), "/", "rep.nack", QueueDeclareOptions::default())
+        .unwrap();
+    br_nack
+        .apply_replicated_command(RmqCommand::Enqueue {
+            vhost: "/".into(),
+            queue: "rep.nack".into(),
+            exchange: String::new(),
+            routing_key: "rep.nack".into(),
+            properties: Box::new(BasicProperties::default()),
+            body: b"drop-me".to_vec(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(br_nack.get_queue_stats("/", "rep.nack").unwrap().messages_ready, 1);
+    br_nack
+        .apply_replicated_command(RmqCommand::Nack {
+            vhost: "/".into(),
+            queue: "rep.nack".into(),
+            message_id: 1,
+            requeue: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        br_nack.get_queue_stats("/", "rep.nack").unwrap().messages_ready,
+        0,
+        "replicated Nack(requeue=false) must remove message from in-memory queue store"
+    );
+    br_nack.shutdown().await.unwrap();
+    st_nack.shutdown().await.unwrap();
+
+    // 6) run_segment_gc must NOT truncate sealed segments referenced by pending_dead_letters.
+    let dir_gc = tempdir().unwrap();
+    let mut cfg_gc = test_config(dir_gc.path());
+    cfg_gc.storage.segment_size = ByteSize(4096);
+    cfg_gc.storage.group_commit_max_batch_bytes = ByteSize(4096);
+    let (st_gc, br_gc) = open_broker(&cfg_gc);
+    br_gc
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "dlx.sink",
+            QueueDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut dlx_args = FieldTable::new();
+    dlx_args.insert("x-dead-letter-exchange".into(), FieldValue::LongString(String::new()));
+    dlx_args.insert(
+        "x-dead-letter-routing-key".into(),
+        FieldValue::LongString("dlx.sink".into()),
+    );
+    dlx_args.insert("x-delivery-limit".into(), FieldValue::LongInt(1));
+    dlx_args.insert("x-queue-type".into(), FieldValue::LongString("quorum".into()));
+    br_gc
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "dlx.src",
+            QueueDeclareOptions {
+                durable: true,
+                arguments: dlx_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let p_props = BasicProperties {
+        delivery_mode: Some(2),
+        ..Default::default()
+    };
+    br_gc
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "dlx.src".into(),
+                mandatory: false,
+                immediate: false,
+                properties: p_props.clone(),
+                body: Bytes::from(vec![b'D'; 200]),
+            },
+        )
+        .await
+        .unwrap();
+    br_gc
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "pad.q",
+            QueueDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for _ in 0..6 {
+        br_gc
+            .management_publish(
+                "guest",
+                "/",
+                PublishRequest {
+                    exchange: String::new(),
+                    routing_key: "pad.q".into(),
+                    mandatory: false,
+                    immediate: false,
+                    properties: p_props.clone(),
+                    body: Bytes::from(vec![b'P'; 1800]),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let _ = br_gc
+        .management_get_messages("guest", "/", "pad.q", 10, false, false)
+        .await
+        .unwrap();
+    assert!(
+        !st_gc.rabbitmq_log().unwrap().sealed_segments().is_empty(),
+        "test setup must have rolled at least one sealed segment containing dlx.src message"
+    );
+
+    // Deliver on conn_dl, then close conn_dl so delivery_limit=1 queues it into pending_dead_letters.
+    let (cdl, chdl, mut rxdl) = register_channel(&br_gc, "/", "guest");
+    br_gc
+        .basic_consume(
+            cdl,
+            chdl,
+            ConsumeOptions {
+                queue: "dlx.src".into(),
+                consumer_tag: "dl-c".into(),
+                no_ack: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let _ = recv_deliver(&mut rxdl).await;
+    br_gc.close_connection(cdl);
+
+    // Run segment GC BEFORE maintenance drains pending_dead_letters!
+    let _ = br_gc.run_segment_gc().await.unwrap();
+    br_gc.run_maintenance_tick().await;
+
+    let dlx_msgs = br_gc
+        .management_get_messages("guest", "/", "dlx.sink", 5, false, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        dlx_msgs.len(),
+        1,
+        "run_segment_gc must not delete sealed segment still referenced by pending_dead_letters"
+    );
+    assert_eq!(dlx_msgs[0].body, Bytes::from(vec![b'D'; 200]));
+
+    br_gc.shutdown().await.unwrap();
+    st_gc.shutdown().await.unwrap();
+
+    let _ = ch1;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

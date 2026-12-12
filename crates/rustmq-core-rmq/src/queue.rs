@@ -334,8 +334,7 @@ impl PriorityMessageStore {
         if self.len == 0 {
             return None;
         }
-        if !self.fifo.is_empty() {
-            let pos = self.fifo.iter().position(&mut pred)?;
+        if let Some(pos) = self.fifo.iter().position(&mut pred) {
             let item = self.fifo.remove(pos)?;
             self.len -= 1;
             self.total_bytes = self.total_bytes.saturating_sub(item.storage.body_len());
@@ -564,5 +563,38 @@ mod tests {
             prepare_dead_letter_properties(&props, "q1", "ex", "rk", "expired", 2000).is_some(),
             "rejected followed by expired on same queue is not an auto-only DLX loop"
         );
+    }
+
+    #[test]
+    fn priority_store_pop_first_matching_checks_buckets_when_fifo_has_no_match() {
+        use std::sync::Arc;
+
+        use bytes::Bytes;
+
+        use super::{InMemoryPayload, MessageStorage, PriorityMessageStore, QueueItem};
+
+        let mut store = PriorityMessageStore::default();
+        let make_item = |id: u64, conn: u64| QueueItem {
+            msg_id: id,
+            exchange: String::new(),
+            routing_key: "rk".into(),
+            priority: 3,
+            redelivered: false,
+            delivery_count: 0,
+            origin_connection_id: Some(conn),
+            enqueue_ts_ms: 0,
+            expire_at_ms: None,
+            persisted_in_kv: false,
+            storage: MessageStorage::Memory(Arc::new(InMemoryPayload {
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"x"),
+            })),
+        };
+        store.push_back(make_item(1, 10), 0);
+        store.push_back(make_item(2, 20), 5);
+
+        let got = store.pop_first_matching(|it| it.origin_connection_id != Some(10));
+        assert_eq!(got.map(|it| it.msg_id), Some(2));
+        assert_eq!(store.len(), 1);
     }
 }
