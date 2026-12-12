@@ -1857,11 +1857,63 @@ impl GroupDriver {
         }
     }
 
+    async fn reconcile_persisted_snapshot_membership(
+        &mut self,
+        snap_idx: u64,
+        fallback_peers: &[PeerConfig],
+    ) -> bool {
+        let Some(mem_applier) = self.membership_applier.as_ref().map(Arc::clone) else {
+            return true;
+        };
+        if snap_idx == 0 || snap_idx <= self.applied_config_index {
+            return true;
+        }
+        let persisted_peers = match self.storage.load_snapshot().await {
+            Ok(snap) if !snap.peers.is_empty() => snap.peers,
+            Ok(_) => fallback_peers.to_vec(),
+            Err(e) => {
+                error!(
+                    group_id = self.group_id,
+                    index = snap_idx,
+                    error = %e,
+                    "failed to load persisted snapshot peers for membership reconciliation"
+                );
+                return false;
+            }
+        };
+        if persisted_peers.is_empty() {
+            return true;
+        }
+        if let Err(e) = mem_applier
+            .apply_snapshot_membership(snap_idx, &persisted_peers)
+            .await
+        {
+            error!(
+                group_id = self.group_id,
+                index = snap_idx,
+                error = %e,
+                "failed to reconcile cluster membership from persisted snapshot"
+            );
+            return false;
+        }
+        self.applied_config_index = snap_idx;
+        let new_peer_ids: Vec<u64> = persisted_peers.iter().map(|p| p.id).collect();
+        let _ = self.apply_peer_set_update(new_peer_ids).await;
+        true
+    }
+
     async fn deliver_pending_snapshot(&mut self, applier: &Arc<dyn StateMachineApplier>) -> bool {
         let snap_idx = self.storage.snapshot_index();
         if snap_idx <= self.delivered_snapshot_index || self.delivered_index >= snap_idx {
             return true;
         }
+        if !self
+            .reconcile_persisted_snapshot_membership(snap_idx, &[])
+            .await
+        {
+            return false;
+        }
+        self.commit_index = self.commit_index.max(snap_idx);
         match self.storage.load_snapshot().await {
             Ok(snap) => {
                 if let Err(e) = applier.apply_snapshot(self.group_id, snap.index, &snap.data) {
@@ -2118,6 +2170,23 @@ impl GroupDriver {
         if req.last_included_index <= self.commit_index
             || req.last_included_index <= self.storage.snapshot_index()
         {
+            // If a prior InstallSnapshot persisted snapshot N on disk but failed during
+            // membership reconciliation, retry membership apply BEFORE advancing commit_index
+            // or delivering to the state-machine applier.
+            let persisted_idx = self.storage.snapshot_index();
+            if persisted_idx > 0 {
+                if !self
+                    .reconcile_persisted_snapshot_membership(persisted_idx, &req.peers)
+                    .await
+                {
+                    self.publish_status();
+                    return InstallSnapshotResp {
+                        term: current_term,
+                        success: false,
+                    };
+                }
+                self.commit_index = self.commit_index.max(persisted_idx);
+            }
             // Ensure any registered applier has applied our persisted snapshot before acknowledging.
             let delivered = if let Some(applier) = self.appliers.get(self.group_id) {
                 self.deliver_pending_snapshot(&applier).await
@@ -2944,6 +3013,142 @@ mod tests {
             updated_peers.iter().map(|p| p.id).collect::<Vec<_>>(),
             vec![1, 2, 3],
             "Metadata Group 0 InstallSnapshot must update cluster membership topology"
+        );
+
+        handle.shutdown().await.unwrap();
+        transport.shutdown().await;
+    }
+
+    struct FlakyMembershipApplier {
+        peers: RwLock<Vec<PeerConfig>>,
+        fail_remaining: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MembershipApplier for FlakyMembershipApplier {
+        fn current_peers(&self) -> Vec<PeerConfig> {
+            self.peers.read().clone()
+        }
+
+        fn apply_config_change<'a>(
+            &'a self,
+            _index: u64,
+            entry: &'a ConfigChangeEntry,
+        ) -> MembershipFuture<'a> {
+            Box::pin(async move {
+                *self.peers.write() = entry.peers.clone();
+                Ok(())
+            })
+        }
+
+        fn apply_snapshot_membership<'a>(
+            &'a self,
+            _index: u64,
+            peers: &'a [PeerConfig],
+        ) -> MembershipFuture<'a> {
+            Box::pin(async move {
+                let prev = self.fail_remaining.try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |v| v.checked_sub(1),
+                );
+                if prev.is_ok() {
+                    return Err(RustMqError::Io(std::io::Error::other(
+                        "simulated transient membership KV failure",
+                    )));
+                }
+                *self.peers.write() = peers.to_vec();
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn install_snapshot_retries_membership_apply_and_maintains_commit_index_invariant() {
+        let dir = tempdir().unwrap();
+        let meta_kv = Arc::new(RedbKvStore::open(dir.path().join("meta.redb")).unwrap());
+        let wal_dir = dir.path().join("group-0");
+        let storage_cfg = StorageConfig::default();
+
+        let p1 = PeerConfig {
+            id: 1,
+            addr: "127.0.0.1:19201".parse().unwrap(),
+        };
+        let p2 = PeerConfig {
+            id: 2,
+            addr: "127.0.0.1:19202".parse().unwrap(),
+        };
+        let p3 = PeerConfig {
+            id: 3,
+            addr: "127.0.0.1:19203".parse().unwrap(),
+        };
+
+        let st = RaftGroupStorage::open(0, &wal_dir, &storage_cfg, Arc::clone(&meta_kv)).unwrap();
+        let (transport, listener) =
+            RaftTransport::bind(2, "127.0.0.1:0".parse().unwrap(), &[])
+                .await
+                .unwrap();
+        transport.start_server(listener, Arc::new(NoopDispatcher));
+
+        let appliers = Arc::new(ApplierRegistry::new());
+        let sm_applier = Arc::new(RecordingApplier {
+            events: Mutex::new(Vec::new()),
+        });
+        appliers.register_group(0, Arc::clone(&sm_applier) as Arc<dyn StateMachineApplier>);
+
+        let mem = Arc::new(FlakyMembershipApplier {
+            peers: RwLock::new(vec![p1.clone(), p2.clone()]),
+            fail_remaining: std::sync::atomic::AtomicUsize::new(1),
+        });
+        let handle = RaftGroupHandle::spawn_with_membership(
+            0,
+            2,
+            vec![1, 2],
+            st,
+            Arc::clone(&transport),
+            Arc::clone(&appliers),
+            Some(Arc::clone(&mem) as Arc<dyn MembershipApplier>),
+            0,
+        );
+
+        let snap_req = InstallSnapshotReq {
+            group_id: 0,
+            term: 4,
+            leader_id: 1,
+            last_included_index: 9,
+            last_included_term: 4,
+            peers: vec![p1.clone(), p2.clone(), p3.clone()],
+            data: b"meta-snap-9".to_vec(),
+        };
+
+        // 1st attempt: snapshot persists on disk, but membership apply fails -> must return success=false.
+        let r1 = handle.handle_install_snapshot(snap_req.clone()).await;
+        assert!(!r1.success, "1st InstallSnapshot must fail when membership apply fails");
+        assert_eq!(
+            mem.current_peers().iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        // 2nd attempt (retry with same index): must retry apply_snapshot_membership, advance commit_index,
+        // apply snapshot to state machine, and preserve last_applied <= commit_index!
+        let r2 = handle.handle_install_snapshot(snap_req).await;
+        assert!(r2.success, "2nd InstallSnapshot retry must succeed after transient failure clears");
+        assert_eq!(
+            mem.current_peers().iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "InstallSnapshot retry must apply persisted snapshot membership"
+        );
+        let st_now = handle.status();
+        assert!(
+            st_now.commit_index >= 9,
+            "commit_index must advance to snapshot_index=9, got {}",
+            st_now.commit_index
+        );
+        assert_eq!(st_now.applied_index, 9);
+        assert!(
+            st_now.applied_index <= st_now.commit_index,
+            "Raft invariant applied_index <= commit_index violated: {} > {}",
+            st_now.applied_index,
+            st_now.commit_index
         );
 
         handle.shutdown().await.unwrap();
