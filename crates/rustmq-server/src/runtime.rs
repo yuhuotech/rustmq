@@ -12,6 +12,7 @@ use rustmq_core_rmq::RabbitMqBroker;
 use rustmq_core_rocket::{ClusterBrokerEndpoint, RocketMqBroker};
 use rustmq_proto_amqp::{
     AMQP_PROTOCOL_HEADER, LinkSupervisor, handle_amqp091_stream, start_management_server,
+    start_management_tls_server,
 };
 use rustmq_proto_amqp10::{handle_amqp10_stream, is_amqp10_header};
 use rustmq_proto_mqtt::start_mqtt_server;
@@ -34,6 +35,9 @@ use tracing::{debug, error, info, warn};
 use crate::admin::{AdminState, build_router};
 use crate::backpressure::{ResourcePressureSnapshot, spawn_resource_watchdog};
 use crate::cluster_bridge::ClusterBridge;
+
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const AMQP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Actual local socket addresses bound by a running `RustMqServer` instance.
 #[derive(Debug, Clone, Serialize)]
@@ -96,88 +100,151 @@ impl RustMqServer {
                 None
             };
 
-        let tls_acceptor: Option<TlsAcceptor> = if cfg.tls.enabled {
+        let (tls_acceptor, grpc_tls_pem) = if cfg.tls.enabled {
             let cert_path = cfg.tls.cert_path.clone().ok_or_else(|| {
                 RustMqError::Config("tls.cert_path required when tls.enabled = true".into())
             })?;
             let key_path = cfg.tls.key_path.clone().ok_or_else(|| {
                 RustMqError::Config("tls.key_path required when tls.enabled = true".into())
             })?;
-            Some(build_tls_acceptor(&TlsServerOptions {
-                cert_path,
-                key_path,
+            let acceptor = build_tls_acceptor(&TlsServerOptions {
+                cert_path: cert_path.clone(),
+                key_path: key_path.clone(),
                 client_ca_path: cfg.tls.client_ca_path.clone(),
                 alpn_protocols: Vec::new(),
-            })?)
+            })?;
+            let grpc_pem = if cfg.rocketmq.enabled && cfg.tls.rocketmq_tls_enabled {
+                let cert = fs::read(&cert_path)?;
+                let key = fs::read(&key_path)?;
+                let client_ca = match cfg.tls.client_ca_path.as_ref() {
+                    Some(p) => Some(fs::read(p)?),
+                    None => None,
+                };
+                Some((cert, key, client_ca))
+            } else {
+                None
+            };
+            (Some(acceptor), grpc_pem)
         } else {
-            None
+            (None, None)
         };
 
         let storage = Arc::new(StorageHub::open(&cfg)?);
-        let cluster = ClusterNode::start(&cfg, storage.meta_kv()).await?;
-
-        let rabbitmq = if cfg.rabbitmq.enabled {
-            Some(RabbitMqBroker::open(&cfg, Arc::clone(&storage))?)
-        } else {
-            None
+        let cluster = match ClusterNode::start(&cfg, storage.meta_kv()).await {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = storage.shutdown().await;
+                return Err(e);
+            }
         };
 
-        let rocketmq = if cfg.rocketmq.enabled {
-            Some(RocketMqBroker::open(&cfg, Arc::clone(&storage))?)
-        } else {
-            None
-        };
+        let mut rabbitmq: Option<Arc<RabbitMqBroker>> = None;
+        let mut rocketmq: Option<Arc<RocketMqBroker>> = None;
 
-        // Bind all sockets upfront (Fail-Fast before spawning tasks).
-        let admin_listener = TcpListener::bind(cfg.observability.admin_listen_addr).await?;
-        let admin_addr = admin_listener.local_addr()?;
+        let init_result: Result<_> = async {
+            if cfg.rabbitmq.enabled {
+                rabbitmq = Some(RabbitMqBroker::open(&cfg, Arc::clone(&storage))?);
+            }
+            if cfg.rocketmq.enabled {
+                rocketmq = Some(RocketMqBroker::open(&cfg, Arc::clone(&storage))?);
+            }
+
+            // Bind all sockets upfront (Fail-Fast before spawning tasks).
+            let admin_listener = TcpListener::bind(cfg.observability.admin_listen_addr).await?;
+            let admin_addr = admin_listener.local_addr()?;
+
+            let (
+                amqp_listener,
+                amqps_listener,
+                mgmt_listener,
+                stream_listener,
+                mqtt_listener,
+                stomp_listener,
+            ) = if rabbitmq.is_some() {
+                let amqp = TcpListener::bind(cfg.rabbitmq.amqp_listen_addr).await?;
+                let amqps = if tls_acceptor.is_some()
+                    && let Some(addr) = cfg.rabbitmq.amqps_listen_addr
+                {
+                    Some(TcpListener::bind(addr).await?)
+                } else {
+                    None
+                };
+                let mgmt = TcpListener::bind(cfg.rabbitmq.management_listen_addr).await?;
+                let stream = if cfg.rabbitmq.stream_enabled {
+                    Some(TcpListener::bind(cfg.rabbitmq.stream_listen_addr).await?)
+                } else {
+                    None
+                };
+                let mqtt = if cfg.rabbitmq.mqtt_enabled {
+                    Some(TcpListener::bind(cfg.rabbitmq.mqtt_listen_addr).await?)
+                } else {
+                    None
+                };
+                let stomp = if cfg.rabbitmq.stomp_enabled {
+                    Some(TcpListener::bind(cfg.rabbitmq.stomp_listen_addr).await?)
+                } else {
+                    None
+                };
+                (Some(amqp), amqps, Some(mgmt), stream, mqtt, stomp)
+            } else {
+                (None, None, None, None, None, None)
+            };
+
+            let (namesrv_listener, broker_listener, vip_listener, grpc_listener) =
+                if rocketmq.is_some() {
+                    let namesrv = TcpListener::bind(cfg.rocketmq.namesrv_listen_addr).await?;
+                    let broker = TcpListener::bind(cfg.rocketmq.broker_listen_addr).await?;
+                    let vip = TcpListener::bind(cfg.rocketmq.vip_listen_addr).await?;
+                    let grpc = TcpListener::bind(cfg.rocketmq.grpc_proxy_listen_addr).await?;
+                    (Some(namesrv), Some(broker), Some(vip), Some(grpc))
+                } else {
+                    (None, None, None, None)
+                };
+
+            Ok((
+                admin_listener,
+                admin_addr,
+                amqp_listener,
+                amqps_listener,
+                mgmt_listener,
+                stream_listener,
+                mqtt_listener,
+                stomp_listener,
+                namesrv_listener,
+                broker_listener,
+                vip_listener,
+                grpc_listener,
+            ))
+        }
+        .await;
 
         let (
+            admin_listener,
+            admin_addr,
             amqp_listener,
             amqps_listener,
             mgmt_listener,
             stream_listener,
             mqtt_listener,
             stomp_listener,
-        ) = if rabbitmq.is_some() {
-            let amqp = TcpListener::bind(cfg.rabbitmq.amqp_listen_addr).await?;
-            let amqps = if tls_acceptor.is_some()
-                && let Some(addr) = cfg.rabbitmq.amqps_listen_addr
-            {
-                Some(TcpListener::bind(addr).await?)
-            } else {
-                None
-            };
-            let mgmt = TcpListener::bind(cfg.rabbitmq.management_listen_addr).await?;
-            let stream = if cfg.rabbitmq.stream_enabled {
-                Some(TcpListener::bind(cfg.rabbitmq.stream_listen_addr).await?)
-            } else {
-                None
-            };
-            let mqtt = if cfg.rabbitmq.mqtt_enabled {
-                Some(TcpListener::bind(cfg.rabbitmq.mqtt_listen_addr).await?)
-            } else {
-                None
-            };
-            let stomp = if cfg.rabbitmq.stomp_enabled {
-                Some(TcpListener::bind(cfg.rabbitmq.stomp_listen_addr).await?)
-            } else {
-                None
-            };
-            (Some(amqp), amqps, Some(mgmt), stream, mqtt, stomp)
-        } else {
-            (None, None, None, None, None, None)
-        };
-
-        let (namesrv_listener, broker_listener, vip_listener, grpc_listener) = if rocketmq.is_some()
-        {
-            let namesrv = TcpListener::bind(cfg.rocketmq.namesrv_listen_addr).await?;
-            let broker = TcpListener::bind(cfg.rocketmq.broker_listen_addr).await?;
-            let vip = TcpListener::bind(cfg.rocketmq.vip_listen_addr).await?;
-            let grpc = TcpListener::bind(cfg.rocketmq.grpc_proxy_listen_addr).await?;
-            (Some(namesrv), Some(broker), Some(vip), Some(grpc))
-        } else {
-            (None, None, None, None)
+            namesrv_listener,
+            broker_listener,
+            vip_listener,
+            grpc_listener,
+        ) = match init_result {
+            Ok(listeners) => listeners,
+            Err(e) => {
+                // Roll back ClusterNode, opened brokers, and storage locks on partial startup failure.
+                let _ = cluster.transfer_leadership_and_shutdown().await;
+                if let Some(rmq) = rabbitmq.take() {
+                    let _ = rmq.shutdown().await;
+                }
+                if let Some(rocket) = rocketmq.take() {
+                    let _ = rocket.shutdown().await;
+                }
+                let _ = storage.shutdown().await;
+                return Err(e);
+            }
         };
 
         let bound_addrs = BoundAddresses {
@@ -291,9 +358,14 @@ impl RustMqServer {
             if let Some(listener) = mgmt_listener {
                 let b = Arc::clone(rmq_broker);
                 let rx = shutdown_rx.clone();
+                let tls_opt = tls_acceptor.clone();
                 server_tasks.push(tokio::spawn(async move {
-                    if let Err(e) = start_management_server(listener, b, rx).await {
-                        error!(error = %e, "RabbitMQ Management HTTP server exited with error");
+                    let res = match tls_opt {
+                        Some(acc) => start_management_tls_server(listener, acc, b, rx).await,
+                        None => start_management_server(listener, b, rx).await,
+                    };
+                    if let Err(e) = res {
+                        error!(error = %e, "RabbitMQ Management HTTP/HTTPS server exited with error");
                     }
                 }));
             }
@@ -403,17 +475,6 @@ impl RustMqServer {
             if let Some(listener) = grpc_listener {
                 let b = Arc::clone(rocket_broker);
                 let rx = shutdown_rx.clone();
-                let grpc_tls_pem = if rocket_tls {
-                    let cert = fs::read(cfg.tls.cert_path.as_ref().expect("validated cert_path"))?;
-                    let key = fs::read(cfg.tls.key_path.as_ref().expect("validated key_path"))?;
-                    let client_ca = match cfg.tls.client_ca_path.as_ref() {
-                        Some(p) => Some(fs::read(p)?),
-                        None => None,
-                    };
-                    Some((cert, key, client_ca))
-                } else {
-                    None
-                };
                 server_tasks.push(tokio::spawn(async move {
                     let res = match grpc_tls_pem {
                         Some((cert, key, client_ca)) => {
@@ -575,29 +636,40 @@ async fn start_multiplexed_amqp_listener(
                     Ok((tcp, peer_addr)) => {
                         let _ = tcp.set_nodelay(true);
                         let broker_ref = Arc::clone(&broker);
-                        let conn_shutdown = shutdown.clone();
+                        let mut conn_shutdown = shutdown.clone();
                         let tls_ref = tls_acceptor.clone();
                         conns.spawn(async move {
                             let res = match tls_ref {
-                                Some(acc) => match acc.accept(tcp).await {
-                                    Ok(tls) => {
-                                        let stream = TransportStream::server_tls(tls);
-                                        let peer_cert_id = stream.peer_cert_fingerprint();
-                                        dispatch_amqp_stream(
-                                            stream,
-                                            peer_addr,
-                                            peer_cert_id,
-                                            amqp10_enabled,
-                                            broker_ref,
-                                            conn_shutdown,
-                                        )
-                                        .await
+                                Some(acc) => {
+                                    let hs = tokio::select! {
+                                        res = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(tcp)) => Some(res),
+                                        _ = conn_shutdown.changed() => None,
+                                    };
+                                    match hs {
+                                        Some(Ok(Ok(tls))) => {
+                                            let stream = TransportStream::server_tls(tls);
+                                            let peer_cert_id = stream.peer_cert_fingerprint();
+                                            dispatch_amqp_stream(
+                                                stream,
+                                                peer_addr,
+                                                peer_cert_id,
+                                                amqp10_enabled,
+                                                broker_ref,
+                                                conn_shutdown,
+                                            )
+                                            .await
+                                        }
+                                        Some(Ok(Err(e))) => {
+                                            debug!(peer = %peer_addr, error = %e, "AMQPS TLS handshake failed");
+                                            Ok(())
+                                        }
+                                        Some(Err(_)) => {
+                                            debug!(peer = %peer_addr, "AMQPS TLS handshake timed out");
+                                            Ok(())
+                                        }
+                                        None => Ok(()),
                                     }
-                                    Err(e) => {
-                                        debug!(peer = %peer_addr, error = %e, "AMQPS TLS handshake failed");
-                                        Ok(())
-                                    }
-                                },
+                                }
                                 None => {
                                     dispatch_amqp_stream(
                                         tcp,
@@ -654,9 +726,14 @@ where
 {
     let mut header = [0u8; 8];
     tokio::select! {
-        res = stream.read_exact(&mut header) => {
-            if res.is_err() {
-                return Ok(());
+        res = tokio::time::timeout(AMQP_HEADER_READ_TIMEOUT, stream.read_exact(&mut header)) => {
+            match res {
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) => return Ok(()),
+                Err(_) => {
+                    debug!(peer = %peer_addr, "AMQP protocol header read timed out");
+                    return Ok(());
+                }
             }
         }
         _ = shutdown.changed() => {
@@ -674,5 +751,56 @@ where
         Err(RustMqError::Protocol(format!(
             "unsupported AMQP protocol header from {peer_addr}: {header:?}"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustmq_config::{ClusterMode, PeerConfig};
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn server_start_failure_rolls_back_cluster_and_storage_locks_cleanly() {
+        let dir = tempdir().unwrap();
+        // Occupy a TCP port to force RustMqServer::start to fail AFTER ClusterNode::start.
+        let blocker = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied = blocker.local_addr().unwrap();
+
+        let raft_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raft_addr = raft_probe.local_addr().unwrap();
+        drop(raft_probe);
+
+        let mut cfg = RustMqConfig::default();
+        cfg.node.node_id = 1;
+        cfg.node.data_dir = dir.path().to_path_buf();
+        cfg.storage.disk_usage_watermark = 0.99;
+        cfg.cluster.mode = ClusterMode::Cluster;
+        cfg.cluster.raft_listen_addr = raft_addr;
+        cfg.cluster.default_replication_factor = 1;
+        cfg.cluster.data_shard_count = 1;
+        cfg.cluster.peers = vec![PeerConfig {
+            id: 1,
+            addr: raft_addr,
+        }];
+        cfg.observability.admin_listen_addr = occupied;
+        cfg.observability.prometheus_enabled = false;
+        cfg.rabbitmq.amqp_listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.rabbitmq.management_listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.rabbitmq.stream_enabled = false;
+        cfg.rabbitmq.mqtt_enabled = false;
+        cfg.rabbitmq.stomp_enabled = false;
+        cfg.rocketmq.enabled = false;
+
+        let err = RustMqServer::start(cfg.clone(), false).await;
+        assert!(err.is_err(), "start must fail on occupied admin port");
+
+        // Raft listener port and redb storage lock must be released immediately on rollback!
+        drop(blocker);
+        cfg.observability.admin_listen_addr = "127.0.0.1:0".parse().unwrap();
+        let srv = RustMqServer::start(cfg, false)
+            .await
+            .expect("retry on same data_dir and raft_listen_addr must succeed after startup rollback");
+        srv.shutdown().await.unwrap();
     }
 }

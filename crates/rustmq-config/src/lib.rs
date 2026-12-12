@@ -401,6 +401,21 @@ impl RustMqConfig {
 
     fn validate_tls(&self) -> Result<()> {
         if !self.tls.enabled {
+            if self.tls.raft_tls_enabled {
+                return Err(RustMqError::Config(
+                    "tls.raft_tls_enabled = true requires tls.enabled = true (refusing silent plaintext downgrade)".into(),
+                ));
+            }
+            if self.tls.rocketmq_tls_enabled {
+                return Err(RustMqError::Config(
+                    "tls.rocketmq_tls_enabled = true requires tls.enabled = true (refusing silent plaintext downgrade)".into(),
+                ));
+            }
+            if self.rabbitmq.enabled && self.rabbitmq.amqps_listen_addr.is_some() {
+                return Err(RustMqError::Config(
+                    "rabbitmq.amqps_listen_addr requires tls.enabled = true".into(),
+                ));
+            }
             return Ok(());
         }
         if self.tls.cert_path.is_none() || self.tls.key_path.is_none() {
@@ -726,5 +741,32 @@ mod tests {
         cfg.tls.cert_path = Some(PathBuf::from("/tmp/cert.pem"));
         cfg.tls.key_path = Some(PathBuf::from("/tmp/key.pem"));
         cfg.validate().expect("tls with cert+key should validate");
+    }
+
+    #[test]
+    fn rejects_sub_tls_options_when_master_tls_disabled() {
+        let mut cfg1 = RustMqConfig::default();
+        cfg1.tls.enabled = false;
+        cfg1.tls.raft_tls_enabled = true;
+        assert!(
+            cfg1.validate().is_err(),
+            "raft_tls_enabled=true with tls.enabled=false must fail instead of silent plaintext downgrade"
+        );
+
+        let mut cfg2 = RustMqConfig::default();
+        cfg2.tls.enabled = false;
+        cfg2.tls.rocketmq_tls_enabled = true;
+        assert!(
+            cfg2.validate().is_err(),
+            "rocketmq_tls_enabled=true with tls.enabled=false must fail instead of silent plaintext downgrade"
+        );
+
+        let mut cfg3 = RustMqConfig::default();
+        cfg3.tls.enabled = false;
+        cfg3.rabbitmq.amqps_listen_addr = Some("127.0.0.1:5671".parse().unwrap());
+        assert!(
+            cfg3.validate().is_err(),
+            "amqps_listen_addr with tls.enabled=false must fail instead of silently ignoring AMQPS"
+        );
     }
 }

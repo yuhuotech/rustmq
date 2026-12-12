@@ -130,14 +130,23 @@ pub async fn start_amqps_server(
                         let _ = tcp_stream.set_nodelay(true);
                         let acceptor = tls_acceptor.clone();
                         let broker_ref = Arc::clone(&broker);
-                        let conn_shutdown = shutdown.clone();
+                        let mut conn_shutdown = shutdown.clone();
                         conns.spawn(async move {
-                            let tls_stream = match acceptor.accept(tcp_stream).await {
-                                Ok(s) => s,
-                                Err(e) => {
+                            let hs = tokio::select! {
+                                res = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp_stream)) => Some(res),
+                                _ = conn_shutdown.changed() => None,
+                            };
+                            let tls_stream = match hs {
+                                Some(Ok(Ok(s))) => s,
+                                Some(Ok(Err(e))) => {
                                     debug!(peer = %peer_addr, error = %e, "AMQPS TLS handshake failed");
                                     return;
                                 }
+                                Some(Err(_)) => {
+                                    debug!(peer = %peer_addr, "AMQPS TLS handshake timed out");
+                                    return;
+                                }
+                                None => return,
                             };
                             let transport = TransportStream::server_tls(tls_stream);
                             let peer_cert_id = transport.peer_cert_fingerprint();

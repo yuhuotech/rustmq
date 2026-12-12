@@ -85,19 +85,30 @@ async fn start_broker_remoting_inner(
                     Ok((stream, peer)) => {
                         let _ = stream.set_nodelay(true);
                         let broker_ref = Arc::clone(&broker);
-                        let conn_shutdown = shutdown.clone();
+                        let mut conn_shutdown = shutdown.clone();
                         let tls_ref = tls.clone();
                         conns.spawn(async move {
                             let res = match tls_ref {
-                                Some(acceptor) => match acceptor.accept(stream).await {
-                                    Ok(tls_stream) => {
-                                        handle_broker_connection(tls_stream, peer, broker_ref, conn_shutdown).await
+                                Some(acceptor) => {
+                                    let hs = tokio::select! {
+                                        res = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)) => Some(res),
+                                        _ = conn_shutdown.changed() => None,
+                                    };
+                                    match hs {
+                                        Some(Ok(Ok(tls_stream))) => {
+                                            handle_broker_connection(tls_stream, peer, broker_ref, conn_shutdown).await
+                                        }
+                                        Some(Ok(Err(e))) => {
+                                            debug!(peer = %peer, error = %e, "Broker Remoting TLS handshake failed");
+                                            return;
+                                        }
+                                        Some(Err(_)) => {
+                                            debug!(peer = %peer, "Broker Remoting TLS handshake timed out");
+                                            return;
+                                        }
+                                        None => return,
                                     }
-                                    Err(e) => {
-                                        debug!(peer = %peer, error = %e, "Broker Remoting TLS handshake failed");
-                                        return;
-                                    }
-                                },
+                                }
                                 None => handle_broker_connection(stream, peer, broker_ref, conn_shutdown).await,
                             };
                             if let Err(e) = res {
