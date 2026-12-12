@@ -107,10 +107,12 @@ struct ConnectionRuntime {
 
 const MAX_TX_ACTIONS: usize = 10_000;
 const MAX_TX_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_MANAGEMENT_GET_BYTES: usize = 64 * 1024 * 1024;
 
 struct ChannelRuntime {
     conn_id: u64,
     channel_id: u16,
+    generation: u64,
     vhost: String,
     user: String,
     prefetch_count: u16,
@@ -127,7 +129,7 @@ struct ChannelRuntime {
     unacked: BTreeMap<u64, UnackedEntry>,
     consumers: HashMap<String, String>,
     direct_reply_queue: Option<String>,
-    event_tx: mpsc::UnboundedSender<(u16, ChannelEvent)>,
+    event_tx: mpsc::UnboundedSender<(u16, u64, ChannelEvent)>,
 }
 
 struct DelayedItem {
@@ -160,7 +162,10 @@ struct ExchangeRuntime {
     had_source_bindings: bool,
 }
 
-type OutboundEvent = (mpsc::UnboundedSender<(u16, ChannelEvent)>, (u16, ChannelEvent));
+type OutboundEvent = (
+    mpsc::UnboundedSender<(u16, u64, ChannelEvent)>,
+    (u16, u64, ChannelEvent),
+);
 
 struct BrokerState {
     vhosts: BTreeMap<String, VHostMeta>,
@@ -183,6 +188,7 @@ struct BrokerState {
     delayed: BTreeMap<(u64, u64), DelayedItem>,
     connections: BTreeMap<u64, ConnectionRuntime>,
     channels: BTreeMap<(u64, u16), ChannelRuntime>,
+    next_channel_generation: u64,
     /// Key: `(vhost, exchange_name)` -> cached sorted ring for `x-consistent-hash` exchanges.
     consistent_hash_rings: HashMap<(String, String), Arc<ConsistentHashRing>>,
     /// Dead-letter tasks queued by synchronous paths (e.g. channel close exceeding `x-delivery-limit`).
@@ -204,6 +210,7 @@ impl BrokerState {
             delayed: BTreeMap::new(),
             connections: BTreeMap::new(),
             channels: BTreeMap::new(),
+            next_channel_generation: 1,
             consistent_hash_rings: HashMap::new(),
             pending_dead_letters: Vec::new(),
         }
@@ -1871,6 +1878,7 @@ impl RabbitMqBroker {
                                 ch.event_tx.clone(),
                                 (
                                     ch.channel_id,
+                                    ch.generation,
                                     ChannelEvent::ConsumerCancelled {
                                         consumer_tag: c.consumer_tag.clone(),
                                     },
@@ -2382,8 +2390,8 @@ impl RabbitMqBroker {
         &self,
         conn_id: u64,
         channel_id: u16,
-        event_tx: mpsc::UnboundedSender<(u16, ChannelEvent)>,
-    ) -> RmqResult<()> {
+        event_tx: mpsc::UnboundedSender<(u16, u64, ChannelEvent)>,
+    ) -> RmqResult<u64> {
         let mut state = self.state.lock();
         let (vhost, user) = {
             let Some(conn) = state.connections.get_mut(&conn_id) else {
@@ -2403,11 +2411,14 @@ impl RabbitMqBroker {
             (conn.vhost.clone(), conn.user.clone())
         };
 
+        let generation = state.next_channel_generation;
+        state.next_channel_generation = state.next_channel_generation.wrapping_add(1).max(1);
         state.channels.insert(
             (conn_id, channel_id),
             ChannelRuntime {
                 conn_id,
                 channel_id,
+                generation,
                 vhost,
                 user,
                 prefetch_count: 0,
@@ -2427,7 +2438,7 @@ impl RabbitMqBroker {
                 event_tx,
             },
         );
-        Ok(())
+        Ok(generation)
     }
 
     pub fn set_channel_flow(&self, conn_id: u64, channel_id: u16, active: bool) -> RmqResult<bool> {
@@ -3393,6 +3404,7 @@ impl RabbitMqBroker {
                     ch.event_tx.clone(),
                     (
                         ch.channel_id,
+                        ch.generation,
                         ChannelEvent::ConsumerCancelled {
                             consumer_tag: c.consumer_tag.clone(),
                         },
@@ -4507,9 +4519,9 @@ impl RabbitMqBroker {
                             .lock()
                             .channels
                             .get(&(conn_id, channel_id))
-                            .map(|c| c.event_tx.clone());
-                        if let Some(tx) = sender {
-                            let _ = tx.send((channel_id, ChannelEvent::Return(ret)));
+                            .map(|c| (c.event_tx.clone(), c.generation));
+                        if let Some((tx, generation)) = sender {
+                            let _ = tx.send((channel_id, generation, ChannelEvent::Return(ret)));
                         }
                     }
                 }
@@ -4825,9 +4837,9 @@ impl RabbitMqBroker {
         channel_id: u16,
         mut req: PublishRequest,
     ) -> RmqResult<PublishOutcome> {
-        let (vhost, user, confirm_seq, tx_buffered, event_tx) = {
+        let (vhost, user, confirm_seq, tx_buffered, event_tx, channel_gen) = {
             let mut state = self.state.lock();
-            let (vhost, user, event_tx, direct_reply_queue) = {
+            let (vhost, user, event_tx, channel_gen, direct_reply_queue) = {
                 let Some(ch) = state.channels.get(&(conn_id, channel_id)) else {
                     return Err(AmqpError::channel_error(60, 40, "channel not open"));
                 };
@@ -4835,6 +4847,7 @@ impl RabbitMqBroker {
                     ch.vhost.clone(),
                     ch.user.clone(),
                     ch.event_tx.clone(),
+                    ch.generation,
                     ch.direct_reply_queue.clone(),
                 )
             };
@@ -4933,7 +4946,7 @@ impl RabbitMqBroker {
             } else {
                 None
             };
-            (vhost, user, confirm_seq, false, event_tx)
+            (vhost, user, confirm_seq, false, event_tx, channel_gen)
         };
 
         let _ = tx_buffered;
@@ -4943,7 +4956,7 @@ impl RabbitMqBroker {
 
         // Per RabbitMQ spec: send Basic.Return BEFORE Basic.Ack/Nack (Publisher Confirm).
         if let Some(ret) = outcome.returned.clone() {
-            let _ = event_tx.send((channel_id, ChannelEvent::Return(ret)));
+            let _ = event_tx.send((channel_id, channel_gen, ChannelEvent::Return(ret)));
         }
 
         if let Some(seq) = confirm_seq {
@@ -4958,7 +4971,7 @@ impl RabbitMqBroker {
                     multiple: false,
                 }
             };
-            let _ = event_tx.send((channel_id, ev));
+            let _ = event_tx.send((channel_id, channel_gen, ev));
             return Ok(outcome);
         }
 
@@ -5978,8 +5991,17 @@ impl RabbitMqBroker {
         requeue: bool,
         reject: bool,
     ) -> RmqResult<Vec<GetMessageResult>> {
-        self.management_get_messages_inner(Some(user), None, vhost, queue, count, requeue, reject)
-            .await
+        self.management_get_messages_inner(
+            Some(user),
+            None,
+            vhost,
+            queue,
+            count,
+            requeue,
+            reject,
+            MAX_MANAGEMENT_GET_BYTES,
+        )
+        .await
     }
 
     /// Management API queue get authenticated with a full `UserMeta` (session-isolated JWT).
@@ -5992,6 +6014,31 @@ impl RabbitMqBroker {
         requeue: bool,
         reject: bool,
     ) -> RmqResult<Vec<GetMessageResult>> {
+        self.management_get_messages_as_bounded(
+            user,
+            vhost,
+            queue,
+            count,
+            requeue,
+            reject,
+            MAX_MANAGEMENT_GET_BYTES,
+        )
+        .await
+    }
+
+    /// Bounded variant of `management_get_messages_as` capping total returned payload bytes
+    /// before popping additional messages so unreturned messages are never lost.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn management_get_messages_as_bounded(
+        &self,
+        user: &UserMeta,
+        vhost: &str,
+        queue: &str,
+        count: usize,
+        requeue: bool,
+        reject: bool,
+        max_bytes: usize,
+    ) -> RmqResult<Vec<GetMessageResult>> {
         self.management_get_messages_inner(
             None,
             Some(user),
@@ -6000,6 +6047,7 @@ impl RabbitMqBroker {
             count,
             requeue,
             reject,
+            max_bytes,
         )
         .await
     }
@@ -6014,6 +6062,7 @@ impl RabbitMqBroker {
         count: usize,
         requeue: bool,
         reject: bool,
+        max_bytes: usize,
     ) -> RmqResult<Vec<GetMessageResult>> {
         let mut dead_letters = Vec::new();
         let mut results = Vec::new();
@@ -6051,24 +6100,42 @@ impl RabbitMqBroker {
                         .get(&(vhost.to_owned(), queue.to_owned()))
                         .cloned()
                     {
-                        let first = slog.first_offset();
+                        let mut cursor = slog.first_offset();
                         let next = slog.next_offset();
-                        let records = slog.read_records(first, count)?;
-                        let total = records.len();
-                        for (i, rec) in records.into_iter().enumerate() {
-                            let remaining = next.saturating_sub(rec.entry.offset + 1) as u32;
-                            q.messages_get += 1;
-                            results.push(GetMessageResult {
-                                delivery_tag: (i + 1) as u64,
-                                redelivered: false,
-                                exchange: rec.exchange,
-                                routing_key: rec.routing_key,
-                                message_count: remaining,
-                                properties: rec.entry.properties,
-                                body: rec.entry.body,
-                            });
+                        let mut total_bytes = 0usize;
+                        while results.len() < count && cursor < next {
+                            if !results.is_empty() && total_bytes >= max_bytes {
+                                break;
+                            }
+                            let batch_want = (count - results.len()).min(64);
+                            let records = slog.read_records(cursor, batch_want)?;
+                            if records.is_empty() {
+                                break;
+                            }
+                            for rec in records {
+                                if !results.is_empty()
+                                    && total_bytes.saturating_add(rec.entry.body.len()) > max_bytes
+                                {
+                                    cursor = next;
+                                    break;
+                                }
+                                cursor = rec.entry.offset + 1;
+                                total_bytes = total_bytes.saturating_add(rec.entry.body.len());
+                                let remaining = next.saturating_sub(rec.entry.offset + 1) as u32;
+                                q.messages_get += 1;
+                                let dtag = (results.len() + 1) as u64;
+                                results.push(GetMessageResult {
+                                    delivery_tag: dtag,
+                                    redelivered: false,
+                                    exchange: rec.exchange,
+                                    routing_key: rec.routing_key,
+                                    message_count: remaining,
+                                    properties: rec.entry.properties,
+                                    body: rec.entry.body,
+                                });
+                            }
                         }
-                        if total > 0 {
+                        if !results.is_empty() {
                             q.touch();
                         }
                     }
@@ -6097,7 +6164,11 @@ impl RabbitMqBroker {
                 }
 
                 let mut load_err = None;
+                let mut total_bytes = 0usize;
                 for i in 0..count {
+                    if !results.is_empty() && total_bytes >= max_bytes {
+                        break;
+                    }
                     let Some(mut item) = q.store.pop_front() else {
                         break;
                     };
@@ -6111,6 +6182,14 @@ impl RabbitMqBroker {
                             break;
                         }
                     };
+                    if !results.is_empty()
+                        && total_bytes.saturating_add(body.len()) > max_bytes
+                    {
+                        // Leave this message untouched in the queue so requeue=false never loses data.
+                        q.store.push_front(item, limits.max_priority);
+                        break;
+                    }
+                    total_bytes = total_bytes.saturating_add(body.len());
                     if item.delivery_count > 0 {
                         properties
                             .headers
@@ -6879,7 +6958,11 @@ impl RabbitMqBroker {
 
                 events.push((
                     ch.event_tx.clone(),
-                    (consumer.channel_id, ChannelEvent::Deliver(delivered)),
+                    (
+                        consumer.channel_id,
+                        ch.generation,
+                        ChannelEvent::Deliver(delivered),
+                    ),
                 ));
                 dtag
             };
@@ -7006,7 +7089,11 @@ impl RabbitMqBroker {
 
                 events.push((
                     ch.event_tx.clone(),
-                    (consumer.channel_id, ChannelEvent::Deliver(delivered)),
+                    (
+                        consumer.channel_id,
+                        ch.generation,
+                        ChannelEvent::Deliver(delivered),
+                    ),
                 ));
 
                 if let Some(q) = state

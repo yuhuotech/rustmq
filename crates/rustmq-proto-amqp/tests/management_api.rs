@@ -784,3 +784,132 @@ async fn monitoring_plus_policymaker_cannot_access_other_vhost_policies_or_param
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn export_definitions_omits_exclusive_queues_and_bindings_for_clean_reimport() {
+    use rustmq_core_rmq::QueueDeclareOptions;
+
+    let dir = tempdir().unwrap();
+    let mut cfg = RustMqConfig::default();
+    cfg.node.data_dir = dir.path().join("data");
+    cfg.storage.segment_size = ByteSize(1024 * 1024);
+    cfg.storage.group_commit_max_batch_bytes = ByteSize(256 * 1024);
+    cfg.rocketmq.enabled = false;
+    cfg.validate().unwrap();
+
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    // Register an active connection and declare an exclusive queue + binding alongside a durable queue.
+    let conn_id = broker.register_connection(rustmq_core_rmq::ConnectionRegistration {
+        vhost: "/".into(),
+        user: "guest".into(),
+        peer_host: "127.0.0.1".into(),
+        peer_port: 44444,
+        client_properties: FieldTable::new(),
+        frame_max: 131_072,
+        heartbeat: 60,
+    });
+    let excl = broker
+        .declare_queue(
+            Some(conn_id),
+            Some("guest"),
+            "/",
+            "",
+            QueueDeclareOptions {
+                durable: false,
+                exclusive: true,
+                auto_delete: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker
+        .bind_queue(
+            Some(conn_id),
+            Some("guest"),
+            "/",
+            &excl.queue,
+            "amq.direct",
+            "excl-rk",
+            FieldTable::new(),
+        )
+        .unwrap();
+
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "durable.keep",
+            QueueDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker
+        .bind_queue(
+            None,
+            Some("guest"),
+            "/",
+            "durable.keep",
+            "amq.direct",
+            "keep-rk",
+            FieldTable::new(),
+        )
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let b_ref = Arc::clone(&broker);
+    let srv_handle = tokio::spawn(async move {
+        start_management_server(listener, b_ref, shutdown_rx)
+            .await
+            .unwrap();
+    });
+
+    let admin = Some(("guest", "guest"));
+    let (st, exported_body) = http_request(addr, "GET", "/api/definitions", admin, None).await;
+    assert_eq!(st, 200);
+    let exported: serde_json::Value = serde_json::from_str(&exported_body).unwrap();
+    let exported_queues = exported["queues"].as_array().unwrap();
+    assert!(
+        !exported_queues
+            .iter()
+            .any(|q| q["name"].as_str() == Some(excl.queue.as_str())),
+        "export_definitions must omit exclusive queues"
+    );
+    assert!(
+        exported_queues
+            .iter()
+            .any(|q| q["name"].as_str() == Some("durable.keep"))
+    );
+    let exported_bindings = exported["bindings"].as_array().unwrap();
+    assert!(
+        !exported_bindings
+            .iter()
+            .any(|b| b["destination"].as_str() == Some(excl.queue.as_str())),
+        "export_definitions must omit bindings targeting exclusive queues"
+    );
+
+    // Re-importing exported definitions while the exclusive queue is still live must succeed (204).
+    let (st_reimport, err_body) = http_request(
+        addr,
+        "POST",
+        "/api/definitions",
+        admin,
+        Some(&exported_body),
+    )
+    .await;
+    assert_eq!(
+        st_reimport, 204,
+        "re-importing exported definitions must succeed while exclusive queues exist, body={err_body}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_handle.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

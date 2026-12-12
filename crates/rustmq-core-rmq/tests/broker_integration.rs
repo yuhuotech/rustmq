@@ -40,7 +40,7 @@ fn register_and_open_channel(
     broker: &RabbitMqBroker,
     vhost: &str,
     user: &str,
-) -> (u64, u16, mpsc::UnboundedReceiver<(u16, ChannelEvent)>) {
+) -> (u64, u16, mpsc::UnboundedReceiver<(u16, u64, ChannelEvent)>) {
     let conn_id = broker.register_connection(ConnectionRegistration {
         vhost: vhost.into(),
         user: user.into(),
@@ -484,7 +484,7 @@ async fn overflow_behaviors_and_x_expires_and_delayed_exchange() {
         .unwrap();
     assert!(matches!(
         rx.recv().await,
-        Some((1, ChannelEvent::ConfirmAck { delivery_tag: 1, .. }))
+        Some((1, _, ChannelEvent::ConfirmAck { delivery_tag: 1, .. }))
     ));
 
     broker
@@ -504,7 +504,7 @@ async fn overflow_behaviors_and_x_expires_and_delayed_exchange() {
         .unwrap();
     assert!(matches!(
         rx.recv().await,
-        Some((1, ChannelEvent::ConfirmNack { delivery_tag: 2, .. }))
+        Some((1, _, ChannelEvent::ConfirmNack { delivery_tag: 2, .. }))
     ));
 
     // 2. x-delayed-message exchange delays routing until x-delay elapses.
@@ -841,21 +841,21 @@ async fn e2e_cycle_detection_alternate_exchange_cc_bcc_and_replication() {
     // Both consumers hold 1 message (prefetch=1), 3rd remains ready in queue.
     let ev1 = rx1.recv().await.unwrap();
     let ev2 = rx2.recv().await.unwrap();
-    assert!(matches!(ev1, (1, ChannelEvent::Deliver(ref d)) if d.body == Bytes::from_static(b"m1")));
-    assert!(matches!(ev2, (1, ChannelEvent::Deliver(ref d)) if d.body == Bytes::from_static(b"m2")));
+    assert!(matches!(ev1, (1, _, ChannelEvent::Deliver(ref d)) if d.body == Bytes::from_static(b"m1")));
+    assert!(matches!(ev2, (1, _, ChannelEvent::Deliver(ref d)) if d.body == Bytes::from_static(b"m2")));
     assert_eq!(broker_a.get_queue_stats("/", "rr-q").unwrap().messages_ready, 1);
 
     // Disconnect c1 without acking -> m1 is requeued to head with redelivered=true.
     broker_a.close_connection(c1);
     // Ack m2 on c2 -> c2 immediately receives requeued m1 with redelivered=true!
     let dtag2 = match ev2 {
-        (_, ChannelEvent::Deliver(d)) => d.delivery_tag,
+        (_, _, ChannelEvent::Deliver(d)) => d.delivery_tag,
         _ => unreachable!(),
     };
     broker_a.basic_ack(c2, ch2, dtag2, false).unwrap();
     let redelivered = rx2.recv().await.unwrap();
     match redelivered {
-        (_, ChannelEvent::Deliver(d)) => {
+        (_, _, ChannelEvent::Deliver(d)) => {
             assert_eq!(d.body, Bytes::from_static(b"m1"));
             assert!(d.redelivered, "requeued message after disconnect must have redelivered=true");
         }
@@ -1352,7 +1352,7 @@ async fn direct_reply_to_vhost_cleanup_tx_atomicity_and_auto_delete_cascade() {
         .unwrap();
 
     let srv_msg = match rx_srv.recv().await.unwrap() {
-        (_, ChannelEvent::Deliver(d)) => d,
+        (_, _, ChannelEvent::Deliver(d)) => d,
         other => panic!("expected Deliver to RPC server, got {other:?}"),
     };
     let rewritten_reply = srv_msg
@@ -1380,7 +1380,7 @@ async fn direct_reply_to_vhost_cleanup_tx_atomicity_and_auto_delete_cascade() {
         .await
         .unwrap();
     let reply_msg = match rx_client.recv().await.unwrap() {
-        (_, ChannelEvent::Deliver(d)) => d,
+        (_, _, ChannelEvent::Deliver(d)) => d,
         other => panic!("expected direct reply delivery, got {other:?}"),
     };
     assert_eq!(reply_msg.body, Bytes::from_static(b"pong"));
@@ -1706,7 +1706,7 @@ async fn diamond_e2e_ae_delayed_bcc_zero_ttl_stream_purge_and_queue_arg_validati
         .await
         .expect("x-message-ttl=0 must deliver immediately to ready consumer")
         .unwrap();
-    assert!(matches!(got, (_, ChannelEvent::Deliver(d)) if d.body == Bytes::from_static(b"instant")));
+    assert!(matches!(got, (_, _, ChannelEvent::Deliver(d)) if d.body == Bytes::from_static(b"instant")));
 
     // 4) Stream queue must reject purge_queue with PRECONDITION_FAILED.
     let mut stream_args = FieldTable::new();
@@ -1785,6 +1785,82 @@ async fn diamond_e2e_ae_delayed_bcc_zero_ttl_stream_purge_and_queue_arg_validati
             .queue_type,
         rustmq_core_rmq::QueueType::Quorum
     );
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn channel_generations_advance_on_reopen_and_management_get_byte_cap_preserves_remaining() {
+    let dir = tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    // 1) Reopening the same channel ID produces a strictly newer generation.
+    let conn = broker.register_connection(ConnectionRegistration {
+        vhost: "/".into(),
+        user: "guest".into(),
+        peer_host: "127.0.0.1".into(),
+        peer_port: 50001,
+        client_properties: FieldTable::new(),
+        frame_max: 131_072,
+        heartbeat: 60,
+    });
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let gen1 = broker.open_channel(conn, 1, tx.clone()).unwrap();
+    broker.close_channel(conn, 1);
+    let gen2 = broker.open_channel(conn, 1, tx).unwrap();
+    assert_ne!(gen1, gen2, "reopening channel 1 must allocate a fresh generation");
+
+    // 2) management_get_messages_as_bounded stops at byte budget without dropping unreturned messages.
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "bounded-mgmt-get",
+            QueueDeclareOptions::default(),
+        )
+        .unwrap();
+    for i in 0..4u8 {
+        broker
+            .basic_publish(
+                conn,
+                1,
+                PublishRequest {
+                    exchange: String::new(),
+                    routing_key: "bounded-mgmt-get".into(),
+                    mandatory: false,
+                    immediate: false,
+                    properties: BasicProperties::default(),
+                    body: Bytes::from(vec![b'a' + i; 1024]),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let guest = broker.get_user("guest").unwrap();
+    // Request up to 10 messages with requeue=false but cap total payload bytes to 2048 -> returns 2, keeps 2!
+    let batch1 = broker
+        .management_get_messages_as_bounded(&guest, "/", "bounded-mgmt-get", 10, false, false, 2048)
+        .await
+        .unwrap();
+    assert_eq!(batch1.len(), 2);
+    assert_eq!(batch1[0].body[0], b'a');
+    assert_eq!(batch1[1].body[0], b'b');
+    assert_eq!(
+        broker.get_queue_stats("/", "bounded-mgmt-get").unwrap().messages_ready,
+        2,
+        "unreturned messages beyond byte cap must remain intact in the queue"
+    );
+    let batch2 = broker
+        .management_get_messages_as_bounded(&guest, "/", "bounded-mgmt-get", 10, false, false, 2048)
+        .await
+        .unwrap();
+    assert_eq!(batch2.len(), 2);
+    assert_eq!(batch2[0].body[0], b'c');
+    assert_eq!(batch2[1].body[0], b'd');
 
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();

@@ -1173,3 +1173,247 @@ async fn amqp091_simultaneous_channel_close_and_unsolicited_close_ok() {
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn amqp091_hardens_body_cap_handshake_frames_heartbeat_and_empty_queue_name() {
+    let dir = tempdir().unwrap();
+    // Server heartbeat_secs = 0 so we also test client-proposed heartbeat negotiation.
+    let (addr, broker, storage, shutdown_tx, handle) = spawn_test_amqp_server(dir.path(), 0).await;
+
+    // 1) Non-method frame sent in place of Connection.TuneOk must be rejected with UNEXPECTED_FRAME.
+    {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(&AMQP_PROTOCOL_HEADER).await.unwrap();
+        let _start = read_frame(&mut s, 131_072).await.unwrap();
+        let start_ok = AmqpMethod::ConnectionStartOk {
+            client_properties: FieldTable::new(),
+            mechanism: "PLAIN".into(),
+            response: b"\0guest\0guest".to_vec(),
+            locale: "en_US".into(),
+        };
+        write_frame(&mut s, &RawFrame::method(0, start_ok.encode()))
+            .await
+            .unwrap();
+        s.flush().await.unwrap();
+        let _tune = read_frame(&mut s, 131_072).await.unwrap();
+        // Send a FRAME_HEADER (type=2) carrying valid TuneOk bytes on channel 0!
+        let fake_tune_ok = AmqpMethod::ConnectionTuneOk {
+            channel_max: 2047,
+            frame_max: 131_072,
+            heartbeat: 0,
+        };
+        write_frame(&mut s, &RawFrame::header(0, fake_tune_ok.encode()))
+            .await
+            .unwrap();
+        s.flush().await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut s, 131_072))
+            .await
+            .expect("server must reject non-method TuneOk frame")
+            .unwrap();
+        assert!(
+            matches!(
+                AmqpMethod::decode(&reply.payload).unwrap(),
+                AmqpMethod::ConnectionClose {
+                    reply_code: reply_code::UNEXPECTED_FRAME,
+                    ..
+                }
+            ),
+            "expected UNEXPECTED_FRAME for non-method TuneOk"
+        );
+    }
+
+    // 2) Server heartbeat=0 + client TuneOk(heartbeat=1) must honor client's 1s heartbeat and send heartbeats.
+    {
+        let mut hb_client =
+            RawAmqpClient::connect(addr, "guest", "guest", "/", "PLAIN", 131_072, 1).await;
+        let hb_frame = tokio::time::timeout(
+            Duration::from_millis(1500),
+            read_frame(&mut hb_client.stream, 131_072),
+        )
+        .await
+        .expect("server must honor client-proposed heartbeat when server heartbeat_secs=0")
+        .unwrap();
+        assert_eq!(hb_frame.frame_type, FRAME_HEARTBEAT);
+        assert_eq!(hb_frame.channel, 0);
+        drop(hb_client);
+    }
+
+    // 3) Per-channel last_declared_queue resolution for empty queue name "".
+    {
+        let mut client =
+            RawAmqpClient::connect(addr, "guest", "guest", "/", "PLAIN", 131_072, 0).await;
+        client.open_channel(1).await;
+        client.open_channel(2).await;
+
+        // Channel 2 has never declared a queue -> Basic.Get("") must soft-error with NOT_FOUND (404).
+        client
+            .send_method(
+                2,
+                AmqpMethod::BasicGet {
+                    reserved_1: 0,
+                    queue: String::new(),
+                    no_ack: true,
+                },
+            )
+            .await;
+        let (ch, m) = client.next_method().await;
+        assert_eq!(ch, 2);
+        assert!(
+            matches!(
+                m,
+                AmqpMethod::ChannelClose {
+                    reply_code: reply_code::NOT_FOUND,
+                    ..
+                }
+            ),
+            "empty queue name without prior declare must return NOT_FOUND, got {m:?}"
+        );
+        client.send_method(2, AmqpMethod::ChannelCloseOk).await;
+
+        // Channel 1 declares server-named queue "".
+        client
+            .send_method(
+                1,
+                AmqpMethod::QueueDeclare {
+                    reserved_1: 0,
+                    queue: String::new(),
+                    passive: false,
+                    durable: false,
+                    exclusive: true,
+                    auto_delete: true,
+                    nowait: false,
+                    arguments: FieldTable::new(),
+                },
+            )
+            .await;
+        let gen_name = match client.next_method().await {
+            (1, AmqpMethod::QueueDeclareOk { queue, .. }) => queue,
+            other => panic!("expected QueueDeclareOk, got {other:?}"),
+        };
+        assert!(gen_name.starts_with("amq.gen-"));
+
+        // Bind, publish, Basic.Get, Purge, and Delete using queue = "".
+        client
+            .send_method(
+                1,
+                AmqpMethod::QueueBind {
+                    reserved_1: 0,
+                    queue: String::new(),
+                    exchange: "amq.direct".into(),
+                    routing_key: "empty-q-rk".into(),
+                    nowait: false,
+                    arguments: FieldTable::new(),
+                },
+            )
+            .await;
+        assert_eq!(client.next_method().await, (1, AmqpMethod::QueueBindOk));
+
+        client
+            .publish(
+                1,
+                "amq.direct",
+                "empty-q-rk",
+                false,
+                BasicProperties::default(),
+                Bytes::from_static(b"via-empty-name"),
+            )
+            .await;
+        client
+            .send_method(
+                1,
+                AmqpMethod::BasicGet {
+                    reserved_1: 0,
+                    queue: String::new(),
+                    no_ack: true,
+                },
+            )
+            .await;
+        assert!(matches!(
+            client.next_method().await,
+            (1, AmqpMethod::BasicGetOk { .. })
+        ));
+        let (_p, body, _) = client.read_content(1).await;
+        assert_eq!(body, Bytes::from_static(b"via-empty-name"));
+
+        client
+            .send_method(
+                1,
+                AmqpMethod::QueuePurge {
+                    reserved_1: 0,
+                    queue: String::new(),
+                    nowait: false,
+                },
+            )
+            .await;
+        assert_eq!(
+            client.next_method().await,
+            (1, AmqpMethod::QueuePurgeOk { message_count: 0 })
+        );
+
+        client
+            .send_method(
+                1,
+                AmqpMethod::QueueDelete {
+                    reserved_1: 0,
+                    queue: String::new(),
+                    if_unused: false,
+                    if_empty: false,
+                    nowait: false,
+                },
+            )
+            .await;
+        assert_eq!(
+            client.next_method().await,
+            (1, AmqpMethod::QueueDeleteOk { message_count: 0 })
+        );
+        drop(client);
+    }
+
+    // 4) Oversized Basic.Publish ContentHeader (> 64 MiB) must be rejected immediately.
+    {
+        let mut client =
+            RawAmqpClient::connect(addr, "guest", "guest", "/", "PLAIN", 131_072, 0).await;
+        client.open_channel(1).await;
+        client
+            .send_method(
+                1,
+                AmqpMethod::BasicPublish {
+                    reserved_1: 0,
+                    exchange: String::new(),
+                    routing_key: "oversized".into(),
+                    mandatory: false,
+                    immediate: false,
+                },
+            )
+            .await;
+        let hdr = encode_content_header(&ContentHeader {
+            class_id: BASIC_CLASS_ID,
+            weight: 0,
+            body_size: 64 * 1024 * 1024 + 1,
+            properties: BasicProperties::default(),
+        });
+        write_frame(&mut client.stream, &RawFrame::header(1, hdr))
+            .await
+            .unwrap();
+        client.stream.flush().await.unwrap();
+        let (ch, m) = tokio::time::timeout(Duration::from_secs(2), client.next_method())
+            .await
+            .expect("server must close connection on >64MiB ContentHeader");
+        assert_eq!(ch, 0);
+        assert!(
+            matches!(
+                m,
+                AmqpMethod::ConnectionClose {
+                    reply_code: reply_code::CONTENT_TOO_LARGE,
+                    ..
+                }
+            ),
+            "expected CONTENT_TOO_LARGE Connection.Close, got {m:?}"
+        );
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = handle.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

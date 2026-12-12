@@ -1996,9 +1996,15 @@ async fn export_definitions(auth: AuthUser, State(broker): State<AppState>) -> R
         .filter(|e| !is_builtin_exchange_name(&e.name))
         .map(exchange_to_json)
         .collect();
-    let queues: Vec<JsonValue> = broker
-        .list_queues(None)
+    let all_queues = broker.list_queues(None);
+    let exclusive_queues: std::collections::HashSet<(String, String)> = all_queues
+        .iter()
+        .filter(|q| q.meta.exclusive)
+        .map(|q| (q.meta.vhost.clone(), q.meta.name.clone()))
+        .collect();
+    let queues: Vec<JsonValue> = all_queues
         .into_iter()
+        .filter(|q| !q.meta.exclusive)
         .map(|q| {
             json!({
                 "name": q.meta.name,
@@ -2012,6 +2018,10 @@ async fn export_definitions(auth: AuthUser, State(broker): State<AppState>) -> R
     let bindings: Vec<JsonValue> = broker
         .list_explicit_bindings(None)
         .into_iter()
+        .filter(|b| {
+            !(b.destination_type == rustmq_core_rmq::BindingDestinationType::Queue
+                && exclusive_queues.contains(&(b.vhost.clone(), b.destination.clone())))
+        })
         .map(binding_to_json)
         .collect();
 

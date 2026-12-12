@@ -807,7 +807,7 @@ async fn cross_protocol_mqtt_and_amqp_interop_via_amq_topic() {
         MqttPacket::PubAck(PubAckLike::success(1))
     );
 
-    let (_ch, amqp_ev) = timeout(IO_TIMEOUT, amqp_rx.recv())
+    let (_ch, _gen, amqp_ev) = timeout(IO_TIMEOUT, amqp_rx.recv())
         .await
         .expect("AMQP consumer timed out")
         .expect("AMQP channel closed");

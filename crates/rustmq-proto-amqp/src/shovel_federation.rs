@@ -1155,7 +1155,7 @@ async fn run_shovel_session(
             loop {
                 tokio::select! {
                     maybe_ev = rx.recv() => {
-                        let Some((_, ev)) = maybe_ev else { break };
+                        let Some((_, _, ev)) = maybe_ev else { break };
                         match ev {
                             ChannelEvent::Deliver(msg) => {
                                 let (ex, rk) = spec.effective_dest(&msg.routing_key);
@@ -1291,7 +1291,7 @@ async fn run_shovel_session(
             loop {
                 tokio::select! {
                     maybe_ev = rx.recv() => {
-                        let Some((_, ev)) = maybe_ev else { break };
+                        let Some((_, _, ev)) = maybe_ev else { break };
                         match ev {
                             ChannelEvent::Deliver(msg) => {
                                 let (ex, rk) = spec.effective_dest(&msg.routing_key);
@@ -1730,7 +1730,7 @@ async fn run_federation_session(
             loop {
                 tokio::select! {
                     maybe_ev = rx.recv() => {
-                        let Some((_, ev)) = maybe_ev else { break };
+                        let Some((_, _, ev)) = maybe_ev else { break };
                         match ev {
                             ChannelEvent::Deliver(msg) => {
                                 forward_federated_message(
@@ -1962,12 +1962,14 @@ impl Drop for LocalConnGuard {
     }
 }
 
+type LinkEventRx = mpsc::UnboundedReceiver<(u16, u64, ChannelEvent)>;
+
 fn subscribe_local_queue(
     broker: &Arc<RabbitMqBroker>,
     vhost: &str,
     link_name: &str,
     queue: &str,
-) -> Result<(u64, mpsc::UnboundedReceiver<(u16, ChannelEvent)>)> {
+) -> Result<(u64, LinkEventRx)> {
     let conn_id = broker.register_internal_link_connection(vhost, link_name);
     let (tx, rx) = mpsc::unbounded_channel();
     if let Err(e) = broker.open_channel(conn_id, LINK_CHANNEL_ID, tx) {
@@ -1993,7 +1995,6 @@ fn subscribe_local_queue(
     Ok((conn_id, rx))
 }
 
-#[allow(clippy::type_complexity)]
 fn subscribe_local_exchange_federation(
     broker: &Arc<RabbitMqBroker>,
     upstream_vhost: &str,
@@ -2001,12 +2002,7 @@ fn subscribe_local_exchange_federation(
     link_name: &str,
     exchange: &str,
     local_cluster: &str,
-) -> Result<(
-    u64,
-    mpsc::UnboundedReceiver<(u16, ChannelEvent)>,
-    String,
-    HashSet<String>,
-)> {
+) -> Result<(u64, LinkEventRx, String, HashSet<String>)> {
     let conn_id = broker.register_internal_link_connection(upstream_vhost, link_name);
     let (tx, rx) = mpsc::unbounded_channel();
     if let Err(e) = broker.open_channel(conn_id, LINK_CHANNEL_ID, tx) {

@@ -236,6 +236,8 @@ pub async fn read_frame_buffered<R: AsyncRead + Unpin>(
             if buf.capacity().saturating_sub(buf.len()) < needed {
                 buf.reserve(needed);
             }
+        } else if buf.capacity().saturating_sub(buf.len()) < 4096 {
+            buf.reserve(8192);
         }
 
         let n = reader.read_buf(buf).await.map_err(FrameReadError::Io)?;
@@ -246,11 +248,33 @@ pub async fn read_frame_buffered<R: AsyncRead + Unpin>(
 }
 
 /// Write a single frame to `writer` (caller controls flushing for batch efficiency).
+///
+/// Small frames (methods, headers, heartbeats) are assembled into a stack buffer for a single
+/// `write_all` call with zero heap allocation; larger frames write header/payload/end directly
+/// to avoid copying the payload into a temporary heap buffer.
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &RawFrame,
 ) -> io::Result<()> {
-    let mut buf = BytesMut::with_capacity(FRAME_OVERHEAD + frame.payload.len());
-    encode_frame(frame, &mut buf);
-    writer.write_all(&buf).await
+    const STACK_PAYLOAD_LIMIT: usize = 512;
+    let size = frame.payload.len();
+    if size <= STACK_PAYLOAD_LIMIT {
+        let mut stack = [0u8; FRAME_OVERHEAD + STACK_PAYLOAD_LIMIT];
+        stack[0] = frame.frame_type;
+        stack[1..3].copy_from_slice(&frame.channel.to_be_bytes());
+        stack[3..7].copy_from_slice(&(size as u32).to_be_bytes());
+        if size > 0 {
+            stack[7..7 + size].copy_from_slice(&frame.payload);
+        }
+        stack[7 + size] = FRAME_END;
+        return writer.write_all(&stack[..FRAME_OVERHEAD + size]).await;
+    }
+
+    let mut header = [0u8; 7];
+    header[0] = frame.frame_type;
+    header[1..3].copy_from_slice(&frame.channel.to_be_bytes());
+    header[3..7].copy_from_slice(&(size as u32).to_be_bytes());
+    writer.write_all(&header).await?;
+    writer.write_all(&frame.payload).await?;
+    writer.write_all(&[FRAME_END]).await
 }

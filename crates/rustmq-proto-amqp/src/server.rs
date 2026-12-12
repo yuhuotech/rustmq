@@ -23,11 +23,13 @@ use crate::codec::{
 };
 use crate::frame::{
     AMQP_PROTOCOL_HEADER, FRAME_BODY, FRAME_HEADER, FRAME_HEARTBEAT, FRAME_METHOD, FrameReadError,
-    MIN_FRAME_MAX, RawFrame, read_frame, split_body_frames, write_frame,
+    MIN_FRAME_MAX, RawFrame, read_frame_buffered, split_body_frames, write_frame,
 };
 use crate::method::AmqpMethod;
 
 const DEFAULT_CHANNEL_MAX: u16 = 2047;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_MESSAGE_BODY_SIZE: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 struct ClientCapabilities {
@@ -46,9 +48,37 @@ struct PendingPublish {
     body: BytesMut,
 }
 
-#[derive(Default)]
 struct ChannelIoState {
+    generation: u64,
+    last_declared_queue: Option<String>,
     pending_publish: Option<PendingPublish>,
+}
+
+impl ChannelIoState {
+    fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            last_declared_queue: None,
+            pending_publish: None,
+        }
+    }
+}
+
+async fn await_handshake<F, T>(
+    deadline: tokio::time::Instant,
+    shutdown: &mut watch::Receiver<bool>,
+    fut: F,
+) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    if *shutdown.borrow() {
+        return None;
+    }
+    tokio::select! {
+        res = tokio::time::timeout_at(deadline, fut) => res.ok(),
+        _ = shutdown.changed() => None,
+    }
 }
 
 /// Start the AMQP 0-9-1 TCP server accepting connections until `shutdown` signals `true`.
@@ -204,20 +234,34 @@ pub async fn handle_amqp091_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    if *shutdown.borrow() {
+        return Ok(());
+    }
+    let handshake_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+
     // 1. Validate exact AMQP 0-9-1 protocol header.
     let proto_hdr = match first_8_bytes {
         Some(hdr) => hdr,
         None => {
             let mut hdr = [0u8; 8];
-            if stream.read_exact(&mut hdr).await.is_err() {
-                return Ok(());
+            match await_handshake(handshake_deadline, &mut shutdown, stream.read_exact(&mut hdr))
+                .await
+            {
+                Some(Ok(_)) => hdr,
+                _ => return Ok(()),
             }
-            hdr
         }
     };
     if proto_hdr != AMQP_PROTOCOL_HEADER {
-        let _ = stream.write_all(&AMQP_PROTOCOL_HEADER).await;
-        let _ = stream.flush().await;
+        let _ = await_handshake(
+            handshake_deadline,
+            &mut shutdown,
+            async {
+                let _ = stream.write_all(&AMQP_PROTOCOL_HEADER).await;
+                let _ = stream.flush().await;
+            },
+        )
+        .await;
         return Err(RustMqError::Protocol(format!(
             "invalid AMQP protocol header from {peer_addr}: {proto_hdr:?}"
         )));
@@ -236,20 +280,50 @@ where
         mechanisms: mechanisms.into(),
         locales: "en_US".into(),
     };
-    send_method_and_flush(&mut stream, 0, &start_method).await?;
+    match await_handshake(
+        handshake_deadline,
+        &mut shutdown,
+        send_method_and_flush(&mut stream, 0, &start_method),
+    )
+    .await
+    {
+        Some(Ok(())) => {}
+        Some(Err(e)) => return Err(e.into()),
+        None => return Ok(()),
+    }
 
     let server_frame_max = broker.config().frame_max.max(MIN_FRAME_MAX);
     let server_heartbeat = broker.config().heartbeat_secs;
+    let mut read_buf = BytesMut::with_capacity(64 * 1024);
 
     // 3. Receive Connection.StartOk and authenticate.
-    let start_ok_frame = match read_frame(&mut stream, server_frame_max).await {
-        Ok(f) => f,
-        Err(_) => return Ok(()),
+    let start_ok_frame = match await_handshake(
+        handshake_deadline,
+        &mut shutdown,
+        read_frame_buffered(&mut stream, &mut read_buf, server_frame_max),
+    )
+    .await
+    {
+        Some(Ok(f)) => f,
+        Some(Err(FrameReadError::Protocol(err))) => {
+            let _ = await_handshake(
+                handshake_deadline,
+                &mut shutdown,
+                send_connection_close(&mut stream, &err),
+            )
+            .await;
+            return Ok(());
+        }
+        _ => return Ok(()),
     };
     if start_ok_frame.channel != 0 || start_ok_frame.frame_type != FRAME_METHOD {
-        send_connection_close(
-            &mut stream,
-            &AmqpError::unexpected_frame("expected Connection.StartOk on channel 0"),
+        let _ = await_handshake(
+            handshake_deadline,
+            &mut shutdown,
+            send_connection_close(
+                &mut stream,
+                &AmqpError::unexpected_frame("expected Connection.StartOk on channel 0"),
+            ),
         )
         .await;
         return Ok(());
@@ -263,15 +337,24 @@ where
             ..
         }) => (client_properties, mechanism, response),
         Ok(_) => {
-            send_connection_close(
-                &mut stream,
-                &AmqpError::unexpected_frame("expected Connection.StartOk"),
+            let _ = await_handshake(
+                handshake_deadline,
+                &mut shutdown,
+                send_connection_close(
+                    &mut stream,
+                    &AmqpError::unexpected_frame("expected Connection.StartOk"),
+                ),
             )
             .await;
             return Ok(());
         }
         Err(err) => {
-            send_connection_close(&mut stream, &err).await;
+            let _ = await_handshake(
+                handshake_deadline,
+                &mut shutdown,
+                send_connection_close(&mut stream, &err),
+            )
+            .await;
             return Ok(());
         }
     };
@@ -294,7 +377,12 @@ where
                         "ACCESS_REFUSED - Login was refused using authentication mechanism {mechanism}"
                     ),
                 );
-                send_connection_close(&mut stream, &err).await;
+                let _ = await_handshake(
+                    handshake_deadline,
+                    &mut shutdown,
+                    send_connection_close(&mut stream, &err),
+                )
+                .await;
             }
             return Ok(());
         }
@@ -307,23 +395,64 @@ where
         frame_max: server_frame_max,
         heartbeat: server_heartbeat,
     };
-    send_method_and_flush(&mut stream, 0, &tune).await?;
+    match await_handshake(
+        handshake_deadline,
+        &mut shutdown,
+        send_method_and_flush(&mut stream, 0, &tune),
+    )
+    .await
+    {
+        Some(Ok(())) => {}
+        Some(Err(e)) => return Err(e.into()),
+        None => return Ok(()),
+    }
 
-    let tune_ok_frame = match read_frame(&mut stream, server_frame_max).await {
-        Ok(f) => f,
-        Err(_) => return Ok(()),
+    let tune_ok_frame = match await_handshake(
+        handshake_deadline,
+        &mut shutdown,
+        read_frame_buffered(&mut stream, &mut read_buf, server_frame_max),
+    )
+    .await
+    {
+        Some(Ok(f)) => f,
+        Some(Err(FrameReadError::Protocol(err))) => {
+            let _ = await_handshake(
+                handshake_deadline,
+                &mut shutdown,
+                send_connection_close(&mut stream, &err),
+            )
+            .await;
+            return Ok(());
+        }
+        _ => return Ok(()),
     };
+    if tune_ok_frame.channel != 0 || tune_ok_frame.frame_type != FRAME_METHOD {
+        let _ = await_handshake(
+            handshake_deadline,
+            &mut shutdown,
+            send_connection_close(
+                &mut stream,
+                &AmqpError::unexpected_frame("expected Connection.TuneOk on channel 0"),
+            ),
+        )
+        .await;
+        return Ok(());
+    }
     let (client_channel_max, client_frame_max, client_heartbeat) =
         match AmqpMethod::decode(&tune_ok_frame.payload) {
             Ok(AmqpMethod::ConnectionTuneOk {
                 channel_max,
                 frame_max,
                 heartbeat,
-            }) if tune_ok_frame.channel == 0 => (channel_max, frame_max, heartbeat),
+            }) => (channel_max, frame_max, heartbeat),
             _ => {
-                send_connection_close(
-                    &mut stream,
-                    &AmqpError::unexpected_frame("expected Connection.TuneOk on channel 0"),
+                let _ = await_handshake(
+                    handshake_deadline,
+                    &mut shutdown,
+                    send_connection_close(
+                        &mut stream,
+                        &AmqpError::unexpected_frame("expected Connection.TuneOk on channel 0"),
+                    ),
                 )
                 .await;
                 return Ok(());
@@ -331,12 +460,16 @@ where
         };
 
     if client_frame_max != 0 && client_frame_max < MIN_FRAME_MAX {
-        send_connection_close(
-            &mut stream,
-            &AmqpError::syntax_error(
-                10,
-                31,
-                format!("SYNTAX_ERROR - frame_max {client_frame_max} below minimum {MIN_FRAME_MAX}"),
+        let _ = await_handshake(
+            handshake_deadline,
+            &mut shutdown,
+            send_connection_close(
+                &mut stream,
+                &AmqpError::syntax_error(
+                    10,
+                    31,
+                    format!("SYNTAX_ERROR - frame_max {client_frame_max} below minimum {MIN_FRAME_MAX}"),
+                ),
             ),
         )
         .await;
@@ -348,18 +481,47 @@ where
     let heartbeat = negotiate_heartbeat(server_heartbeat, client_heartbeat);
 
     // 5. Read Connection.Open and validate virtual host access.
-    let open_frame = match read_frame(&mut stream, frame_max).await {
-        Ok(f) => f,
-        Err(_) => return Ok(()),
-    };
-    let vhost = match AmqpMethod::decode(&open_frame.payload) {
-        Ok(AmqpMethod::ConnectionOpen { virtual_host, .. }) if open_frame.channel == 0 => {
-            virtual_host
+    let open_frame = match await_handshake(
+        handshake_deadline,
+        &mut shutdown,
+        read_frame_buffered(&mut stream, &mut read_buf, frame_max),
+    )
+    .await
+    {
+        Some(Ok(f)) => f,
+        Some(Err(FrameReadError::Protocol(err))) => {
+            let _ = await_handshake(
+                handshake_deadline,
+                &mut shutdown,
+                send_connection_close(&mut stream, &err),
+            )
+            .await;
+            return Ok(());
         }
-        _ => {
+        _ => return Ok(()),
+    };
+    if open_frame.channel != 0 || open_frame.frame_type != FRAME_METHOD {
+        let _ = await_handshake(
+            handshake_deadline,
+            &mut shutdown,
             send_connection_close(
                 &mut stream,
                 &AmqpError::unexpected_frame("expected Connection.Open on channel 0"),
+            ),
+        )
+        .await;
+        return Ok(());
+    }
+    let vhost = match AmqpMethod::decode(&open_frame.payload) {
+        Ok(AmqpMethod::ConnectionOpen { virtual_host, .. }) => virtual_host,
+        _ => {
+            let _ = await_handshake(
+                handshake_deadline,
+                &mut shutdown,
+                send_connection_close(
+                    &mut stream,
+                    &AmqpError::unexpected_frame("expected Connection.Open on channel 0"),
+                ),
             )
             .await;
             return Ok(());
@@ -367,7 +529,12 @@ where
     };
 
     if let Err(err) = broker.user_meta_has_vhost_access(&user_meta, &vhost) {
-        send_connection_close(&mut stream, &err).await;
+        let _ = await_handshake(
+            handshake_deadline,
+            &mut shutdown,
+            send_connection_close(&mut stream, &err),
+        )
+        .await;
         return Ok(());
     }
 
@@ -397,14 +564,23 @@ where
         conn_id,
     };
 
-    send_method_and_flush(
-        &mut stream,
-        0,
-        &AmqpMethod::ConnectionOpenOk {
-            reserved_1: String::new(),
-        },
+    match await_handshake(
+        handshake_deadline,
+        &mut shutdown,
+        send_method_and_flush(
+            &mut stream,
+            0,
+            &AmqpMethod::ConnectionOpenOk {
+                reserved_1: String::new(),
+            },
+        ),
     )
-    .await?;
+    .await
+    {
+        Some(Ok(())) => {}
+        Some(Err(e)) => return Err(e.into()),
+        None => return Ok(()),
+    }
 
     // 6. Split stream for cancellation-safe full-duplex session loop.
     let (mut read_half, write_half) = tokio::io::split(stream);
@@ -413,7 +589,7 @@ where
     let (inbound_tx, mut inbound_rx) = mpsc::channel::<std::result::Result<RawFrame, FrameReadError>>(256);
     let reader_task = tokio::spawn(async move {
         loop {
-            let res = read_frame(&mut read_half, frame_max).await;
+            let res = read_frame_buffered(&mut read_half, &mut read_buf, frame_max).await;
             let is_err = res.is_err();
             if inbound_tx.send(res).await.is_err() || is_err {
                 break;
@@ -428,7 +604,7 @@ where
     }
     let _reader_guard = TaskAbortGuard(reader_task);
 
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<(u16, ChannelEvent)>();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<(u16, u64, ChannelEvent)>();
     let mut blocked_rx = broker.subscribe_blocked();
     let mut force_close_rx = broker.subscribe_connection_close(conn_id);
     let mut is_currently_blocked = false;
@@ -452,7 +628,7 @@ where
     let mut last_inbound_at = Instant::now();
 
     let hb_period = if heartbeat > 0 {
-        Duration::from_secs(u64::from(heartbeat))
+        Duration::from_millis((u64::from(heartbeat) * 1000 / 2).max(250))
     } else {
         Duration::from_secs(3600)
     };
@@ -592,10 +768,32 @@ struct SessionContext<'a> {
     channel_max: u16,
     frame_max: u32,
     broker: Arc<RabbitMqBroker>,
-    event_tx: mpsc::UnboundedSender<(u16, ChannelEvent)>,
+    event_tx: mpsc::UnboundedSender<(u16, u64, ChannelEvent)>,
     open_channels: &'a mut HashMap<u16, ChannelIoState>,
     closing_channels: &'a mut HashSet<u16>,
     client_caps: &'a ClientCapabilities,
+}
+
+fn resolve_channel_queue(
+    ctx: &SessionContext<'_>,
+    channel: u16,
+    queue: String,
+    class_id: u16,
+    method_id: u16,
+) -> RmqResult<String> {
+    if !queue.is_empty() {
+        return Ok(queue);
+    }
+    ctx.open_channels
+        .get(&channel)
+        .and_then(|s| s.last_declared_queue.clone())
+        .ok_or_else(|| {
+            AmqpError::not_found(
+                class_id,
+                method_id,
+                "NOT_FOUND - no previously declared queue on channel",
+            )
+        })
 }
 
 /// Process a single inbound frame. Returns `Ok(true)` to continue, `Ok(false)` to close connection.
@@ -705,15 +903,18 @@ async fn handle_inbound_frame<W: AsyncWrite + Unpin>(
                     .await;
                     return Ok(false);
                 }
-                if let Err(err) = ctx
+                let generation = match ctx
                     .broker
                     .open_channel(ctx.conn_id, channel, ctx.event_tx.clone())
                 {
-                    send_connection_close(writer, &err).await;
-                    return Ok(false);
-                }
+                    Ok(generation) => generation,
+                    Err(err) => {
+                        send_connection_close(writer, &err).await;
+                        return Ok(false);
+                    }
+                };
                 ctx.open_channels
-                    .insert(channel, ChannelIoState::default());
+                    .insert(channel, ChannelIoState::new(generation));
                 send_method_and_flush(
                     writer,
                     channel,
@@ -796,6 +997,22 @@ async fn handle_inbound_frame<W: AsyncWrite + Unpin>(
                 .await;
                 return Ok(false);
             }
+            if header.body_size > MAX_MESSAGE_BODY_SIZE {
+                send_connection_close(
+                    writer,
+                    &AmqpError::hard(
+                        reply_code::CONTENT_TOO_LARGE,
+                        BASIC_CLASS_ID,
+                        40,
+                        format!(
+                            "CONTENT_TOO_LARGE - message body size {} exceeds maximum {}",
+                            header.body_size, MAX_MESSAGE_BODY_SIZE
+                        ),
+                    ),
+                )
+                .await;
+                return Ok(false);
+            }
 
             pending.expected_body_size = header.body_size;
             pending.header = Some(header.properties);
@@ -834,9 +1051,8 @@ async fn handle_inbound_frame<W: AsyncWrite + Unpin>(
                 return Ok(false);
             }
 
-            pending.body.extend_from_slice(&frame.payload);
-            let received = pending.body.len() as u64;
-            if received > pending.expected_body_size {
+            let received = (pending.body.len() as u64).saturating_add(frame.payload.len() as u64);
+            if received > pending.expected_body_size || received > MAX_MESSAGE_BODY_SIZE {
                 send_connection_close(
                     writer,
                     &AmqpError::frame_error("FRAME_ERROR - content body exceeds header body_size"),
@@ -844,6 +1060,7 @@ async fn handle_inbound_frame<W: AsyncWrite + Unpin>(
                 .await;
                 return Ok(false);
             }
+            pending.body.extend_from_slice(&frame.payload);
             if received == pending.expected_body_size {
                 let finished = ch_state.pending_publish.take().expect("pending exists");
                 if let Err(err) = finish_publish(ctx, channel, finished).await {
@@ -1012,11 +1229,16 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
             arguments,
             ..
         } => {
+            let target_queue = if passive && queue.is_empty() {
+                resolve_channel_queue(ctx, channel, queue, 50, 10)?
+            } else {
+                queue
+            };
             let res = ctx.broker.declare_queue(
                 Some(ctx.conn_id),
                 Some(&ctx.user),
                 &ctx.vhost,
-                &queue,
+                &target_queue,
                 QueueDeclareOptions {
                     passive,
                     durable,
@@ -1025,6 +1247,9 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
                     arguments,
                 },
             )?;
+            if let Some(ch_state) = ctx.open_channels.get_mut(&channel) {
+                ch_state.last_declared_queue = Some(res.queue.clone());
+            }
             if !nowait {
                 send_method_and_flush(
                     writer,
@@ -1047,6 +1272,7 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
             arguments,
             ..
         } => {
+            let queue = resolve_channel_queue(ctx, channel, queue, 50, 20)?;
             ctx.broker.bind_queue(
                 Some(ctx.conn_id),
                 Some(&ctx.user),
@@ -1069,6 +1295,7 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
             arguments,
             ..
         } => {
+            let queue = resolve_channel_queue(ctx, channel, queue, 50, 50)?;
             ctx.broker.unbind_queue(
                 Some(ctx.conn_id),
                 Some(&ctx.user),
@@ -1083,6 +1310,7 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
                 .map_err(|e| AmqpError::internal(e.to_string()))?;
         }
         AmqpMethod::QueuePurge { queue, nowait, .. } => {
+            let queue = resolve_channel_queue(ctx, channel, queue, 50, 30)?;
             let count = ctx
                 .broker
                 .purge_queue(Some(ctx.conn_id), Some(&ctx.user), &ctx.vhost, &queue)?;
@@ -1105,6 +1333,7 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
             nowait,
             ..
         } => {
+            let queue = resolve_channel_queue(ctx, channel, queue, 50, 40)?;
             let count = ctx.broker.delete_queue(
                 Some(ctx.conn_id),
                 Some(&ctx.user),
@@ -1149,6 +1378,7 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
             arguments,
             ..
         } => {
+            let queue = resolve_channel_queue(ctx, channel, queue, 60, 20)?;
             let tag = ctx.broker.basic_consume(
                 ctx.conn_id,
                 channel,
@@ -1208,6 +1438,7 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
             }
         }
         AmqpMethod::BasicGet { queue, no_ack, .. } => {
+            let queue = resolve_channel_queue(ctx, channel, queue, 60, 70)?;
             match ctx
                 .broker
                 .basic_get(ctx.conn_id, channel, &queue, no_ack)
@@ -1357,9 +1588,13 @@ async fn apply_amqp_error<W: AsyncWrite + Unpin>(
 async fn send_channel_event<W: AsyncWrite + Unpin>(
     ctx: &SessionContext<'_>,
     writer: &mut W,
-    (channel, event): (u16, ChannelEvent),
+    (channel, generation, event): (u16, u64, ChannelEvent),
 ) -> std::io::Result<()> {
-    if !ctx.open_channels.contains_key(&channel) {
+    if ctx
+        .open_channels
+        .get(&channel)
+        .is_none_or(|st| st.generation != generation)
+    {
         return Ok(());
     }
     match event {
@@ -1630,9 +1865,91 @@ fn negotiate_u32(server: u32, client: u32) -> u32 {
 }
 
 fn negotiate_heartbeat(server: u16, client: u16) -> u16 {
-    if client == 0 || server == 0 {
+    if client == 0 {
         0
+    } else if server == 0 {
+        client
     } else {
         server.min(client)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negotiate_heartbeat_honors_client_when_server_is_zero() {
+        assert_eq!(negotiate_heartbeat(0, 30), 30);
+        assert_eq!(negotiate_heartbeat(60, 0), 0);
+        assert_eq!(negotiate_heartbeat(60, 15), 15);
+        assert_eq!(negotiate_heartbeat(15, 60), 15);
+    }
+
+    #[tokio::test]
+    async fn send_channel_event_ignores_stale_generation_after_channel_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = rustmq_config::RustMqConfig::default();
+        cfg.node.data_dir = dir.path().join("data");
+        cfg.rocketmq.enabled = false;
+        cfg.validate().unwrap();
+        let storage = Arc::new(rustmq_storage::StorageHub::open(&cfg).unwrap());
+        let broker = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut open_channels = HashMap::new();
+        open_channels.insert(1u16, ChannelIoState::new(2));
+        let mut closing_channels = HashSet::new();
+        let client_caps = ClientCapabilities::default();
+        let ctx = SessionContext {
+            conn_id: 1,
+            vhost: "/".into(),
+            user: "guest".into(),
+            channel_max: 2047,
+            frame_max: 131_072,
+            broker: Arc::clone(&broker),
+            event_tx,
+            open_channels: &mut open_channels,
+            closing_channels: &mut closing_channels,
+            client_caps: &client_caps,
+        };
+
+        let mut sink = Vec::new();
+        // Stale event from generation 1 must be dropped when channel 1 is now at generation 2.
+        send_channel_event(
+            &ctx,
+            &mut sink,
+            (
+                1,
+                1,
+                ChannelEvent::ConfirmAck {
+                    delivery_tag: 99,
+                    multiple: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(sink.is_empty(), "stale generation event must not be written");
+
+        // Current generation 2 event must be written.
+        send_channel_event(
+            &ctx,
+            &mut sink,
+            (
+                1,
+                2,
+                ChannelEvent::ConfirmAck {
+                    delivery_tag: 1,
+                    multiple: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(!sink.is_empty(), "current generation event must be written");
+
+        broker.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
     }
 }

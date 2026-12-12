@@ -2,12 +2,14 @@ use bytes::{BufMut, Bytes, BytesMut};
 use rustmq_core_rmq::{AmqpError, BasicProperties, FieldTable, FieldValue, RmqResult};
 
 const MAX_DECODE_DEPTH: usize = 64;
+const MAX_FIELD_ELEMENTS: usize = 16_384;
 
 /// Zero-copy binary cursor for decoding AMQP 0-9-1 frames.
 pub struct WireReader<'a> {
     buf: &'a [u8],
     pos: usize,
     depth: usize,
+    remaining_elements: usize,
 }
 
 impl<'a> WireReader<'a> {
@@ -16,11 +18,27 @@ impl<'a> WireReader<'a> {
             buf,
             pos: 0,
             depth: 0,
+            remaining_elements: MAX_FIELD_ELEMENTS,
         }
     }
 
-    fn with_depth(buf: &'a [u8], depth: usize) -> Self {
-        Self { buf, pos: 0, depth }
+    fn with_limits(buf: &'a [u8], depth: usize, remaining_elements: usize) -> Self {
+        Self {
+            buf,
+            pos: 0,
+            depth,
+            remaining_elements,
+        }
+    }
+
+    fn consume_element(&mut self) -> RmqResult<()> {
+        if self.remaining_elements == 0 {
+            return Err(AmqpError::frame_error(
+                "FRAME_ERROR - field table/array exceeds maximum element count",
+            ));
+        }
+        self.remaining_elements -= 1;
+        Ok(())
     }
 
     pub fn remaining(&self) -> usize {
@@ -118,7 +136,7 @@ impl<'a> WireReader<'a> {
         }
         let byte_len = self.read_u32()? as usize;
         let slice = self.take(byte_len)?;
-        decode_field_table_entries_depth(slice, self.depth + 1)
+        decode_field_table_entries_inner(slice, self.depth + 1, &mut self.remaining_elements)
     }
 
     pub fn read_field_array(&mut self) -> RmqResult<Vec<FieldValue>> {
@@ -129,11 +147,13 @@ impl<'a> WireReader<'a> {
         }
         let byte_len = self.read_u32()? as usize;
         let slice = self.take(byte_len)?;
-        let mut sub = WireReader::with_depth(slice, self.depth + 1);
+        let mut sub = WireReader::with_limits(slice, self.depth + 1, self.remaining_elements);
         let mut items = Vec::new();
         while sub.remaining() > 0 {
+            sub.consume_element()?;
             items.push(sub.read_field_value()?);
         }
+        self.remaining_elements = sub.remaining_elements;
         Ok(items)
     }
 
@@ -175,22 +195,29 @@ impl<'a> WireReader<'a> {
 /// Decode raw field-table key/value entries without a leading 4-byte byte-length prefix
 /// (used by both `read_field_table` and `AMQPLAIN` SASL response parsing).
 pub fn decode_field_table_entries(slice: &[u8]) -> RmqResult<FieldTable> {
-    decode_field_table_entries_depth(slice, 0)
+    let mut remaining = MAX_FIELD_ELEMENTS;
+    decode_field_table_entries_inner(slice, 0, &mut remaining)
 }
 
-fn decode_field_table_entries_depth(slice: &[u8], depth: usize) -> RmqResult<FieldTable> {
+fn decode_field_table_entries_inner(
+    slice: &[u8],
+    depth: usize,
+    remaining_elements: &mut usize,
+) -> RmqResult<FieldTable> {
     if depth > MAX_DECODE_DEPTH {
         return Err(AmqpError::frame_error(
             "FRAME_ERROR - field table exceeds maximum nesting depth",
         ));
     }
-    let mut sub = WireReader::with_depth(slice, depth);
+    let mut sub = WireReader::with_limits(slice, depth, *remaining_elements);
     let mut table = FieldTable::new();
     while sub.remaining() > 0 {
+        sub.consume_element()?;
         let key = sub.read_short_str()?;
         let val = sub.read_field_value()?;
         table.insert(key, val);
     }
+    *remaining_elements = sub.remaining_elements;
     Ok(table)
 }
 
@@ -619,5 +646,37 @@ mod tests {
         // 3) unpack_bit with idx >= 8 returns false without shifting overflow panic.
         assert!(!unpack_bit(0xFF, 8));
         assert!(!unpack_bit(0xFF, 99));
+    }
+
+    #[test]
+    fn codec_rejects_excessive_field_array_and_table_element_count() {
+        // 20,000 Void ('V') entries in a single FieldArray (~20 KB wire payload) must be rejected
+        // to bound heap amplification during AMQP frame decoding.
+        let count = 20_000usize;
+        let mut arr_wire = Vec::with_capacity(4 + count);
+        arr_wire.extend_from_slice(&(count as u32).to_be_bytes());
+        arr_wire.resize(4 + count, b'V');
+        let mut r = WireReader::new(&arr_wire);
+        assert!(
+            r.read_field_array().is_err(),
+            "field array exceeding element budget must be rejected"
+        );
+
+        // 20,000 1-byte-key Void entries in a FieldTable must also be rejected.
+        let mut tbl_entries = Vec::with_capacity(count * 3);
+        for i in 0..count {
+            let k = format!("{i:05}");
+            tbl_entries.push(k.len() as u8);
+            tbl_entries.extend_from_slice(k.as_bytes());
+            tbl_entries.push(b'V');
+        }
+        let mut tbl_wire = Vec::with_capacity(4 + tbl_entries.len());
+        tbl_wire.extend_from_slice(&(tbl_entries.len() as u32).to_be_bytes());
+        tbl_wire.extend_from_slice(&tbl_entries);
+        let mut r2 = WireReader::new(&tbl_wire);
+        assert!(
+            r2.read_field_table().is_err(),
+            "field table exceeding element budget must be rejected"
+        );
     }
 }

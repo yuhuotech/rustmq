@@ -41,7 +41,7 @@ fn register_channel(
     broker: &RabbitMqBroker,
     vhost: &str,
     user: &str,
-) -> (u64, u16, mpsc::UnboundedReceiver<(u16, ChannelEvent)>) {
+) -> (u64, u16, mpsc::UnboundedReceiver<(u16, u64, ChannelEvent)>) {
     let conn_id = broker.register_connection(ConnectionRegistration {
         vhost: vhost.into(),
         user: user.into(),
@@ -57,14 +57,14 @@ fn register_channel(
 }
 
 async fn recv_deliver(
-    rx: &mut mpsc::UnboundedReceiver<(u16, ChannelEvent)>,
+    rx: &mut mpsc::UnboundedReceiver<(u16, u64, ChannelEvent)>,
 ) -> rustmq_core_rmq::DeliveredMessage {
     let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
         .expect("timed out waiting for delivery")
         .expect("channel closed");
     match ev {
-        (_, ChannelEvent::Deliver(d)) => d,
+        (_, _, ChannelEvent::Deliver(d)) => d,
         other => panic!("expected Deliver event, got {other:?}"),
     }
 }
@@ -457,7 +457,7 @@ async fn quorum_queue_majority_commit_hook_and_delivery_limit_dlx() {
     pub_task.await.unwrap();
     assert!(matches!(
         pub_rx.recv().await,
-        Some((1, ChannelEvent::ConfirmAck { delivery_tag: 1, .. }))
+        Some((1, _, ChannelEvent::ConfirmAck { delivery_tag: 1, .. }))
     ));
     assert_eq!(broker.get_queue_stats("/", "orders.quorum").unwrap().messages_ready, 1);
 
@@ -485,7 +485,7 @@ async fn quorum_queue_majority_commit_hook_and_delivery_limit_dlx() {
     fail_task.await.unwrap();
     assert!(matches!(
         pub_rx.recv().await,
-        Some((1, ChannelEvent::ConfirmNack { delivery_tag: 2, .. }))
+        Some((1, _, ChannelEvent::ConfirmNack { delivery_tag: 2, .. }))
     ));
     assert_eq!(broker.get_queue_stats("/", "orders.quorum").unwrap().messages_ready, 1);
 

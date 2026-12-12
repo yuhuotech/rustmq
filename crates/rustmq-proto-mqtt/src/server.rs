@@ -967,7 +967,7 @@ where
             }
             ev = event_rx.recv() => {
                 match ev {
-                    Some((_ch, ChannelEvent::Deliver(delivered))) => {
+                    Some((_ch, _gen, ChannelEvent::Deliver(delivered))) => {
                         if let Err(e) = session.handle_broker_delivery(delivered, &mut stream).await {
                             debug!(client_id = %client_id, error = %e, "MQTT delivery write failed");
                             break 'session_loop;

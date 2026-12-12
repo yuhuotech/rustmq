@@ -352,9 +352,9 @@ struct StompSession {
     vhost: String,
     user: String,
     session_id: String,
-    event_tx: mpsc::UnboundedSender<(u16, ChannelEvent)>,
+    event_tx: mpsc::UnboundedSender<(u16, u64, ChannelEvent)>,
     next_channel_id: u16,
-    in_use_channels: HashSet<u16>,
+    in_use_channels: HashMap<u16, u64>,
     next_msg_seq: u64,
     subscriptions_by_id: HashMap<String, SubscriptionEntry>,
     subscriptions_by_channel: HashMap<u16, String>,
@@ -372,10 +372,11 @@ impl StompSession {
         vhost: String,
         user: String,
         session_id: String,
-        event_tx: mpsc::UnboundedSender<(u16, ChannelEvent)>,
+        control_events: (mpsc::UnboundedSender<(u16, u64, ChannelEvent)>, u64),
     ) -> Self {
-        let mut in_use_channels = HashSet::new();
-        in_use_channels.insert(CONTROL_CHANNEL_ID);
+        let (event_tx, control_generation) = control_events;
+        let mut in_use_channels = HashMap::new();
+        in_use_channels.insert(CONTROL_CHANNEL_ID, control_generation);
         Self {
             broker,
             conn_id,
@@ -404,15 +405,19 @@ impl StompSession {
             } else {
                 self.next_channel_id + 1
             };
-            if self.in_use_channels.insert(candidate) {
-                if let Err(err) =
-                    self.broker
-                        .open_channel(self.conn_id, candidate, self.event_tx.clone())
+            if !self.in_use_channels.contains_key(&candidate) {
+                match self
+                    .broker
+                    .open_channel(self.conn_id, candidate, self.event_tx.clone())
                 {
-                    self.in_use_channels.remove(&candidate);
-                    return Err(err.text);
+                    Ok(generation) => {
+                        self.in_use_channels.insert(candidate, generation);
+                        return Ok(candidate);
+                    }
+                    Err(err) => {
+                        return Err(err.text);
+                    }
                 }
-                return Ok(candidate);
             }
         }
         Err("exhausted available broker channels on STOMP connection".to_owned())
@@ -1697,12 +1702,15 @@ where
     let mut force_close_rx = broker.subscribe_connection_close(conn_id);
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    if let Err(amqp_err) = broker.open_channel(conn_id, CONTROL_CHANNEL_ID, event_tx.clone()) {
-        let err = StompCommandError::new("Internal broker error", amqp_err.text, None);
-        let _ = write_frame(&mut writer, &err.into_frame(), version).await;
-        let _ = writer.shutdown().await;
-        return Ok(());
-    }
+    let control_gen = match broker.open_channel(conn_id, CONTROL_CHANNEL_ID, event_tx.clone()) {
+        Ok(generation) => generation,
+        Err(amqp_err) => {
+            let err = StompCommandError::new("Internal broker error", amqp_err.text, None);
+            let _ = write_frame(&mut writer, &err.into_frame(), version).await;
+            let _ = writer.shutdown().await;
+            return Ok(());
+        }
+    };
 
     let connected = StompFrame::new(StompCommand::Connected)
         .with_header("version", version.as_str())
@@ -1718,7 +1726,7 @@ where
         vhost,
         user_meta.name,
         session_id,
-        event_tx,
+        (event_tx, control_gen),
     );
 
     let server_send_dur = (server_send_ms > 0).then(|| Duration::from_millis(server_send_ms));
@@ -1811,18 +1819,23 @@ where
         tokio::select! {
             event = event_rx.recv() => {
                 match event {
-                    Some((ch_id, ChannelEvent::Deliver(delivered))) => {
+                    Some((ch_id, ch_gen, ChannelEvent::Deliver(delivered))) => {
                         let mut wrote_any = false;
-                        if let Some(msg_frame) = session.build_message_frame(ch_id, delivered).await {
+                        if session.in_use_channels.get(&ch_id).copied() == Some(ch_gen)
+                            && let Some(msg_frame) = session.build_message_frame(ch_id, delivered).await
+                        {
                             write_frame_unflushed(&mut writer, &msg_frame, session.version).await?;
                             wrote_any = true;
                         }
                         // Drain a bounded batch of immediately available deliveries without
                         // starving incoming client frames or shutdown signals.
                         for _ in 0..64 {
-                            let Ok((next_ch, next_ev)) = event_rx.try_recv() else {
+                            let Ok((next_ch, next_gen, next_ev)) = event_rx.try_recv() else {
                                 break;
                             };
+                            if session.in_use_channels.get(&next_ch).copied() != Some(next_gen) {
+                                continue;
+                            }
                             match next_ev {
                                 ChannelEvent::Deliver(delivered) => {
                                     if let Some(msg_frame) = session.build_message_frame(next_ch, delivered).await {
@@ -1843,10 +1856,12 @@ where
                             last_sent = Instant::now();
                         }
                     }
-                    Some((ch_id, ChannelEvent::ConsumerCancelled { consumer_tag })) => {
-                        session.handle_consumer_cancelled(ch_id, &consumer_tag);
+                    Some((ch_id, ch_gen, ChannelEvent::ConsumerCancelled { consumer_tag })) => {
+                        if session.in_use_channels.get(&ch_id).copied() == Some(ch_gen) {
+                            session.handle_consumer_cancelled(ch_id, &consumer_tag);
+                        }
                     }
-                    Some((_, ChannelEvent::Return(_) | ChannelEvent::ConfirmAck { .. } | ChannelEvent::ConfirmNack { .. })) => {}
+                    Some((_, _, ChannelEvent::Return(_) | ChannelEvent::ConfirmAck { .. } | ChannelEvent::ConfirmNack { .. })) => {}
                     None => break,
                 }
             }

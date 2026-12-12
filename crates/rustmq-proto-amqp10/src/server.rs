@@ -163,14 +163,14 @@ struct ConnectionState {
     vhost: String,
     peer_max_frame_size: u32,
     channel_max: u16,
-    event_tx: mpsc::UnboundedSender<(u16, ChannelEvent)>,
+    event_tx: mpsc::UnboundedSender<(u16, u64, ChannelEvent)>,
     next_broker_channel_id: u16,
     used_broker_channels: HashSet<u16>,
     /// Keyed by peer's outgoing channel (`remote_channel`).
     sessions: HashMap<u16, SessionState>,
     used_local_channels: HashSet<u16>,
-    /// Maps internal `broker_ch_id` -> `(session_remote_channel, link_local_handle)`.
-    broker_channel_to_link: HashMap<u16, (u16, u32)>,
+    /// Maps internal `broker_ch_id` -> `(generation, session_remote_channel, link_local_handle)`.
+    broker_channel_to_link: HashMap<u16, (u64, u16, u32)>,
 }
 
 fn sync_broker_flow_params(
@@ -640,7 +640,7 @@ where
     // -------------------------------------------------------------------------
     // Phase 3: Main cancel-safe event loop
     // -------------------------------------------------------------------------
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<(u16, ChannelEvent)>();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<(u16, u64, ChannelEvent)>();
     let mut conn = ConnectionState {
         broker: Arc::clone(&broker),
         conn_id,
@@ -749,12 +749,12 @@ where
                 last_inbound = Instant::now();
             }
             maybe_ev = event_rx.recv() => {
-                if let Some((broker_ch_id, ev)) = maybe_ev {
-                    handle_broker_event(&mut conn, broker_ch_id, ev, &mut writer).await?;
+                if let Some((broker_ch_id, broker_ch_gen, ev)) = maybe_ev {
+                    handle_broker_event(&mut conn, broker_ch_id, broker_ch_gen, ev, &mut writer).await?;
                     for _ in 0..MAX_EVENTS_PER_TICK {
                         match event_rx.try_recv() {
-                            Ok((bch, extra_ev)) => {
-                                handle_broker_event(&mut conn, bch, extra_ev, &mut writer).await?;
+                            Ok((bch, bgen, extra_ev)) => {
+                                handle_broker_event(&mut conn, bch, bgen, extra_ev, &mut writer).await?;
                             }
                             Err(_) => break,
                         }
@@ -932,7 +932,7 @@ async fn handle_performative<W: AsyncWrite + Unpin>(
     perf: Performative,
     payload: Bytes,
     writer: &mut W,
-    event_rx: &mut mpsc::UnboundedReceiver<(u16, ChannelEvent)>,
+    event_rx: &mut mpsc::UnboundedReceiver<(u16, u64, ChannelEvent)>,
 ) -> Result<bool> {
     match perf {
         Performative::Open(_) => {
@@ -1232,38 +1232,41 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
             ))
         };
 
-        let setup_result: std::result::Result<(u16, String), Amqp10Error> = match resolved_queue {
+        let setup_result: std::result::Result<(u16, u64, String), Amqp10Error> = match resolved_queue {
             Ok(queue_name) => match conn.alloc_broker_channel() {
                 Err(e) => Err(Amqp10Error::new(
                     error_condition::RESOURCE_LIMIT_EXCEEDED,
                     e.to_string(),
                 )),
                 Ok(broker_ch_id) => {
-                    if let Err(err) =
-                        conn.broker
-                            .open_channel(conn.conn_id, broker_ch_id, conn.event_tx.clone())
+                    match conn
+                        .broker
+                        .open_channel(conn.conn_id, broker_ch_id, conn.event_tx.clone())
                     {
-                        conn.used_broker_channels.remove(&broker_ch_id);
-                        Err(Amqp10Error::from_rmq_error(&err))
-                    } else {
-                        // Pause broker dispatch until client grants AMQP 1.0 link credit via Flow.
-                        let _ = conn.broker.set_channel_flow(conn.conn_id, broker_ch_id, false);
-                        match conn.broker.basic_consume(
-                            conn.conn_id,
-                            broker_ch_id,
-                            ConsumeOptions {
-                                queue: queue_name,
-                                consumer_tag: String::new(),
-                                no_local: false,
-                                no_ack: false,
-                                exclusive: false,
-                                arguments: FieldTable::new(),
-                            },
-                        ) {
-                            Ok(ctag) => Ok((broker_ch_id, ctag)),
-                            Err(err) => {
-                                conn.release_broker_channel(broker_ch_id);
-                                Err(Amqp10Error::from_rmq_error(&err))
+                        Err(err) => {
+                            conn.used_broker_channels.remove(&broker_ch_id);
+                            Err(Amqp10Error::from_rmq_error(&err))
+                        }
+                        Ok(broker_ch_gen) => {
+                            // Pause broker dispatch until client grants AMQP 1.0 link credit via Flow.
+                            let _ = conn.broker.set_channel_flow(conn.conn_id, broker_ch_id, false);
+                            match conn.broker.basic_consume(
+                                conn.conn_id,
+                                broker_ch_id,
+                                ConsumeOptions {
+                                    queue: queue_name,
+                                    consumer_tag: String::new(),
+                                    no_local: false,
+                                    no_ack: false,
+                                    exclusive: false,
+                                    arguments: FieldTable::new(),
+                                },
+                            ) {
+                                Ok(ctag) => Ok((broker_ch_id, broker_ch_gen, ctag)),
+                                Err(err) => {
+                                    conn.release_broker_channel(broker_ch_id);
+                                    Err(Amqp10Error::from_rmq_error(&err))
+                                }
                             }
                         }
                     }
@@ -1273,7 +1276,7 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
         };
 
         match setup_result {
-            Ok((broker_ch_id, consumer_tag)) => {
+            Ok((broker_ch_id, broker_ch_gen, consumer_tag)) => {
                 let pre_settled = attach.snd_settle_mode == Some(1);
                 let reply_attach = Attach {
                     name: attach.name,
@@ -1300,7 +1303,7 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
                 }
 
                 conn.broker_channel_to_link
-                    .insert(broker_ch_id, (remote_channel, local_handle));
+                    .insert(broker_ch_id, (broker_ch_gen, remote_channel, local_handle));
                 let session = conn
                     .sessions
                     .get_mut(&remote_channel)
@@ -1496,7 +1499,7 @@ async fn handle_flow<W: AsyncWrite + Unpin>(
     remote_channel: u16,
     flow: Flow,
     writer: &mut W,
-    event_rx: &mut mpsc::UnboundedReceiver<(u16, ChannelEvent)>,
+    event_rx: &mut mpsc::UnboundedReceiver<(u16, u64, ChannelEvent)>,
 ) -> Result<()> {
     let local_handle_opt = {
         let Some(session) = conn.sessions.get_mut(&remote_channel) else {
@@ -1599,8 +1602,8 @@ async fn handle_flow<W: AsyncWrite + Unpin>(
         };
         for _ in 0..max_drain {
             match event_rx.try_recv() {
-                Ok((bch, ev)) => {
-                    handle_broker_event(conn, bch, ev, writer).await?;
+                Ok((bch, bgen, ev)) => {
+                    handle_broker_event(conn, bch, bgen, ev, writer).await?;
                 }
                 Err(_) => break,
             }
@@ -1970,13 +1973,18 @@ async fn publish_amqp10_message(
 async fn handle_broker_event<W: AsyncWrite + Unpin>(
     conn: &mut ConnectionState,
     broker_ch_id: u16,
+    broker_ch_gen: u64,
     ev: ChannelEvent,
     writer: &mut W,
 ) -> Result<()> {
-    let Some(&(remote_channel, local_handle)) = conn.broker_channel_to_link.get(&broker_ch_id)
+    let Some(&(expected_gen, remote_channel, local_handle)) =
+        conn.broker_channel_to_link.get(&broker_ch_id)
     else {
         return Ok(());
     };
+    if expected_gen != broker_ch_gen {
+        return Ok(());
+    }
 
     match ev {
         ChannelEvent::Deliver(msg) => {
