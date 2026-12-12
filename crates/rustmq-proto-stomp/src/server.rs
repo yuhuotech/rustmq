@@ -35,6 +35,12 @@ const READ_BUF_CAPACITY: usize = 16 * 1024;
 
 /// Maximum time to wait for the initial `CONNECT` / `STOMP` frame after TCP accept.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum concurrent open transactions per STOMP connection.
+const MAX_STOMP_TRANSACTIONS: usize = 64;
+/// Maximum buffered actions per STOMP transaction.
+const MAX_STOMP_TX_ACTIONS: usize = 10_000;
+/// Maximum total buffered SEND payload bytes across all open transactions on one connection.
+const MAX_STOMP_TX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Parsed RabbitMQ STOMP destination path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,6 +281,7 @@ struct SendQueueOverride {
 struct PreparedSend {
     destination: StompDestination,
     properties: BasicProperties,
+    reply_to_temp_queue: Option<String>,
     body: Bytes,
     queue_override: SendQueueOverride,
 }
@@ -362,6 +369,7 @@ struct StompSession {
     temp_queues: HashMap<String, TempQueueEntry>,
     pending_acks: PendingAckStore,
     transactions: HashMap<String, Vec<StompTxAction>>,
+    tx_buffered_bytes: usize,
 }
 
 impl StompSession {
@@ -394,6 +402,7 @@ impl StompSession {
             temp_queues: HashMap::new(),
             pending_acks: PendingAckStore::default(),
             transactions: HashMap::new(),
+            tx_buffered_bytes: 0,
         }
     }
 
@@ -548,13 +557,14 @@ impl StompSession {
         Ok(actual_queue)
     }
 
-    fn prepare_send(&mut self, frame: &StompFrame) -> std::result::Result<PreparedSend, String> {
+    fn prepare_send(&self, frame: &StompFrame) -> std::result::Result<PreparedSend, String> {
         let raw_dest = frame
             .header("destination")
             .ok_or_else(|| "missing required 'destination' header in SEND".to_owned())?;
         let destination = StompDestination::parse(raw_dest)?;
 
         let mut props = BasicProperties::default();
+        let mut reply_to_temp_queue: Option<String> = None;
         let mut custom_headers = FieldTable::new();
         let mut seen_keys: HashSet<&str> = HashSet::new();
 
@@ -594,8 +604,9 @@ impl StompSession {
                                 "reply-to '/temp-queue/' requires a non-empty queue name".to_owned()
                             );
                         }
-                        let actual_q = self.ensure_temp_queue_auto_subscribed(temp_name)?;
-                        props.reply_to = Some(actual_q);
+                        // Defer queue creation & auto-subscription until execute_send so invalid
+                        // or aborted transactions never leave broker side effects behind.
+                        reply_to_temp_queue = Some(temp_name.to_owned());
                     } else {
                         props.reply_to = Some(v.clone());
                     }
@@ -678,12 +689,17 @@ impl StompSession {
         Ok(PreparedSend {
             destination,
             properties: props,
+            reply_to_temp_queue,
             body: frame.body.clone(),
             queue_override,
         })
     }
 
-    async fn execute_send(&mut self, prepared: PreparedSend) -> std::result::Result<(), String> {
+    async fn execute_send(&mut self, mut prepared: PreparedSend) -> std::result::Result<(), String> {
+        if let Some(temp_name) = prepared.reply_to_temp_queue.take() {
+            let actual_q = self.ensure_temp_queue_auto_subscribed(&temp_name)?;
+            prepared.properties.reply_to = Some(actual_q);
+        }
         let (exchange, routing_key) = match &prepared.destination {
             StompDestination::Queue(name) => {
                 if prepared.queue_override.has_explicit_flags {
@@ -779,9 +795,65 @@ impl StompSession {
         Ok(())
     }
 
-    fn validate_send_destination(&self, prepared: &PreparedSend) -> std::result::Result<(), String> {
+    fn validate_send_destination(
+        &self,
+        prepared: &PreparedSend,
+        simulated_queues: &mut HashMap<String, (bool, bool, bool)>,
+    ) -> std::result::Result<(), String> {
+        if let Some(temp_name) = prepared.reply_to_temp_queue.as_deref() {
+            let has_live_temp = self.temp_queues.get(temp_name).is_some_and(|e| {
+                self.broker
+                    .get_queue_stats(&self.vhost, &e.actual_queue)
+                    .is_some()
+            });
+            if !has_live_temp {
+                self.broker
+                    .check_connection_permission(
+                        Some(self.conn_id),
+                        Some(&self.user),
+                        &self.vhost,
+                        "amq.gen-",
+                        PermissionKind::Configure,
+                        (50, 10),
+                    )
+                    .map_err(|e| e.text)?;
+                self.broker
+                    .check_connection_permission(
+                        Some(self.conn_id),
+                        Some(&self.user),
+                        &self.vhost,
+                        "amq.gen-",
+                        PermissionKind::Read,
+                        (60, 20),
+                    )
+                    .map_err(|e| e.text)?;
+            }
+        }
         match &prepared.destination {
             StompDestination::Queue(name) => {
+                if let Some(&(sim_durable, sim_exclusive, sim_auto_delete)) =
+                    simulated_queues.get(name)
+                {
+                    if prepared.queue_override.has_explicit_flags
+                        && (prepared.queue_override.durable != sim_durable
+                            || prepared.queue_override.exclusive != sim_exclusive
+                            || prepared.queue_override.auto_delete != sim_auto_delete)
+                    {
+                        return Err(format!(
+                            "PRECONDITION_FAILED - inequivalent queue declaration for '{name}' within transaction"
+                        ));
+                    }
+                    return self
+                        .broker
+                        .validate_channel_publish(
+                            self.conn_id,
+                            CONTROL_CHANNEL_ID,
+                            "",
+                            name,
+                            &prepared.properties,
+                        )
+                        .map_err(|e| e.text);
+                }
                 let exists = self.broker.get_queue_stats(&self.vhost, name).is_some();
                 let decl_opts = if prepared.queue_override.has_explicit_flags {
                     QueueDeclareOptions {
@@ -814,6 +886,12 @@ impl StompSession {
                         &decl_opts,
                     )
                     .map_err(|e| e.text)?;
+                if !exists {
+                    simulated_queues.insert(
+                        name.clone(),
+                        (decl_opts.durable, decl_opts.exclusive, decl_opts.auto_delete),
+                    );
+                }
                 self.broker
                     .validate_channel_publish(
                         self.conn_id,
@@ -825,18 +903,20 @@ impl StompSession {
                     .map_err(|e| e.text)
             }
             StompDestination::AmqQueue(name) => {
-                self.broker
-                    .declare_queue(
-                        Some(self.conn_id),
-                        Some(&self.user),
-                        &self.vhost,
-                        name,
-                        QueueDeclareOptions {
-                            passive: true,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|e| e.text)?;
+                if !simulated_queues.contains_key(name) {
+                    self.broker
+                        .declare_queue(
+                            Some(self.conn_id),
+                            Some(&self.user),
+                            &self.vhost,
+                            name,
+                            QueueDeclareOptions {
+                                passive: true,
+                                ..Default::default()
+                            },
+                        )
+                        .map_err(|e| e.text)?;
+                }
                 self.broker
                     .validate_channel_publish(
                         self.conn_id,
@@ -924,9 +1004,17 @@ impl StompSession {
     async fn handle_send(&mut self, frame: &StompFrame) -> std::result::Result<(), String> {
         let prepared = self.prepare_send(frame)?;
         if let Some(tx_id) = frame.header("transaction") {
+            let body_len = prepared.body.len();
+            if self.tx_buffered_bytes.saturating_add(body_len) > MAX_STOMP_TX_BYTES {
+                return Err("transaction buffer byte limit exceeded".to_owned());
+            }
             let Some(actions) = self.transactions.get_mut(tx_id) else {
                 return Err(format!("unknown transaction '{tx_id}'"));
             };
+            if actions.len() >= MAX_STOMP_TX_ACTIONS {
+                return Err(format!("transaction '{tx_id}' action limit exceeded"));
+            }
+            self.tx_buffered_bytes = self.tx_buffered_bytes.saturating_add(body_len);
             actions.push(StompTxAction::Send(Box::new(prepared)));
             return Ok(());
         }
@@ -987,6 +1075,8 @@ impl StompSession {
             || explicit_exclusive.is_some()
             || !queue_args.is_empty();
 
+        let mut newly_created_sub_queue = false;
+        let mut temp_auto_sub_to_replace: Option<(String, String)> = None;
         let (target_queue, logical_destination, consume_exclusive) = match destination {
             StompDestination::Queue(name) => {
                 if has_explicit_queue_opts {
@@ -1056,7 +1146,7 @@ impl StompSession {
                 (name, None, explicit_exclusive.unwrap_or(false))
             }
             StompDestination::Topic(routing_key) => {
-                let qname = self.declare_and_bind_subscription_queue(
+                let (qname, created) = self.declare_and_bind_subscription_queue(
                     "amq.topic",
                     &routing_key,
                     &sub_id,
@@ -1066,13 +1156,14 @@ impl StompSession {
                     explicit_exclusive,
                     queue_args,
                 )?;
+                newly_created_sub_queue = created;
                 (qname, None, false)
             }
             StompDestination::Exchange {
                 exchange,
                 routing_key,
             } => {
-                let qname = self.declare_and_bind_subscription_queue(
+                let (qname, created) = self.declare_and_bind_subscription_queue(
                     &exchange,
                     &routing_key,
                     &sub_id,
@@ -1082,26 +1173,19 @@ impl StompSession {
                     explicit_exclusive,
                     queue_args,
                 )?;
+                newly_created_sub_queue = created;
                 (qname, None, false)
             }
             StompDestination::TempQueue(name) => {
                 let actual = self.ensure_temp_queue(&name).map_err(|e| e.text)?;
-                // If an implicit auto-subscription was previously created by `reply-to`, cancel it
-                // so this explicit subscription owns delivery and ack mode cleanly.
-                let prev_auto = self
+                // Defer cancelling the implicit auto-subscription until AFTER basic_consume
+                // attaches the new consumer so the auto_delete temp queue never hits 0 consumers.
+                if let Some(auto_id) = self
                     .temp_queues
-                    .get_mut(&name)
-                    .and_then(|t| t.auto_sub_id.take());
-                if let Some(auto_id) = prev_auto
-                    && let Some(old_sub) = self.subscriptions_by_id.remove(&auto_id)
+                    .get(&name)
+                    .and_then(|t| t.auto_sub_id.clone())
                 {
-                    self.subscriptions_by_channel.remove(&old_sub.channel_id);
-                    let _ = self.broker.basic_cancel(
-                        self.conn_id,
-                        old_sub.channel_id,
-                        &old_sub.consumer_tag,
-                    );
-                    self.release_channel(old_sub.channel_id);
+                    temp_auto_sub_to_replace = Some((name.clone(), auto_id));
                 }
                 (actual, Some(format!("/temp-queue/{name}")), false)
             }
@@ -1112,11 +1196,38 @@ impl StompSession {
             }
         };
 
-        let ch_id = self.alloc_channel()?;
+        let ch_id = match self.alloc_channel() {
+            Ok(id) => id,
+            Err(err) => {
+                if newly_created_sub_queue {
+                    let _ = self.broker.delete_queue(
+                        Some(self.conn_id),
+                        Some(&self.user),
+                        &self.vhost,
+                        &target_queue,
+                        true,
+                        true,
+                        false,
+                    );
+                }
+                return Err(err);
+            }
+        };
         if let Some(prefetch) = prefetch_count
             && let Err(err) = self.broker.set_qos(self.conn_id, ch_id, 0, prefetch, false)
         {
             self.release_channel(ch_id);
+            if newly_created_sub_queue {
+                let _ = self.broker.delete_queue(
+                    Some(self.conn_id),
+                    Some(&self.user),
+                    &self.vhost,
+                    &target_queue,
+                    true,
+                    true,
+                    false,
+                );
+            }
             return Err(err.text);
         }
 
@@ -1136,9 +1247,38 @@ impl StompSession {
             Ok(tag) => tag,
             Err(err) => {
                 self.release_channel(ch_id);
+                if newly_created_sub_queue {
+                    let _ = self.broker.delete_queue(
+                        Some(self.conn_id),
+                        Some(&self.user),
+                        &self.vhost,
+                        &target_queue,
+                        true,
+                        true,
+                        false,
+                    );
+                }
                 return Err(err.text);
             }
         };
+
+        // Now that the explicit consumer is attached, safely cancel any replaced auto-consumer.
+        if let Some((temp_name, auto_id)) = temp_auto_sub_to_replace {
+            if let Some(t) = self.temp_queues.get_mut(&temp_name)
+                && t.auto_sub_id.as_deref() == Some(auto_id.as_str())
+            {
+                t.auto_sub_id = None;
+            }
+            if let Some(old_sub) = self.subscriptions_by_id.remove(&auto_id) {
+                self.subscriptions_by_channel.remove(&old_sub.channel_id);
+                let _ = self.broker.basic_cancel(
+                    self.conn_id,
+                    old_sub.channel_id,
+                    &old_sub.consumer_tag,
+                );
+                self.release_channel(old_sub.channel_id);
+            }
+        }
 
         self.subscriptions_by_id.insert(
             sub_id.clone(),
@@ -1167,7 +1307,7 @@ impl StompSession {
         explicit_auto_delete: Option<bool>,
         explicit_exclusive: Option<bool>,
         queue_args: FieldTable,
-    ) -> std::result::Result<String, String> {
+    ) -> std::result::Result<(String, bool), String> {
         let durable = explicit_durable.unwrap_or(false);
         let auto_delete = explicit_auto_delete.unwrap_or(!durable);
         let exclusive = explicit_exclusive.unwrap_or(!durable);
@@ -1179,6 +1319,12 @@ impl StompSession {
         } else {
             String::new()
         };
+
+        let existed_before = !queue_name.is_empty()
+            && self
+                .broker
+                .get_queue_stats(&self.vhost, &queue_name)
+                .is_some();
 
         let decl = self
             .broker
@@ -1206,21 +1352,21 @@ impl StompSession {
             routing_key,
             FieldTable::new(),
         ) {
-            if queue_name.is_empty() {
+            if !existed_before {
                 let _ = self.broker.delete_queue(
                     Some(self.conn_id),
                     Some(&self.user),
                     &self.vhost,
                     &decl.queue,
-                    false,
-                    false,
+                    true,
+                    true,
                     false,
                 );
             }
             return Err(err.text);
         }
 
-        Ok(decl.queue)
+        Ok((decl.queue, !existed_before))
     }
 
     fn handle_unsubscribe(&mut self, frame: &StompFrame) -> std::result::Result<(), String> {
@@ -1269,6 +1415,9 @@ impl StompSession {
             let Some(actions) = self.transactions.get_mut(tx_id) else {
                 return Err(format!("unknown transaction '{tx_id}'"));
             };
+            if actions.len() >= MAX_STOMP_TX_ACTIONS {
+                return Err(format!("transaction '{tx_id}' action limit exceeded"));
+            }
             actions.push(StompTxAction::Ack {
                 channel_id: entry.channel_id,
                 delivery_tag: entry.delivery_tag,
@@ -1306,6 +1455,9 @@ impl StompSession {
             let Some(actions) = self.transactions.get_mut(tx_id) else {
                 return Err(format!("unknown transaction '{tx_id}'"));
             };
+            if actions.len() >= MAX_STOMP_TX_ACTIONS {
+                return Err(format!("transaction '{tx_id}' action limit exceeded"));
+            }
             actions.push(StompTxAction::Nack {
                 channel_id: entry.channel_id,
                 delivery_tag: entry.delivery_tag,
@@ -1343,6 +1495,11 @@ impl StompSession {
         if self.transactions.contains_key(tx_id) {
             return Err(format!("transaction '{tx_id}' already exists"));
         }
+        if self.transactions.len() >= MAX_STOMP_TRANSACTIONS {
+            return Err(format!(
+                "maximum concurrent transactions ({MAX_STOMP_TRANSACTIONS}) exceeded"
+            ));
+        }
         self.transactions.insert(tx_id.to_owned(), Vec::new());
         Ok(())
     }
@@ -1355,13 +1512,22 @@ impl StompSession {
         let Some(actions) = self.transactions.remove(tx_id) else {
             return Err(format!("unknown transaction '{tx_id}'"));
         };
+        let tx_bytes: usize = actions
+            .iter()
+            .map(|a| match a {
+                StompTxAction::Send(p) => p.body.len(),
+                _ => 0,
+            })
+            .sum();
+        self.tx_buffered_bytes = self.tx_buffered_bytes.saturating_sub(tx_bytes);
 
         // Pre-validate all buffered actions so failures are caught before mutating broker state.
         let mut simulated_resolved: HashSet<(u16, u64)> = HashSet::new();
+        let mut simulated_queues: HashMap<String, (bool, bool, bool)> = HashMap::new();
         for action in &actions {
             match action {
                 StompTxAction::Send(prepared) => {
-                    self.validate_send_destination(prepared)?;
+                    self.validate_send_destination(prepared, &mut simulated_queues)?;
                 }
                 StompTxAction::Ack {
                     channel_id,
@@ -1427,9 +1593,17 @@ impl StompSession {
             .header("transaction")
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "missing required 'transaction' header in ABORT".to_owned())?;
-        if self.transactions.remove(tx_id).is_none() {
+        let Some(actions) = self.transactions.remove(tx_id) else {
             return Err(format!("unknown transaction '{tx_id}'"));
-        }
+        };
+        let tx_bytes: usize = actions
+            .iter()
+            .map(|a| match a {
+                StompTxAction::Send(p) => p.body.len(),
+                _ => 0,
+            })
+            .sum();
+        self.tx_buffered_bytes = self.tx_buffered_bytes.saturating_sub(tx_bytes);
         Ok(())
     }
 

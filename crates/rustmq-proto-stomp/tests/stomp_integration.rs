@@ -1583,3 +1583,161 @@ async fn stomp_temp_queue_sub_id_collision_unsubscribe_resubscribe_and_atomic_tx
 
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn stomp_fixes_temp_queue_explicit_sub_tx_side_effects_in_tx_conflict_tx_caps_and_bind_cleanup() {
+    let h = TestHarness::start().await;
+
+    // 1) SEND with reply-to:/temp-queue/rpc-keep followed by explicit SUBSCRIBE must preserve the queue!
+    {
+        let (mut c1, _) = StompTestClient::connect_v12(h.addr).await;
+        let (mut c2, _) = StompTestClient::connect_v12(h.addr).await;
+        c2.send_frame(
+            &StompFrame::new(StompCommand::Subscribe)
+                .with_header("id", "srv")
+                .with_header("destination", "/queue/rpc.keep.srv")
+                .with_header("receipt", "r-srv"),
+        )
+        .await;
+        assert_eq!(c2.read_frame().await.header("receipt-id"), Some("r-srv"));
+
+        c1.send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/queue/rpc.keep.srv")
+                .with_header("reply-to", "/temp-queue/rpc-keep")
+                .with_body(Bytes::from_static(b"req")),
+        )
+        .await;
+        let req = c2.read_frame().await;
+        let reply_dest = req.header("reply-to").unwrap().to_owned();
+
+        // Explicit SUBSCRIBE to /temp-queue/rpc-keep MUST NOT destroy the auto_delete queue!
+        c1.send_frame(
+            &StompFrame::new(StompCommand::Subscribe)
+                .with_header("id", "explicit-rpc")
+                .with_header("destination", "/temp-queue/rpc-keep")
+                .with_header("ack", "client")
+                .with_header("receipt", "r-sub"),
+        )
+        .await;
+        let sub_resp = c1.read_frame().await;
+        assert_eq!(
+            sub_resp.command,
+            StompCommand::Receipt,
+            "explicit SUBSCRIBE after SEND reply-to must succeed without destroying auto_delete temp queue, got {sub_resp:?}"
+        );
+
+        // Server replies to original reply_dest -> c1 receives it on subscription "explicit-rpc"!
+        c2.send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", &reply_dest)
+                .with_body(Bytes::from_static(b"pong")),
+        )
+        .await;
+        let reply = c1.read_frame().await;
+        assert_eq!(reply.command, StompCommand::Message);
+        assert_eq!(reply.header("subscription"), Some("explicit-rpc"));
+        assert_eq!(reply.body, Bytes::from_static(b"pong"));
+    }
+
+    // 2) SEND with reply-to:/temp-queue/tx-abort inside an aborted TX must NOT create any broker queue.
+    {
+        let (mut c, _) = StompTestClient::connect_v12(h.addr).await;
+        let before_queues = h.broker.list_queues(Some("/")).len();
+        c.send_frame(&StompFrame::new(StompCommand::Begin).with_header("transaction", "tx-abort"))
+            .await;
+        c.send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/queue/tx.abort.dest")
+                .with_header("reply-to", "/temp-queue/tx-abort-reply")
+                .with_header("transaction", "tx-abort")
+                .with_body(Bytes::from_static(b"never-sent")),
+        )
+        .await;
+        c.send_frame(
+            &StompFrame::new(StompCommand::Abort)
+                .with_header("transaction", "tx-abort")
+                .with_header("receipt", "r-abort"),
+        )
+        .await;
+        assert_eq!(c.read_frame().await.header("receipt-id"), Some("r-abort"));
+        let after_queues = h.broker.list_queues(Some("/")).len();
+        assert_eq!(
+            after_queues, before_queues,
+            "aborted TX SEND with reply-to:/temp-queue/ must not eagerly create temp queues"
+        );
+    }
+
+    // 3) Conflicting in-TX queue declarations for a brand-new queue must fail COMMIT atomically.
+    {
+        let (mut c, _) = StompTestClient::connect_v12(h.addr).await;
+        c.send_frame(&StompFrame::new(StompCommand::Begin).with_header("transaction", "tx-conf"))
+            .await;
+        c.send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/queue/tx.conflict.new")
+                .with_header("durable", "true")
+                .with_header("transaction", "tx-conf")
+                .with_body(Bytes::from_static(b"first")),
+        )
+        .await;
+        c.send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/queue/tx.conflict.new")
+                .with_header("durable", "false")
+                .with_header("transaction", "tx-conf")
+                .with_body(Bytes::from_static(b"second-conflict")),
+        )
+        .await;
+        c.send_frame(&StompFrame::new(StompCommand::Commit).with_header("transaction", "tx-conf"))
+            .await;
+        let err = c.read_frame().await;
+        assert_eq!(err.command, StompCommand::Error);
+        assert!(
+            h.broker.get_queue_stats("/", "tx.conflict.new").is_none(),
+            "conflicting in-TX queue declarations must fail pre-validation without creating queue"
+        );
+    }
+
+    // 4) Failed bind_queue on durable subscription must clean up newly created queue.
+    {
+        let (mut c, _) = StompTestClient::connect_v12(h.addr).await;
+        c.send_frame(
+            &StompFrame::new(StompCommand::Subscribe)
+                .with_header("id", "leak-sub")
+                .with_header("destination", "/exchange/no.such.exchange/rk")
+                .with_header("durable", "true")
+                .with_header("auto-delete", "false"),
+        )
+        .await;
+        let err = c.read_frame().await;
+        assert_eq!(err.command, StompCommand::Error);
+        assert!(
+            h.broker
+                .get_queue_stats("/", "stomp-subscription-leak-sub")
+                .is_none(),
+            "failed bind_queue must delete newly declared durable subscription queue"
+        );
+    }
+
+    // 5) Active transactions cap (> 64) must fail with ERROR.
+    {
+        let (mut c, _) = StompTestClient::connect_v12(h.addr).await;
+        for i in 0..64 {
+            c.send_frame(
+                &StompFrame::new(StompCommand::Begin).with_header("transaction", format!("t-{i}")),
+            )
+            .await;
+        }
+        c.send_frame(&StompFrame::new(StompCommand::Begin).with_header("transaction", "t-64"))
+            .await;
+        let err = c.read_frame().await;
+        assert_eq!(
+            err.command,
+            StompCommand::Error,
+            "exceeding active STOMP transaction cap must return ERROR"
+        );
+    }
+
+    h.shutdown().await;
+}
