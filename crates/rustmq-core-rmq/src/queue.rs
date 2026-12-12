@@ -228,17 +228,38 @@ impl PriorityMessageStore {
     }
 
     /// Pop highest-priority (and oldest within that priority) message.
+    /// Correctly handles mixed `fifo` + `buckets` state across dynamic `max-priority` policy changes:
+    /// items in `fifo` carry effective priority 0, so buckets with priority > 0 preempt `fifo` and
+    /// priority 0 ties break by smaller `msg_id`.
     pub fn pop_front(&mut self) -> Option<QueueItem> {
         if self.len == 0 {
             return None;
         }
-        if let Some(item) = self.fifo.pop_front() {
+        let highest_bucket_prio = self.buckets.keys().next_back().copied();
+        let take_from_fifo = match (self.fifo.front(), highest_bucket_prio) {
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => return None,
+            (Some(fifo_item), Some(prio)) => {
+                if prio > 0 {
+                    false
+                } else {
+                    self.buckets
+                        .get(&0)
+                        .and_then(|q| q.front())
+                        .is_none_or(|b_item| fifo_item.msg_id <= b_item.msg_id)
+                }
+            }
+        };
+
+        if take_from_fifo {
+            let item = self.fifo.pop_front()?;
             self.len -= 1;
             self.total_bytes = self.total_bytes.saturating_sub(item.storage.body_len());
             self.record_pop_expiry(item.expire_at_ms);
             return Some(item);
         }
-        let highest_prio = *self.buckets.keys().next_back()?;
+        let highest_prio = highest_bucket_prio?;
         let item = self.buckets.get_mut(&highest_prio)?.pop_front()?;
         if self
             .buckets
@@ -253,21 +274,33 @@ impl PriorityMessageStore {
         Some(item)
     }
 
-    /// Pop the globally oldest message by `msg_id` (used for `x-overflow = drop-head`).
+    /// Pop the globally oldest message by `msg_id` across both `fifo` and `buckets` (used for `x-overflow = drop-head`).
     pub fn pop_oldest(&mut self) -> Option<QueueItem> {
         if self.len == 0 {
             return None;
         }
-        if !self.fifo.is_empty() {
-            return self.pop_front();
-        }
-        // Find bucket whose front item has the smallest msg_id (oldest).
-        let oldest_prio = self
+        let fifo_oldest = self.fifo.front().map(|it| it.msg_id);
+        let bucket_oldest = self
             .buckets
             .iter()
             .filter_map(|(&p, q)| q.front().map(|it| (it.msg_id, p)))
-            .min_by_key(|&(id, _)| id)
-            .map(|(_, p)| p)?;
+            .min_by_key(|&(id, _)| id);
+
+        let take_from_fifo = match (fifo_oldest, bucket_oldest) {
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => return None,
+            (Some(fid), Some((bid, _))) => fid <= bid,
+        };
+
+        if take_from_fifo {
+            let item = self.fifo.pop_front()?;
+            self.len -= 1;
+            self.total_bytes = self.total_bytes.saturating_sub(item.storage.body_len());
+            self.record_pop_expiry(item.expire_at_ms);
+            return Some(item);
+        }
+        let (_, oldest_prio) = bucket_oldest?;
         let item = self.buckets.get_mut(&oldest_prio)?.pop_front()?;
         if self
             .buckets
@@ -659,7 +692,7 @@ mod tests {
             msg_id: id,
             exchange: String::new(),
             routing_key: "rk".into(),
-            priority: 1,
+            priority: 0,
             redelivered: false,
             delivery_count: 0,
             origin_connection_id: None,
@@ -687,5 +720,37 @@ mod tests {
         assert_eq!(expired[0].msg_id, 3);
         assert!(store.is_empty());
         assert!(store.drain_expired(300).is_empty());
+    }
+
+    #[test]
+    fn priority_store_handles_dynamic_max_priority_transition_in_pop_front_and_pop_oldest() {
+        use super::{InMemoryPayload, MessageStorage, PriorityMessageStore, QueueItem};
+        let make = |msg_id: u64, priority: u8| QueueItem {
+            msg_id,
+            exchange: String::new(),
+            routing_key: String::new(),
+            priority,
+            redelivered: false,
+            delivery_count: 0,
+            origin_connection_id: None,
+            enqueue_ts_ms: 0,
+            expire_at_ms: None,
+            persisted_in_kv: false,
+            storage: MessageStorage::Memory(std::sync::Arc::new(InMemoryPayload {
+                properties: BasicProperties::default(),
+                body: bytes::Bytes::from_static(b"x"),
+            })),
+        };
+
+        let mut store = PriorityMessageStore::default();
+        store.push_back(make(1, 0), 0);
+        store.push_back(make(2, 5), 5);
+        assert_eq!(store.pop_front().unwrap().msg_id, 2);
+        assert_eq!(store.pop_front().unwrap().msg_id, 1);
+
+        store.push_back(make(10, 3), 5);
+        store.push_back(make(11, 0), 0);
+        assert_eq!(store.pop_oldest().unwrap().msg_id, 10);
+        assert_eq!(store.pop_oldest().unwrap().msg_id, 11);
     }
 }

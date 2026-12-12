@@ -33,8 +33,8 @@ use crate::queue::{
     prepare_dead_letter_properties,
 };
 use crate::routing::{
-    extract_cc_bcc_and_strip, extract_consistent_hash_key, match_headers, match_topic,
-    select_consistent_hash_binding, select_random_binding,
+    ConsistentHashRing, extract_cc_bcc_and_strip, extract_consistent_hash_key, match_headers,
+    match_topic, select_random_binding,
 };
 use crate::stream::{StreamEntry, StreamInfo, StreamOffsetSpec, StreamQueueLog};
 use crate::types::{
@@ -183,6 +183,8 @@ struct BrokerState {
     delayed: BTreeMap<(u64, u64), DelayedItem>,
     connections: BTreeMap<u64, ConnectionRuntime>,
     channels: BTreeMap<(u64, u16), ChannelRuntime>,
+    /// Key: `(vhost, exchange_name)` -> cached sorted ring for `x-consistent-hash` exchanges.
+    consistent_hash_rings: HashMap<(String, String), Arc<ConsistentHashRing>>,
     /// Dead-letter tasks queued by synchronous paths (e.g. channel close exceeding `x-delivery-limit`).
     pending_dead_letters: Vec<DeadLetterTask>,
 }
@@ -202,8 +204,41 @@ impl BrokerState {
             delayed: BTreeMap::new(),
             connections: BTreeMap::new(),
             channels: BTreeMap::new(),
+            consistent_hash_rings: HashMap::new(),
             pending_dead_letters: Vec::new(),
         }
+    }
+
+    fn invalidate_consistent_hash_ring(&mut self, vhost: &str, exchange: &str) {
+        self.consistent_hash_rings
+            .remove(&(vhost.to_owned(), exchange.to_owned()));
+    }
+
+    fn get_or_build_consistent_hash_ring(
+        &mut self,
+        vhost: &str,
+        exchange_name: &str,
+    ) -> Arc<ConsistentHashRing> {
+        let key = (vhost.to_owned(), exchange_name.to_owned());
+        if let Some(ring) = self.consistent_hash_rings.get(&key) {
+            return Arc::clone(ring);
+        }
+        let binding_range_start = (
+            vhost.to_owned(),
+            exchange_name.to_owned(),
+            BindingDestinationType::Queue,
+            String::new(),
+            String::new(),
+        );
+        let bindings: Vec<&BindingMeta> = self
+            .bindings
+            .range(binding_range_start..)
+            .take_while(|((bv, bs, _, _, _), _)| bv == vhost && bs == exchange_name)
+            .map(|(_, b)| b)
+            .collect();
+        let ring = Arc::new(ConsistentHashRing::build(&bindings));
+        self.consistent_hash_rings.insert(key, Arc::clone(&ring));
+        ring
     }
 
     fn matching_policy(
@@ -447,16 +482,14 @@ impl BrokerState {
     }
 
     /// Resolve target queue names for a message published to `(vhost, exchange_name)` using
-    /// BFS with visited-set cycle detection for Exchange-to-Exchange bindings and
-    /// `alternate-exchange` fallback.
-    fn resolve_routes(
+    /// Check if publishing to `(vhost, exchange_name)` should be delayed by `x-delayed-message`.
+    fn check_delayed_publish(
         &self,
         vhost: &str,
         exchange_name: &str,
-        routing_keys: &[String],
         headers: Option<&FieldTable>,
         bypass_delay_check: bool,
-    ) -> RmqResult<RouteResolution> {
+    ) -> RmqResult<Option<(u64, bool)>> {
         let Some(root_ex) = self
             .exchanges
             .get(&(vhost.to_owned(), exchange_name.to_owned()))
@@ -467,18 +500,35 @@ impl BrokerState {
                 format!("NOT_FOUND - no exchange '{exchange_name}' in vhost '{vhost}'"),
             ));
         };
-
         if root_ex.meta.exchange_type == ExchangeType::DelayedMessage && !bypass_delay_check {
             let delay_ms = headers
                 .and_then(|h| h.get("x-delay"))
                 .and_then(FieldValue::as_i64)
                 .unwrap_or(0);
             if delay_ms > 0 {
-                return Ok(RouteResolution::Delayed {
-                    delay_ms: delay_ms as u64,
-                    exchange_durable: root_ex.meta.durable,
-                });
+                return Ok(Some((delay_ms as u64, root_ex.meta.durable)));
             }
+        }
+        Ok(None)
+    }
+
+    /// BFS with visited-set cycle detection for Exchange-to-Exchange bindings and
+    /// `alternate-exchange` fallback.
+    fn resolve_routes(
+        &mut self,
+        vhost: &str,
+        exchange_name: &str,
+        routing_keys: &[String],
+        headers: Option<&FieldTable>,
+        bypass_delay_check: bool,
+    ) -> RmqResult<RouteResolution> {
+        if let Some((delay_ms, exchange_durable)) =
+            self.check_delayed_publish(vhost, exchange_name, headers, bypass_delay_check)?
+        {
+            return Ok(RouteResolution::Delayed {
+                delay_ms,
+                exchange_durable,
+            });
         }
 
         let mut target_queues: Vec<String> = Vec::new();
@@ -500,7 +550,7 @@ impl BrokerState {
 
     #[allow(clippy::too_many_arguments)]
     fn traverse_exchange(
-        &self,
+        &mut self,
         vhost: &str,
         exchange_name: &str,
         routing_keys: &[String],
@@ -508,33 +558,34 @@ impl BrokerState {
         visited_exchanges: &mut HashSet<String>,
         target_set: &mut HashSet<String>,
         target_queues: &mut Vec<String>,
-    ) {
+    ) -> bool {
         if !visited_exchanges.insert(exchange_name.to_owned()) {
             // Cycle detected in Exchange-to-Exchange bindings or alternate-exchange chain.
-            return;
+            return false;
         }
-        let Some(ex_rt) = self
+        let Some(ex_meta) = self
             .exchanges
             .get(&(vhost.to_owned(), exchange_name.to_owned()))
+            .map(|e| e.meta.clone())
         else {
-            return;
+            return false;
         };
 
-        let before_count = target_queues.len();
+        let mut matched_any = false;
 
         // Default exchange "" routes directly to the queue whose name equals any routing key.
         if exchange_name.is_empty() {
             for rk in routing_keys {
-                if self.queues.contains_key(&(vhost.to_owned(), rk.clone()))
-                    && target_set.insert(rk.clone())
-                {
-                    target_queues.push(rk.clone());
+                if self.queues.contains_key(&(vhost.to_owned(), rk.clone())) {
+                    matched_any = true;
+                    if target_set.insert(rk.clone()) {
+                        target_queues.push(rk.clone());
+                    }
                 }
             }
         } else {
-            let effective_type = match ex_rt.meta.exchange_type {
-                ExchangeType::DelayedMessage => ex_rt
-                    .meta
+            let effective_type = match ex_meta.exchange_type {
+                ExchangeType::DelayedMessage => ex_meta
                     .arguments
                     .get("x-delayed-type")
                     .and_then(FieldValue::as_str)
@@ -554,13 +605,8 @@ impl BrokerState {
 
             match effective_type {
                 ExchangeType::ConsistentHash => {
-                    let bindings: Vec<&BindingMeta> = self
-                        .bindings
-                        .range(binding_range_start..)
-                        .take_while(|((bv, bs, _, _, _), _)| bv == vhost && bs == exchange_name)
-                        .map(|(_, b)| b)
-                        .collect();
-                    if !bindings.is_empty() {
+                    let ring = self.get_or_build_consistent_hash_ring(vhost, exchange_name);
+                    if !ring.is_empty() {
                         let keys: Vec<&str> = if routing_keys.is_empty() {
                             vec![""]
                         } else {
@@ -568,22 +614,22 @@ impl BrokerState {
                         };
                         for rk in keys {
                             let hash_input =
-                                extract_consistent_hash_key(&ex_rt.meta.arguments, rk, headers);
-                            if let Some(binding) =
-                                select_consistent_hash_binding(&bindings, &hash_input)
-                            {
-                                match binding.destination_type {
+                                extract_consistent_hash_key(&ex_meta.arguments, rk, headers);
+                            if let Some((dt, dest)) = ring.select(&hash_input) {
+                                match dt {
                                     BindingDestinationType::Queue => {
-                                        if self.queues.contains_key(&(
-                                            vhost.to_owned(),
-                                            binding.destination.clone(),
-                                        )) && target_set.insert(binding.destination.clone())
+                                        if self
+                                            .queues
+                                            .contains_key(&(vhost.to_owned(), dest.to_owned()))
                                         {
-                                            target_queues.push(binding.destination.clone());
+                                            matched_any = true;
+                                            if target_set.insert(dest.to_owned()) {
+                                                target_queues.push(dest.to_owned());
+                                            }
                                         }
                                     }
                                     BindingDestinationType::Exchange => {
-                                        matched_exchanges.push(binding.destination.clone());
+                                        matched_exchanges.push(dest.to_owned());
                                     }
                                 }
                             }
@@ -603,9 +649,11 @@ impl BrokerState {
                                 if self
                                     .queues
                                     .contains_key(&(vhost.to_owned(), binding.destination.clone()))
-                                    && target_set.insert(binding.destination.clone())
                                 {
-                                    target_queues.push(binding.destination.clone());
+                                    matched_any = true;
+                                    if target_set.insert(binding.destination.clone()) {
+                                        target_queues.push(binding.destination.clone());
+                                    }
                                 }
                             }
                             BindingDestinationType::Exchange => {
@@ -641,9 +689,11 @@ impl BrokerState {
                                 if self
                                     .queues
                                     .contains_key(&(vhost.to_owned(), binding.destination.clone()))
-                                    && target_set.insert(binding.destination.clone())
                                 {
-                                    target_queues.push(binding.destination.clone());
+                                    matched_any = true;
+                                    if target_set.insert(binding.destination.clone()) {
+                                        target_queues.push(binding.destination.clone());
+                                    }
                                 }
                             }
                             BindingDestinationType::Exchange => {
@@ -655,7 +705,7 @@ impl BrokerState {
             }
 
             for next_ex in matched_exchanges {
-                self.traverse_exchange(
+                if self.traverse_exchange(
                     vhost,
                     &next_ex,
                     routing_keys,
@@ -663,15 +713,16 @@ impl BrokerState {
                     visited_exchanges,
                     target_set,
                     target_queues,
-                );
+                ) {
+                    matched_any = true;
+                }
             }
         }
 
-        // Alternate exchange fallback if this exchange routed to zero queues.
-        if target_queues.len() == before_count
-            && let Some(ae) = self.alternate_exchange(vhost, &ex_rt.meta)
-        {
-            self.traverse_exchange(
+        // Alternate exchange fallback ONLY if this exchange matched zero queues (even deduplicated ones).
+        if !matched_any
+            && let Some(ae) = self.alternate_exchange(vhost, &ex_meta)
+            && self.traverse_exchange(
                 vhost,
                 &ae,
                 routing_keys,
@@ -679,8 +730,11 @@ impl BrokerState {
                 visited_exchanges,
                 target_set,
                 target_queues,
-            );
+            )
+        {
+            matched_any = true;
         }
+        matched_any
     }
 }
 
@@ -1510,7 +1564,12 @@ impl RabbitMqBroker {
             PermissionKind::Configure,
             (50, 10),
         )?;
-        validate_queue_arguments(opts)?;
+        let default_qt = state
+            .vhosts
+            .get(vhost)
+            .map(|vh| vh.default_queue_type.as_str())
+            .unwrap_or("");
+        validate_queue_arguments(opts, default_qt)?;
         if !name.is_empty()
             && let Some(existing) = state.queues.get(&(vhost.to_owned(), name.to_owned()))
         {
@@ -1790,6 +1849,7 @@ impl RabbitMqBroker {
                 .collect();
             for (v, e) in ex_keys {
                 state.exchanges.remove(&(v.clone(), e.clone()));
+                state.invalidate_consistent_hash_ring(&v, &e);
                 kv_ops.push(del_meta_op(key_exchange(&v, &e)));
             }
 
@@ -2693,10 +2753,26 @@ impl RabbitMqBroker {
                         ExchangeType::Direct
                         | ExchangeType::Fanout
                         | ExchangeType::Topic
-                        | ExchangeType::Headers
-                        | ExchangeType::ConsistentHash
-                        | ExchangeType::Random,
+                        | ExchangeType::Headers,
                     ) => {}
+                    Some(ExchangeType::ConsistentHash) => {
+                        if !self.config.enable_consistent_hash_exchange {
+                            return Err(AmqpError::precondition_failed(
+                                40,
+                                10,
+                                "PRECONDITION_FAILED - x-consistent-hash exchange is disabled",
+                            ));
+                        }
+                    }
+                    Some(ExchangeType::Random) => {
+                        if !self.config.enable_random_exchange {
+                            return Err(AmqpError::precondition_failed(
+                                40,
+                                10,
+                                "PRECONDITION_FAILED - x-random exchange is disabled",
+                            ));
+                        }
+                    }
                     _ => {
                         return Err(AmqpError::precondition_failed(
                             40,
@@ -2850,6 +2926,7 @@ impl RabbitMqBroker {
             let ex = state
                 .exchanges
                 .remove(&(vhost.to_owned(), name.to_owned()));
+            state.invalidate_consistent_hash_ring(vhost, name);
             let mut kv_ops = Vec::new();
             if ex.is_some_and(|e| e.meta.durable) {
                 kv_ops.push(del_meta_op(key_exchange(vhost, name)));
@@ -2901,6 +2978,7 @@ impl RabbitMqBroker {
             }
 
             for src_ex in upstream_sources {
+                state.invalidate_consistent_hash_ring(vhost, &src_ex);
                 maybe_auto_delete_exchange(&mut state, vhost, &src_ex, &mut kv_ops);
             }
 
@@ -3040,8 +3118,13 @@ impl RabbitMqBroker {
                 (50, 10),
             )?;
 
-            // Validate queue arguments.
-            let queue_type = validate_queue_arguments(&opts)?;
+            // Validate queue arguments (honoring vhost default_queue_type when x-queue-type is omitted).
+            let default_qt = state
+                .vhosts
+                .get(vhost)
+                .map(|vh| vh.default_queue_type.as_str())
+                .unwrap_or("");
+            let queue_type = validate_queue_arguments(&opts, default_qt)?;
 
             if let Some(existing) = state
                 .queues
@@ -3384,6 +3467,7 @@ impl RabbitMqBroker {
         }
 
         for src_ex in source_exchanges {
+            state.invalidate_consistent_hash_ring(vhost, &src_ex);
             maybe_auto_delete_exchange(state, vhost, &src_ex, &mut kv_ops);
         }
 
@@ -3433,6 +3517,13 @@ impl RabbitMqBroker {
                     50,
                     30,
                     format!("RESOURCE_LOCKED - cannot purge exclusive queue '{name}'"),
+                ));
+            }
+            if q.meta.queue_type == QueueType::Stream {
+                return Err(AmqpError::precondition_failed(
+                    50,
+                    30,
+                    format!("PRECONDITION_FAILED - cannot purge stream queue '{name}'"),
                 ));
             }
             let drained = q.store.drain_all();
@@ -3684,6 +3775,7 @@ impl RabbitMqBroker {
             let Some(binding) = state.bindings.remove(&key) else {
                 return Ok(false);
             };
+            state.invalidate_consistent_hash_ring(vhost, source);
             let mut kv_ops = vec![del_meta_op(key_binding(
                 vhost,
                 source,
@@ -3777,6 +3869,7 @@ impl RabbitMqBroker {
         arguments: FieldTable,
         replicate: bool,
     ) -> RmqResult<()> {
+        validate_no_nul("routing key", routing_key, 50, 20)?;
         if exchange.is_empty() {
             return Err(AmqpError::access_refused(
                 50,
@@ -3868,6 +3961,7 @@ impl RabbitMqBroker {
             {
                 ex.had_source_bindings = true;
             }
+            state.invalidate_consistent_hash_ring(vhost, exchange);
             state.bindings.insert(
                 (
                     vhost.to_owned(),
@@ -3913,6 +4007,7 @@ impl RabbitMqBroker {
         arguments: &FieldTable,
         replicate: bool,
     ) -> RmqResult<()> {
+        validate_no_nul("routing key", routing_key, 50, 20)?;
         if exchange.is_empty() {
             return Err(AmqpError::access_refused(
                 50,
@@ -3963,6 +4058,7 @@ impl RabbitMqBroker {
                 ))
                 .is_some()
             {
+                state.invalidate_consistent_hash_ring(vhost, exchange);
                 kv_ops.push(del_meta_op(key_binding(
                     vhost,
                     exchange,
@@ -4046,6 +4142,7 @@ impl RabbitMqBroker {
         arguments: FieldTable,
         replicate: bool,
     ) -> RmqResult<()> {
+        validate_no_nul("routing key", routing_key, 40, 30)?;
         if source.is_empty() || destination.is_empty() {
             return Err(AmqpError::access_refused(
                 40,
@@ -4132,6 +4229,7 @@ impl RabbitMqBroker {
             {
                 ex.had_source_bindings = true;
             }
+            state.invalidate_consistent_hash_ring(vhost, source);
             state.bindings.insert(
                 (
                     vhost.to_owned(),
@@ -4208,6 +4306,7 @@ impl RabbitMqBroker {
         arguments: &FieldTable,
         replicate: bool,
     ) -> RmqResult<()> {
+        validate_no_nul("routing key", routing_key, 40, 30)?;
         if source.is_empty() || destination.is_empty() {
             return Err(AmqpError::access_refused(
                 40,
@@ -4247,6 +4346,7 @@ impl RabbitMqBroker {
                 ))
                 .is_some()
             {
+                state.invalidate_consistent_hash_ring(vhost, source);
                 kv_ops.push(del_meta_op(key_binding(
                     vhost,
                     source,
@@ -5070,24 +5170,38 @@ impl RabbitMqBroker {
         Option<InFlightDiskGuard<'_>>,
         Option<AmqpError>,
     )> {
-        // Extract CC/BCC extra routing keys and strip BCC before storing/delivering!
-        let extra_rks = extract_cc_bcc_and_strip(&mut req.properties.headers);
-        let mut all_rks = Vec::with_capacity(1 + extra_rks.len());
-        all_rks.push(req.routing_key.clone());
-        all_rks.extend(extra_rks);
         let orig_exchange = req.exchange.clone();
         let orig_routing_key = req.routing_key.clone();
 
-        // Phase 1 (locked): resolve routing targets or delay schedule, and classify queue types.
+        // Phase 1 (locked): check delayed exchange BEFORE extracting/stripping BCC so delayed
+        // messages preserve BCC routing keys until delayed delivery actually fires!
         let (resolution, needs_disk_log, stream_targets, quorum_targets, quorum_pre_rejected) = {
-            let state = self.state.lock();
-            let res = state.resolve_routes(
+            let mut state = self.state.lock();
+            let delayed_opt = state.check_delayed_publish(
                 vhost,
                 &req.exchange,
-                &all_rks,
                 req.properties.headers.as_ref(),
                 bypass_delay,
             )?;
+            let res = if let Some((delay_ms, exchange_durable)) = delayed_opt {
+                RouteResolution::Delayed {
+                    delay_ms,
+                    exchange_durable,
+                }
+            } else {
+                // Extract CC/BCC extra routing keys and strip BCC before storing/delivering!
+                let extra_rks = extract_cc_bcc_and_strip(&mut req.properties.headers);
+                let mut all_rks = Vec::with_capacity(1 + extra_rks.len());
+                all_rks.push(req.routing_key.clone());
+                all_rks.extend(extra_rks);
+                state.resolve_routes(
+                    vhost,
+                    &req.exchange,
+                    &all_rks,
+                    req.properties.headers.as_ref(),
+                    true,
+                )?
+            };
             let mut stream_qs = Vec::new();
             let mut quorum_qs = Vec::new();
             let mut quorum_rejected = HashSet::new();
@@ -5327,6 +5441,7 @@ impl RabbitMqBroker {
                             }
                         }
 
+                        let mut zero_ttl_queues: Vec<String> = Vec::new();
                         for qname in &target_queues {
                             if stream_set.contains(qname.as_str()) || quorum_failed.contains(qname)
                             {
@@ -5388,6 +5503,9 @@ impl RabbitMqBroker {
                                 (None, None) => None,
                             };
                             let expire_at_ms = effective_ttl.map(|t| now_ms.saturating_add(t));
+                            if effective_ttl == Some(0) {
+                                zero_ttl_queues.push(qname.clone());
+                            }
 
                             let persist_here = q.meta.durable
                                 && !q.meta.exclusive
@@ -5482,9 +5600,57 @@ impl RabbitMqBroker {
                             self.kv.write_batch(&kv_ops)?;
                         }
 
+                        let dispatch_now = if zero_ttl_queues.is_empty() {
+                            now_ms
+                        } else {
+                            // Allow `x-message-ttl = 0` messages to deliver immediately to ready consumers.
+                            now_ms.saturating_sub(1)
+                        };
                         for qname in &target_queues {
                             if !stream_set.contains(qname.as_str()) {
-                                self.dispatch_queue_locked(&mut state, vhost, qname, &mut events);
+                                self.dispatch_queue_locked_at(
+                                    &mut state,
+                                    vhost,
+                                    qname,
+                                    dispatch_now,
+                                    &mut events,
+                                );
+                            }
+                        }
+                        // Expire any `x-message-ttl = 0` messages that could not be delivered immediately.
+                        if !zero_ttl_queues.is_empty() {
+                            let mut z_kv_ops = Vec::new();
+                            for qname in &zero_ttl_queues {
+                                let Some(limits) = state.effective_queue_limits(vhost, qname) else {
+                                    continue;
+                                };
+                                if let Some(q) =
+                                    state.queues.get_mut(&(vhost.to_owned(), qname.clone()))
+                                {
+                                    for ex_item in q.store.drain_expired(now_ms) {
+                                        if ex_item.persisted_in_kv {
+                                            z_kv_ops.push(del_qmsg_op(vhost, qname, ex_item.msg_id));
+                                        }
+                                        if let Some(dlx) = &limits.dlx {
+                                            dead_letters.push(DeadLetterTask {
+                                                vhost: vhost.to_owned(),
+                                                dlx_exchange: dlx.clone(),
+                                                dlx_routing_key: limits
+                                                    .dlx_routing_key
+                                                    .clone()
+                                                    .unwrap_or_else(|| ex_item.routing_key.clone()),
+                                                source_queue: qname.clone(),
+                                                original_exchange: ex_item.exchange,
+                                                original_routing_key: ex_item.routing_key,
+                                                reason: "expired",
+                                                storage: ex_item.storage,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            if !z_kv_ops.is_empty() {
+                                self.kv.write_batch(&z_kv_ops)?;
                             }
                         }
                         if !dead_letters.is_empty() {
@@ -5728,12 +5894,13 @@ impl RabbitMqBroker {
 
                 let item = q.store.pop_front();
                 let remaining = q.store.len() as u32;
+                // Per RabbitMQ spec, basic.get counts as queue usage even when the queue is empty.
+                q.touch();
                 if item.is_some() {
                     q.messages_get += 1;
                     if !no_ack {
                         q.unacked_count += 1;
                     }
-                    q.touch();
                 }
                 item.map(|it| (it, remaining))
             };
@@ -5929,11 +6096,30 @@ impl RabbitMqBroker {
                     }
                 }
 
+                let mut load_err = None;
                 for i in 0..count {
                     let Some(mut item) = q.store.pop_front() else {
                         break;
                     };
-                    let (properties, body) = self.load_storage_payload(&item.storage)?;
+                    let (mut properties, body) = match self.load_storage_payload(&item.storage) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            if requeue {
+                                to_requeue.push(item);
+                            }
+                            load_err = Some(e);
+                            break;
+                        }
+                    };
+                    if item.delivery_count > 0 {
+                        properties
+                            .headers
+                            .get_or_insert_with(FieldTable::new)
+                            .insert(
+                                "x-delivery-count".into(),
+                                FieldValue::LongLongInt(item.delivery_count as i64),
+                            );
+                    }
                     let remaining = q.store.len() as u32;
                     q.messages_get += 1;
 
@@ -5949,6 +6135,33 @@ impl RabbitMqBroker {
 
                     if requeue {
                         item.redelivered = true;
+                        if q.meta.queue_type == QueueType::Quorum {
+                            item.delivery_count = item.delivery_count.saturating_add(1);
+                            if limits
+                                .delivery_limit
+                                .is_some_and(|dl| item.delivery_count >= dl)
+                            {
+                                if item.persisted_in_kv {
+                                    kv_ops.push(del_qmsg_op(vhost, queue, item.msg_id));
+                                }
+                                if let Some(dlx) = &limits.dlx {
+                                    dead_letters.push(DeadLetterTask {
+                                        vhost: vhost.to_owned(),
+                                        dlx_exchange: dlx.clone(),
+                                        dlx_routing_key: limits
+                                            .dlx_routing_key
+                                            .clone()
+                                            .unwrap_or_else(|| item.routing_key.clone()),
+                                        source_queue: queue.to_owned(),
+                                        original_exchange: item.exchange,
+                                        original_routing_key: item.routing_key,
+                                        reason: "delivery_limit",
+                                        storage: item.storage,
+                                    });
+                                }
+                                continue;
+                            }
+                        }
                         to_requeue.push(item);
                     } else {
                         if item.persisted_in_kv {
@@ -5976,6 +6189,9 @@ impl RabbitMqBroker {
                     q.store.push_front(item, limits.max_priority);
                 }
                 q.touch();
+                if let Some(err) = load_err {
+                    return Err(err);
+                }
             }
 
             if !kv_ops.is_empty() {
@@ -6406,6 +6622,17 @@ impl RabbitMqBroker {
         queue_name: &str,
         events: &mut Vec<OutboundEvent>,
     ) {
+        self.dispatch_queue_locked_at(state, vhost, queue_name, now_millis(), events);
+    }
+
+    fn dispatch_queue_locked_at(
+        &self,
+        state: &mut BrokerState,
+        vhost: &str,
+        queue_name: &str,
+        now_ms: u64,
+        events: &mut Vec<OutboundEvent>,
+    ) {
         let is_stream = state
             .queues
             .get(&(vhost.to_owned(), queue_name.to_owned()))
@@ -6422,10 +6649,13 @@ impl RabbitMqBroker {
             return;
         }
 
-        let now_ms = now_millis();
+        // Compute effective queue limits ONCE outside the delivery loop (hot-path optimization).
+        let Some(limits) = state.effective_queue_limits(vhost, queue_name) else {
+            return;
+        };
         let mut kv_deletes = Vec::new();
 
-        while let Some(limits) = state.effective_queue_limits(vhost, queue_name) {
+        loop {
             let (consumer_count, start_idx, active_key) = {
                 let Some(q) = state.queues.get(&(vhost.to_owned(), queue_name.to_owned())) else {
                     break;
@@ -6464,43 +6694,85 @@ impl RabbitMqBroker {
                 break;
             }
 
-            let has_dlx = limits.dlx.is_some();
             let any_no_local = ready_consumers.iter().any(|(_, c)| c.no_local);
 
             // Pop highest-priority non-expired message deliverable to at least one ready consumer.
+            // Queue expired DLX items into `pending_dead_letters` instead of pushing back to front
+            // so expired head items never stall unexpired messages behind them!
             let item = if !any_no_local {
-                let q = state
-                    .queues
-                    .get_mut(&(vhost.to_owned(), queue_name.to_owned()))
-                    .expect("queue exists");
-                let mut popped = None;
-                while let Some(candidate) = q.store.pop_front() {
-                    if candidate.expire_at_ms.is_some_and(|exp| exp <= now_ms) {
-                        if has_dlx {
-                            q.store.push_front(candidate, limits.max_priority);
-                            break;
+                let mut expired_dlx = Vec::new();
+                let popped = {
+                    let q = state
+                        .queues
+                        .get_mut(&(vhost.to_owned(), queue_name.to_owned()))
+                        .expect("queue exists");
+                    let mut found = None;
+                    while let Some(candidate) = q.store.pop_front() {
+                        if candidate.expire_at_ms.is_some_and(|exp| exp <= now_ms) {
+                            if candidate.persisted_in_kv {
+                                kv_deletes.push(del_qmsg_op(vhost, queue_name, candidate.msg_id));
+                            }
+                            if let Some(dlx) = &limits.dlx {
+                                expired_dlx.push(DeadLetterTask {
+                                    vhost: vhost.to_owned(),
+                                    dlx_exchange: dlx.clone(),
+                                    dlx_routing_key: limits
+                                        .dlx_routing_key
+                                        .clone()
+                                        .unwrap_or_else(|| candidate.routing_key.clone()),
+                                    source_queue: queue_name.to_owned(),
+                                    original_exchange: candidate.exchange,
+                                    original_routing_key: candidate.routing_key,
+                                    reason: "expired",
+                                    storage: candidate.storage,
+                                });
+                            }
+                            continue;
                         }
-                        if candidate.persisted_in_kv {
-                            kv_deletes.push(del_qmsg_op(vhost, queue_name, candidate.msg_id));
-                        }
-                        continue;
+                        found = Some(candidate);
+                        break;
                     }
-                    popped = Some(candidate);
-                    break;
+                    found
+                };
+                if !expired_dlx.is_empty() {
+                    state.pending_dead_letters.extend(expired_dlx);
                 }
                 popped
             } else {
-                let q = state
-                    .queues
-                    .get_mut(&(vhost.to_owned(), queue_name.to_owned()))
-                    .expect("queue exists");
-                if !has_dlx {
+                let mut expired_dlx = Vec::new();
+                {
+                    let q = state
+                        .queues
+                        .get_mut(&(vhost.to_owned(), queue_name.to_owned()))
+                        .expect("queue exists");
                     for ex_item in q.store.drain_expired(now_ms) {
                         if ex_item.persisted_in_kv {
                             kv_deletes.push(del_qmsg_op(vhost, queue_name, ex_item.msg_id));
                         }
+                        if let Some(dlx) = &limits.dlx {
+                            expired_dlx.push(DeadLetterTask {
+                                vhost: vhost.to_owned(),
+                                dlx_exchange: dlx.clone(),
+                                dlx_routing_key: limits
+                                    .dlx_routing_key
+                                    .clone()
+                                    .unwrap_or_else(|| ex_item.routing_key.clone()),
+                                source_queue: queue_name.to_owned(),
+                                original_exchange: ex_item.exchange,
+                                original_routing_key: ex_item.routing_key,
+                                reason: "expired",
+                                storage: ex_item.storage,
+                            });
+                        }
                     }
                 }
+                if !expired_dlx.is_empty() {
+                    state.pending_dead_letters.extend(expired_dlx);
+                }
+                let q = state
+                    .queues
+                    .get_mut(&(vhost.to_owned(), queue_name.to_owned()))
+                    .expect("queue exists");
                 q.store.pop_first_matching(|candidate| {
                     if candidate.expire_at_ms.is_some_and(|exp| exp <= now_ms) {
                         return false;
@@ -6806,11 +7078,15 @@ impl RabbitMqBroker {
     async fn run_maintenance_loop(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
         let mut ticker = tokio::time::interval(Duration::from_millis(25));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut tick_count: u64 = 0;
 
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    self.run_maintenance_tick().await;
+                    tick_count = tick_count.wrapping_add(1);
+                    // Throttle automatic SegmentLog GC to every 10 ticks (250ms) instead of 40x/sec
+                    // so we don't scan all ready & unacked messages under the global mutex on every tick.
+                    self.run_maintenance_tick_inner(tick_count.is_multiple_of(10)).await;
                 }
                 res = shutdown_rx.changed() => {
                     if res.is_err() || *shutdown_rx.borrow() {
@@ -6821,8 +7097,12 @@ impl RabbitMqBroker {
         }
     }
 
-    /// Execute one maintenance sweep (due delayed messages, expired queue messages, `x-expires` queues).
+    /// Execute one maintenance sweep (due delayed messages, expired queue messages, `x-expires` queues, and GC).
     pub async fn run_maintenance_tick(&self) {
+        self.run_maintenance_tick_inner(true).await;
+    }
+
+    async fn run_maintenance_tick_inner(&self, run_gc: bool) {
         let now_ms = now_millis();
 
         // 1. Pop due delayed messages.
@@ -6910,11 +7190,20 @@ impl RabbitMqBroker {
 
         flush_events(events);
 
-        // Route due delayed messages bypassing delay check.
+        // Route due delayed messages bypassing delay check and negating x-delay per RabbitMQ plugin spec.
         for d in due_delayed {
-            let Ok((props, body)) = self.load_storage_payload(&d.storage) else {
+            let Ok((mut props, body)) = self.load_storage_payload(&d.storage) else {
                 continue;
             };
+            if let Some(hdrs) = props.headers.as_mut()
+                && let Some(delay_val) = hdrs.get("x-delay").and_then(FieldValue::as_i64)
+                && delay_val > 0
+            {
+                hdrs.insert(
+                    "x-delay".into(),
+                    FieldValue::LongLongInt(delay_val.saturating_neg()),
+                );
+            }
             let req = PublishRequest {
                 exchange: d.exchange,
                 routing_key: d.routing_key,
@@ -6934,7 +7223,7 @@ impl RabbitMqBroker {
         drop(maintenance_gc_guard);
 
         // 3. Automatic background SegmentLog GC: reclaim fully acked sealed segments.
-        if let Err(e) = self.run_segment_gc().await {
+        if run_gc && let Err(e) = self.run_segment_gc().await {
             warn!(error = %e, "automatic RabbitMQ SegmentLog GC failed");
         }
     }
@@ -7343,10 +7632,11 @@ fn maybe_auto_delete_exchange(
         if !should_delete {
             continue;
         }
-        if let Some(ex) = state.exchanges.remove(&(vhost.to_owned(), ex_name.clone()))
-            && ex.meta.durable
-        {
-            kv_ops.push(del_meta_op(key_exchange(vhost, &ex_name)));
+        if let Some(ex) = state.exchanges.remove(&(vhost.to_owned(), ex_name.clone())) {
+            state.invalidate_consistent_hash_ring(vhost, &ex_name);
+            if ex.meta.durable {
+                kv_ops.push(del_meta_op(key_exchange(vhost, &ex_name)));
+            }
         }
 
         // Purge pending delayed messages targeting the auto-deleted exchange.
@@ -7385,6 +7675,7 @@ fn maybe_auto_delete_exchange(
                     &b.properties_key,
                 )));
                 if b.source != ex_name {
+                    state.invalidate_consistent_hash_ring(vhost, &b.source);
                     queue.push_back(b.source);
                 }
             }
@@ -7561,20 +7852,34 @@ fn validate_no_nul(field: &str, value: &str, class_id: u16, method_id: u16) -> R
     Ok(())
 }
 
-fn validate_queue_arguments(opts: &QueueDeclareOptions) -> RmqResult<QueueType> {
-    let queue_type = match opts
-        .arguments
-        .get("x-queue-type")
-        .and_then(FieldValue::as_str)
-    {
-        Some(t) => QueueType::parse(t).ok_or_else(|| {
-            AmqpError::precondition_failed(
-                50,
-                10,
-                format!("PRECONDITION_FAILED - unsupported x-queue-type '{t}'"),
-            )
-        })?,
-        None => QueueType::Classic,
+fn validate_queue_arguments(
+    opts: &QueueDeclareOptions,
+    vhost_default_queue_type: &str,
+) -> RmqResult<QueueType> {
+    let queue_type = match opts.arguments.get("x-queue-type") {
+        Some(val) => {
+            let Some(t) = val.as_str() else {
+                return Err(AmqpError::precondition_failed(
+                    50,
+                    10,
+                    "PRECONDITION_FAILED - x-queue-type must be a string",
+                ));
+            };
+            QueueType::parse(t).ok_or_else(|| {
+                AmqpError::precondition_failed(
+                    50,
+                    10,
+                    format!("PRECONDITION_FAILED - unsupported x-queue-type '{t}'"),
+                )
+            })?
+        }
+        None => {
+            if vhost_default_queue_type.is_empty() {
+                QueueType::Classic
+            } else {
+                QueueType::parse(vhost_default_queue_type).unwrap_or(QueueType::Classic)
+            }
+        }
     };
 
     if matches!(queue_type, QueueType::Quorum | QueueType::Stream) {
@@ -7600,38 +7905,101 @@ fn validate_queue_arguments(opts: &QueueDeclareOptions) -> RmqResult<QueueType> 
         }
     }
 
-    if let Some(exp) = opts.arguments.get("x-expires").and_then(FieldValue::as_i64)
-        && exp <= 0
-    {
-        return Err(AmqpError::precondition_failed(
-            50,
-            10,
-            "PRECONDITION_FAILED - x-expires must be a positive integer",
-        ));
+    if let Some(val) = opts.arguments.get("x-expires") {
+        let Some(exp) = val.as_i64() else {
+            return Err(AmqpError::precondition_failed(
+                50,
+                10,
+                "PRECONDITION_FAILED - x-expires must be a positive integer",
+            ));
+        };
+        if exp <= 0 {
+            return Err(AmqpError::precondition_failed(
+                50,
+                10,
+                "PRECONDITION_FAILED - x-expires must be a positive integer",
+            ));
+        }
     }
-    if let Some(ov) = opts
-        .arguments
-        .get("x-overflow")
-        .and_then(FieldValue::as_str)
-        && OverflowBehavior::parse(ov).is_none()
-    {
-        return Err(AmqpError::precondition_failed(
-            50,
-            10,
-            format!("PRECONDITION_FAILED - invalid x-overflow '{ov}'"),
-        ));
+    if let Some(val) = opts.arguments.get("x-message-ttl") {
+        let Some(ttl) = val.as_i64() else {
+            return Err(AmqpError::precondition_failed(
+                50,
+                10,
+                "PRECONDITION_FAILED - x-message-ttl must be a non-negative integer",
+            ));
+        };
+        if ttl < 0 {
+            return Err(AmqpError::precondition_failed(
+                50,
+                10,
+                "PRECONDITION_FAILED - x-message-ttl must be a non-negative integer",
+            ));
+        }
     }
-    if let Some(mp) = opts
-        .arguments
-        .get("x-max-priority")
-        .and_then(FieldValue::as_i64)
-        && !(0..=255).contains(&mp)
-    {
-        return Err(AmqpError::precondition_failed(
-            50,
-            10,
-            "PRECONDITION_FAILED - x-max-priority must be between 0 and 255",
-        ));
+    if let Some(val) = opts.arguments.get("x-max-length") {
+        let Some(ml) = val.as_i64() else {
+            return Err(AmqpError::precondition_failed(
+                50,
+                10,
+                "PRECONDITION_FAILED - x-max-length must be a non-negative integer",
+            ));
+        };
+        if ml < 0 {
+            return Err(AmqpError::precondition_failed(
+                50,
+                10,
+                "PRECONDITION_FAILED - x-max-length must be a non-negative integer",
+            ));
+        }
+    }
+    if let Some(val) = opts.arguments.get("x-max-length-bytes") {
+        let Some(mb) = val.as_i64() else {
+            return Err(AmqpError::precondition_failed(
+                50,
+                10,
+                "PRECONDITION_FAILED - x-max-length-bytes must be a non-negative integer",
+            ));
+        };
+        if mb < 0 {
+            return Err(AmqpError::precondition_failed(
+                50,
+                10,
+                "PRECONDITION_FAILED - x-max-length-bytes must be a non-negative integer",
+            ));
+        }
+    }
+    if let Some(val) = opts.arguments.get("x-overflow") {
+        let Some(ov) = val.as_str() else {
+            return Err(AmqpError::precondition_failed(
+                50,
+                10,
+                "PRECONDITION_FAILED - x-overflow must be a string",
+            ));
+        };
+        if OverflowBehavior::parse(ov).is_none() {
+            return Err(AmqpError::precondition_failed(
+                50,
+                10,
+                format!("PRECONDITION_FAILED - invalid x-overflow '{ov}'"),
+            ));
+        }
+    }
+    if let Some(val) = opts.arguments.get("x-max-priority") {
+        let Some(mp) = val.as_i64() else {
+            return Err(AmqpError::precondition_failed(
+                50,
+                10,
+                "PRECONDITION_FAILED - x-max-priority must be between 0 and 255",
+            ));
+        };
+        if !(0..=255).contains(&mp) {
+            return Err(AmqpError::precondition_failed(
+                50,
+                10,
+                "PRECONDITION_FAILED - x-max-priority must be between 0 and 255",
+            ));
+        }
     }
     Ok(queue_type)
 }

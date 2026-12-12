@@ -197,55 +197,89 @@ fn avalanche64(mut h: u64) -> u64 {
     h
 }
 
+/// Pre-sorted consistent-hash ring cached per `x-consistent-hash` exchange and invalidated on bind/unbind.
+#[derive(Debug, Clone)]
+pub struct ConsistentHashRing {
+    targets: Vec<(BindingDestinationType, String)>,
+    points: Vec<(u64, usize)>,
+}
+
+impl ConsistentHashRing {
+    pub fn build(bindings: &[&BindingMeta]) -> Self {
+        const POINTS_PER_WEIGHT: usize = 10;
+        const MAX_WEIGHT: u32 = 1000;
+
+        let mut targets = Vec::with_capacity(bindings.len());
+        let mut points: Vec<(u64, usize)> = Vec::new();
+        for (idx, b) in bindings.iter().enumerate() {
+            targets.push((b.destination_type, b.destination.clone()));
+            let weight = b
+                .routing_key
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|&w| w > 0)
+                .unwrap_or(1)
+                .min(MAX_WEIGHT);
+            let count = (weight as usize) * POINTS_PER_WEIGHT;
+            let dt = match b.destination_type {
+                BindingDestinationType::Queue => b"q".as_slice(),
+                BindingDestinationType::Exchange => b"e".as_slice(),
+            };
+            for p in 0..count {
+                let p_bytes = (p as u32).to_be_bytes();
+                let h = avalanche64(fnv1a_64_parts(&[
+                    dt,
+                    b":",
+                    b.destination.as_bytes(),
+                    b":",
+                    b.properties_key.as_bytes(),
+                    b"#",
+                    &p_bytes,
+                ]));
+                points.push((h, idx));
+            }
+        }
+        points.sort_unstable_by_key(|&(h, idx)| (h, idx));
+        Self { targets, points }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+
+    pub fn select(&self, hash_input: &str) -> Option<(BindingDestinationType, &str)> {
+        if self.points.is_empty() {
+            return None;
+        }
+        let key_hash = avalanche64(fnv1a_64(hash_input.as_bytes()));
+        let pos = self.points.partition_point(|&(h, _)| h < key_hash);
+        let chosen_idx = if pos < self.points.len() {
+            self.points[pos].1
+        } else {
+            self.points[0].1
+        };
+        let (dt, dest) = &self.targets[chosen_idx];
+        Some((*dt, dest.as_str()))
+    }
+}
+
 /// Select a single binding from an `x-consistent-hash` exchange using an FNV-1a ring weighted by
 /// each binding's integer `routing_key` (default weight 1, 10 virtual points per unit weight).
 pub fn select_consistent_hash_binding<'a>(
     bindings: &[&'a BindingMeta],
     hash_input: &str,
 ) -> Option<&'a BindingMeta> {
-    if bindings.is_empty() {
+    let ring = ConsistentHashRing::build(bindings);
+    if ring.is_empty() {
         return None;
     }
-    const POINTS_PER_WEIGHT: usize = 10;
-    const MAX_WEIGHT: u32 = 1000;
-
-    let mut ring: Vec<(u64, usize)> = Vec::new();
-    for (idx, b) in bindings.iter().enumerate() {
-        let weight = b
-            .routing_key
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|&w| w > 0)
-            .unwrap_or(1)
-            .min(MAX_WEIGHT);
-        let points = (weight as usize) * POINTS_PER_WEIGHT;
-        let dt = match b.destination_type {
-            BindingDestinationType::Queue => b"q".as_slice(),
-            BindingDestinationType::Exchange => b"e".as_slice(),
-        };
-        for p in 0..points {
-            let p_bytes = (p as u32).to_be_bytes();
-            let h = avalanche64(fnv1a_64_parts(&[
-                dt,
-                b":",
-                b.destination.as_bytes(),
-                b":",
-                b.properties_key.as_bytes(),
-                b"#",
-                &p_bytes,
-            ]));
-            ring.push((h, idx));
-        }
-    }
-    ring.sort_unstable_by_key(|&(h, idx)| (h, idx));
-
     let key_hash = avalanche64(fnv1a_64(hash_input.as_bytes()));
-    let pos = ring.partition_point(|&(h, _)| h < key_hash);
-    let chosen_idx = if pos < ring.len() {
-        ring[pos].1
+    let pos = ring.points.partition_point(|&(h, _)| h < key_hash);
+    let chosen_idx = if pos < ring.points.len() {
+        ring.points[pos].1
     } else {
-        ring[0].1
+        ring.points[0].1
     };
     Some(bindings[chosen_idx])
 }

@@ -1518,3 +1518,274 @@ async fn direct_reply_to_vhost_cleanup_tx_atomicity_and_auto_delete_cascade() {
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn diamond_e2e_ae_delayed_bcc_zero_ttl_stream_purge_and_queue_arg_validation() {
+    let dir = tempdir().unwrap();
+    let (storage, broker) = open_test_broker(dir.path());
+
+    // 1) Diamond E2E: A -> B -> q1, A -> C -> q1 (C has alternate-exchange ae_ex -> ae_q).
+    // Publishing to A must route once to q1 and MUST NOT spuriously fire ae_ex!
+    broker
+        .declare_exchange(Some("guest"), "/", "ae_ex", ExchangeDeclareOptions {
+            exchange_type: "fanout".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    broker
+        .declare_queue(None, Some("guest"), "/", "ae_q", QueueDeclareOptions::default())
+        .unwrap();
+    broker
+        .bind_queue(None, Some("guest"), "/", "ae_q", "ae_ex", "", FieldTable::new())
+        .unwrap();
+    broker
+        .declare_exchange(Some("guest"), "/", "ex_root", ExchangeDeclareOptions {
+            exchange_type: "fanout".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    broker
+        .declare_exchange(Some("guest"), "/", "ex_b", ExchangeDeclareOptions {
+            exchange_type: "fanout".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut c_args = FieldTable::new();
+    c_args.insert("alternate-exchange".into(), FieldValue::LongString("ae_ex".into()));
+    broker
+        .declare_exchange(Some("guest"), "/", "ex_c", ExchangeDeclareOptions {
+            exchange_type: "fanout".into(),
+            arguments: c_args,
+            ..Default::default()
+        })
+        .unwrap();
+    broker
+        .declare_queue(None, Some("guest"), "/", "diamond_q", QueueDeclareOptions::default())
+        .unwrap();
+    broker
+        .bind_exchange(Some("guest"), "/", "ex_b", "ex_root", "", FieldTable::new())
+        .unwrap();
+    broker
+        .bind_exchange(Some("guest"), "/", "ex_c", "ex_root", "", FieldTable::new())
+        .unwrap();
+    broker
+        .bind_queue(None, Some("guest"), "/", "diamond_q", "ex_b", "", FieldTable::new())
+        .unwrap();
+    broker
+        .bind_queue(None, Some("guest"), "/", "diamond_q", "ex_c", "", FieldTable::new())
+        .unwrap();
+
+    broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: "ex_root".into(),
+                routing_key: "".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"diamond"),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(broker.get_queue_stats("/", "diamond_q").unwrap().messages_ready, 1);
+    assert_eq!(
+        broker.get_queue_stats("/", "ae_q").unwrap().messages_ready,
+        0,
+        "diamond E2E must not spuriously fire alternate-exchange on deduplicated queue"
+    );
+
+    // 2) Delayed exchange must preserve BCC routing keys until delivery fires, then strip BCC & negate x-delay.
+    let mut del_args = FieldTable::new();
+    del_args.insert("x-delayed-type".into(), FieldValue::LongString("direct".into()));
+    broker
+        .declare_exchange(Some("guest"), "/", "del_ex", ExchangeDeclareOptions {
+            exchange_type: "x-delayed-message".into(),
+            arguments: del_args,
+            ..Default::default()
+        })
+        .unwrap();
+    broker
+        .declare_queue(None, Some("guest"), "/", "bcc_target", QueueDeclareOptions::default())
+        .unwrap();
+    broker
+        .bind_queue(None, Some("guest"), "/", "bcc_target", "del_ex", "secret-rk", FieldTable::new())
+        .unwrap();
+    let mut headers = FieldTable::new();
+    headers.insert("x-delay".into(), FieldValue::LongInt(40));
+    headers.insert(
+        "BCC".into(),
+        FieldValue::FieldArray(vec![FieldValue::LongString("secret-rk".into())]),
+    );
+    broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: "del_ex".into(),
+                routing_key: "primary-unmatched".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties {
+                    headers: Some(headers),
+                    ..Default::default()
+                },
+                body: Bytes::from_static(b"delayed-bcc"),
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    broker.run_maintenance_tick().await;
+    let msgs = broker
+        .management_get_messages("guest", "/", "bcc_target", 1, false, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        msgs.len(),
+        1,
+        "delayed exchange must preserve BCC until delayed delivery fires"
+    );
+    let delivered_hdrs = msgs[0].properties.headers.as_ref().unwrap();
+    assert!(
+        !delivered_hdrs.contains_key("BCC"),
+        "BCC header must be stripped when delayed message delivers"
+    );
+    assert_eq!(
+        delivered_hdrs.get("x-delay").and_then(FieldValue::as_i64),
+        Some(-40),
+        "x-delay must be negated on delayed delivery per RabbitMQ plugin spec"
+    );
+
+    // 3) x-message-ttl = 0 delivers immediately to an active consumer and expires otherwise.
+    let mut zttl_args = FieldTable::new();
+    zttl_args.insert("x-message-ttl".into(), FieldValue::LongInt(0));
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "zero-ttl-q",
+            QueueDeclareOptions {
+                arguments: zttl_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (c1, ch1, mut rx1) = register_and_open_channel(&broker, "/", "guest");
+    broker
+        .basic_consume(
+            c1,
+            ch1,
+            ConsumeOptions {
+                queue: "zero-ttl-q".into(),
+                consumer_tag: "z1".into(),
+                no_ack: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "zero-ttl-q".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"instant"),
+            },
+        )
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_millis(200), rx1.recv())
+        .await
+        .expect("x-message-ttl=0 must deliver immediately to ready consumer")
+        .unwrap();
+    assert!(matches!(got, (_, ChannelEvent::Deliver(d)) if d.body == Bytes::from_static(b"instant")));
+
+    // 4) Stream queue must reject purge_queue with PRECONDITION_FAILED.
+    let mut stream_args = FieldTable::new();
+    stream_args.insert("x-queue-type".into(), FieldValue::LongString("stream".into()));
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "s-no-purge",
+            QueueDeclareOptions {
+                durable: true,
+                arguments: stream_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let purge_err = broker
+        .purge_queue(None, Some("guest"), "/", "s-no-purge")
+        .unwrap_err();
+    assert_eq!(purge_err.code, reply_code::PRECONDITION_FAILED);
+
+    // 5) Negative/wrong-type queue arguments must be rejected with PRECONDITION_FAILED,
+    //    and VHostMeta.default_queue_type must apply when x-queue-type is omitted.
+    let mut bad_args = FieldTable::new();
+    bad_args.insert("x-message-ttl".into(), FieldValue::LongInt(-5));
+    let bad_err = broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "bad-ttl-q",
+            QueueDeclareOptions {
+                arguments: bad_args,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(bad_err.code, reply_code::PRECONDITION_FAILED);
+
+    broker
+        .put_vhost(VHostMeta {
+            name: "quorum-vh".into(),
+            description: String::new(),
+            tags: Vec::new(),
+            default_queue_type: "quorum".into(),
+            tracing: false,
+        })
+        .unwrap();
+    broker
+        .set_permission(PermissionMeta {
+            user: "guest".into(),
+            vhost: "quorum-vh".into(),
+            configure: ".*".into(),
+            write: ".*".into(),
+            read: ".*".into(),
+        })
+        .unwrap();
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "quorum-vh",
+            "default-q",
+            QueueDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        broker
+            .get_queue_stats("quorum-vh", "default-q")
+            .unwrap()
+            .meta
+            .queue_type,
+        rustmq_core_rmq::QueueType::Quorum
+    );
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
