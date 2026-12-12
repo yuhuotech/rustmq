@@ -1548,5 +1548,38 @@ async fn stomp_temp_queue_sub_id_collision_unsubscribe_resubscribe_and_atomic_tx
         "COMMIT failure on queue arguments mismatch must not leave earlier TX SEND published"
     );
 
+    // 2e) Reserved `amq.` queue prefix for a non-existent queue in second SEND of TX
+    //     must fail pre-validation atomically without publishing SEND #1!
+    let (mut tx_amq, _) = StompTestClient::connect_v12(h.addr).await;
+    tx_amq
+        .send_frame(&StompFrame::new(StompCommand::Begin).with_header("transaction", "tx-amq"))
+        .await;
+    tx_amq
+        .send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/queue/tx.ok.q")
+                .with_header("transaction", "tx-amq")
+                .with_body(Bytes::from_static(b"must-not-publish-5")),
+        )
+        .await;
+    tx_amq
+        .send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/queue/amq.reserved")
+                .with_header("transaction", "tx-amq")
+                .with_body(Bytes::from_static(b"reserved-prefix")),
+        )
+        .await;
+    tx_amq
+        .send_frame(&StompFrame::new(StompCommand::Commit).with_header("transaction", "tx-amq"))
+        .await;
+    let err5 = tx_amq.read_frame().await;
+    assert_eq!(err5.command, StompCommand::Error);
+    assert_eq!(
+        h.broker.get_queue_stats("/", "tx.ok.q").unwrap().messages_ready,
+        0,
+        "COMMIT failure on reserved amq. prefix queue must not leave earlier TX SEND published"
+    );
+
     h.shutdown().await;
 }

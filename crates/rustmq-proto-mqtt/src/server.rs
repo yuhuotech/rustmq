@@ -188,14 +188,26 @@ impl MqttServerState {
             .and_then(|slot| slot.persistent.clone())
     }
 
-    fn clear_persistent_session(&self, vhost: &str, client_id: &str, token: u64) {
+    fn clear_persistent_session<F>(
+        &self,
+        vhost: &str,
+        client_id: &str,
+        token: u64,
+        on_clear: F,
+    ) -> bool
+    where
+        F: FnOnce(),
+    {
         let key = (vhost.to_owned(), client_id.to_owned());
         if let dashmap::mapref::entry::Entry::Occupied(mut occ) = self.clients.entry(key) {
             let slot = occ.get_mut();
             if slot.active.as_ref().is_some_and(|a| a.token == token) {
                 slot.persistent = None;
+                on_clear();
+                return true;
             }
         }
+        false
     }
 
     fn update_persistent_session(
@@ -588,25 +600,26 @@ where
     let mut restore_qos1_queue = false;
 
     if connect.clean_session {
-        state.clear_persistent_session(&vhost, &client_id, session_token);
-        let _ = broker.delete_queue(
-            Some(conn_id),
-            Some(&username),
-            &vhost,
-            &qos0_queue,
-            false,
-            false,
-            false,
-        );
-        let _ = broker.delete_queue(
-            Some(conn_id),
-            Some(&username),
-            &vhost,
-            &qos1_queue,
-            false,
-            false,
-            false,
-        );
+        state.clear_persistent_session(&vhost, &client_id, session_token, || {
+            let _ = broker.delete_queue(
+                Some(conn_id),
+                Some(&username),
+                &vhost,
+                &qos0_queue,
+                false,
+                false,
+                false,
+            );
+            let _ = broker.delete_queue(
+                Some(conn_id),
+                Some(&username),
+                &vhost,
+                &qos1_queue,
+                false,
+                false,
+                false,
+            );
+        });
     } else {
         if let Some(saved) = state.load_persistent_session(&vhost, &client_id) {
             session_present = true;
@@ -1983,5 +1996,44 @@ mod tests {
         assert_eq!(parse_mqtt_credentials(Some(""), "/"), None);
         assert_eq!(parse_mqtt_credentials(Some(":guest"), "/"), None);
         assert_eq!(parse_mqtt_credentials(Some("prod:"), "/"), None);
+    }
+
+    #[test]
+    fn clean_session_cleanup_is_skipped_when_superseded_by_newer_connection() {
+        let state = MqttServerState::new();
+        let (tok_a, _kick_a) = state.register_active_client("/", "c1", "alice").unwrap();
+        let (tok_b, _kick_b) = state.register_active_client("/", "c1", "alice").unwrap();
+        state.update_persistent_session(
+            "/",
+            "c1",
+            tok_b,
+            PersistentSession {
+                owner_user: "alice".into(),
+                subscriptions: HashMap::new(),
+                inbound_qos2: HashMap::new(),
+            },
+        );
+
+        let mut deleted_by_stale = false;
+        let cleared_a = state.clear_persistent_session("/", "c1", tok_a, || {
+            deleted_by_stale = true;
+        });
+        assert!(!cleared_a);
+        assert!(
+            !deleted_by_stale,
+            "superseded connection must not run clean_session queue deletion"
+        );
+        assert!(
+            state.load_persistent_session("/", "c1").is_some(),
+            "superseded connection must not clear active connection's persistent state"
+        );
+
+        let mut deleted_by_owner = false;
+        let cleared_b = state.clear_persistent_session("/", "c1", tok_b, || {
+            deleted_by_owner = true;
+        });
+        assert!(cleared_b);
+        assert!(deleted_by_owner);
+        assert!(state.load_persistent_session("/", "c1").is_none());
     }
 }

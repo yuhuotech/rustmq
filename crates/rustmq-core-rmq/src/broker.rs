@@ -1508,6 +1508,14 @@ impl RabbitMqBroker {
                     ),
                 ));
             }
+            return Ok(());
+        }
+        if !name.is_empty() && name.starts_with("amq.") {
+            return Err(AmqpError::access_refused(
+                50,
+                10,
+                format!("ACCESS_REFUSED - queue name '{name}' contains reserved prefix 'amq.'"),
+            ));
         }
         Ok(())
     }
