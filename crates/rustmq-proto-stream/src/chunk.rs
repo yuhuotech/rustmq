@@ -84,15 +84,6 @@ pub fn encode_osiris_chunk(
     let data_length_u32 = u32::try_from(data_len)
         .map_err(|_| RustMqError::Protocol("Osiris chunk data length exceeds u32::MAX".into()))?;
 
-    let mut data_section = BytesMut::with_capacity(data_len);
-    for entry in entries {
-        let len_u32 = (entry.len() as u32) & !OSIRIS_SUB_BATCH_FLAG;
-        data_section.put_u32(len_u32);
-        data_section.put_slice(entry);
-    }
-
-    let crc = crc32fast::hash(&data_section);
-
     let mut out = BytesMut::with_capacity(OSIRIS_HEADER_LEN + data_len);
     out.put_u8(OSIRIS_MAGIC_VERSION);
     out.put_u8(OSIRIS_CHUNK_TYPE_USER);
@@ -101,13 +92,54 @@ pub fn encode_osiris_chunk(
     out.put_i64(timestamp_ms);
     out.put_u64(epoch);
     out.put_u64(chunk_id);
-    out.put_u32(crc);
+    out.put_u32(0); // CRC32 patched in place below after writing data section
     out.put_u32(data_length_u32);
     out.put_u32(0); // trailer_length
     out.put_u32(0); // reserved
-    out.put_slice(&data_section);
+    for entry in entries {
+        let len_u32 = (entry.len() as u32) & !OSIRIS_SUB_BATCH_FLAG;
+        out.put_u32(len_u32);
+        out.put_slice(entry);
+    }
+
+    let crc = crc32fast::hash(&out[OSIRIS_HEADER_LEN..]);
+    out[32..36].copy_from_slice(&crc.to_be_bytes());
 
     Ok(out.freeze())
+}
+
+/// Determine how many contiguous leading `StreamEntry` items fit into a single Osiris chunk
+/// under `max_chunk_bytes` (always at least 1 if `entries` is non-empty so delivery never stalls).
+pub fn select_chunk_entry_count(
+    entries: &[StreamEntry],
+    max_chunk_bytes: Option<usize>,
+) -> usize {
+    let Some(first) = entries.first() else {
+        return 0;
+    };
+    let mut count = 0usize;
+    let mut chunk_bytes_so_far = OSIRIS_HEADER_LEN;
+    let mut expected_offset = first.offset;
+
+    for entry in entries {
+        if entry.offset != expected_offset {
+            break;
+        }
+        if count >= usize::from(u16::MAX) {
+            break;
+        }
+        let entry_wire_len = 4usize.saturating_add(entry.body.len());
+        if let Some(limit) = max_chunk_bytes
+            && count > 0
+            && chunk_bytes_so_far.saturating_add(entry_wire_len) > limit
+        {
+            break;
+        }
+        chunk_bytes_so_far = chunk_bytes_so_far.saturating_add(entry_wire_len);
+        count += 1;
+        expected_offset = expected_offset.saturating_add(1);
+    }
+    count
 }
 
 /// Pack a contiguous prefix of `StreamEntry` values into an Osiris chunk without exceeding
@@ -118,38 +150,20 @@ pub fn pack_stream_entries_into_chunk(
     entries: &[StreamEntry],
     max_chunk_bytes: Option<usize>,
 ) -> Result<Option<(Bytes, usize, u64)>> {
-    let Some(first) = entries.first() else {
+    let packed_count = select_chunk_entry_count(entries, max_chunk_bytes);
+    if packed_count == 0 {
         return Ok(None);
-    };
-
+    }
+    let first = &entries[0];
     let chunk_id = first.offset;
     let timestamp_ms = i64::try_from(first.timestamp_ms).unwrap_or(i64::MAX);
-    let mut payloads: Vec<Bytes> = Vec::new();
-    let mut chunk_bytes_so_far = OSIRIS_HEADER_LEN;
-    let mut expected_offset = chunk_id;
-
-    for entry in entries {
-        if entry.offset != expected_offset {
-            break;
-        }
-        if payloads.len() >= usize::from(u16::MAX) {
-            break;
-        }
-        let entry_wire_len = 4usize.saturating_add(entry.body.len());
-        if let Some(limit) = max_chunk_bytes
-            && !payloads.is_empty()
-            && chunk_bytes_so_far.saturating_add(entry_wire_len) > limit
-        {
-            break;
-        }
-        chunk_bytes_so_far = chunk_bytes_so_far.saturating_add(entry_wire_len);
-        payloads.push(entry.body.clone());
-        expected_offset = expected_offset.saturating_add(1);
-    }
-
-    let packed_count = payloads.len();
+    let payloads: Vec<Bytes> = entries[..packed_count]
+        .iter()
+        .map(|e| e.body.clone())
+        .collect();
+    let next_offset = chunk_id.saturating_add(packed_count as u64);
     let chunk = encode_osiris_chunk(chunk_id, timestamp_ms, DEFAULT_OSIRIS_EPOCH, &payloads)?;
-    Ok(Some((chunk, packed_count, expected_offset)))
+    Ok(Some((chunk, packed_count, next_offset)))
 }
 
 /// Decode and CRC32-verify an Osiris user-data chunk.

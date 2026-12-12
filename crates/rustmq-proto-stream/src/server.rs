@@ -17,7 +17,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::chunk::{OSIRIS_HEADER_LEN, pack_stream_entries_into_chunk};
+use crate::chunk::{OSIRIS_HEADER_LEN, pack_stream_entries_into_chunk, select_chunk_entry_count};
 use crate::codec::{FrameReadError, decode_command, encode_framed_command, read_frame_buffered};
 use crate::protocol::{
     BrokerInfo, CommandVersion, DEFAULT_FRAME_MAX, DEFAULT_HEARTBEAT_SECS, DEFAULT_STREAM_PORT,
@@ -217,7 +217,7 @@ impl SubscriptionFilter {
         let mut values = HashSet::new();
         let mut match_unfiltered = false;
         for (k, v) in props {
-            if k == "filter.match-unfiltered" {
+            if k == "match-unfiltered" || k == "filter.match-unfiltered" {
                 match_unfiltered = v.eq_ignore_ascii_case("true");
             } else if k.starts_with("filter.") {
                 values.insert(v.clone());
@@ -318,6 +318,13 @@ impl ConnectionState {
             .map_err(|_| RustMqError::Shutdown("stream connection writer closed".into()))
     }
 
+    fn try_send_control(&self, cmd: &StreamCommand) -> bool {
+        match encode_framed_command(cmd) {
+            Ok(framed) => self.outbound_tx.try_send(framed).is_ok(),
+            Err(_) => false,
+        }
+    }
+
     async fn stop_all_subscriptions(&mut self) {
         let subs: Vec<ActiveSubscription> = self.subscriptions.drain().map(|(_, s)| s).collect();
         for sub in &subs {
@@ -393,13 +400,18 @@ where
         subscriptions: HashMap::new(),
     };
 
+    const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
     let mut read_buf = BytesMut::with_capacity(8 * 1024);
     let mut last_rx = Instant::now();
     let mut heartbeat_interval: Option<tokio::time::Interval> = None;
+    let handshake_sleep = tokio::time::sleep(HANDSHAKE_TIMEOUT);
+    tokio::pin!(handshake_sleep);
     let mut conn_err: Option<RustMqError> = None;
 
     loop {
         let hb_enabled = heartbeat_interval.is_some();
+        let awaiting_open = conn.vhost.is_none();
         tokio::select! {
             frame_res = read_frame_buffered(&mut reader, &mut read_buf, conn.negotiated_frame_max) => {
                 match frame_res {
@@ -413,11 +425,11 @@ where
                             Ok(c) => c,
                             Err(e) => {
                                 warn!(peer = %conn.peer_addr, error = %e, "malformed stream command frame");
-                                let _ = conn.send(&StreamCommand::Close {
+                                let _ = conn.try_send_control(&StreamCommand::Close {
                                     correlation_id: 0,
                                     closing_code: ResponseCode::UnknownFrame,
                                     closing_reason: e.to_string(),
-                                }).await;
+                                });
                                 conn_err = Some(e);
                                 break;
                             }
@@ -432,6 +444,7 @@ where
                         match dispatch_command(&mut conn, cmd).await {
                             Ok(ContinueAction::Continue) => {
                                 if was_tuned_cmd
+                                    || (conn.vhost.is_some() && heartbeat_interval.is_none())
                                     || (heartbeat_interval.is_some()
                                         && conn.negotiated_heartbeat_secs != prev_hb)
                                 {
@@ -449,11 +462,11 @@ where
                     }
                     Err(FrameReadError::TooLarge { size, max }) => {
                         warn!(peer = %conn.peer_addr, size, max, "stream frame exceeded frame_max");
-                        let _ = conn.send(&StreamCommand::Close {
+                        let _ = conn.try_send_control(&StreamCommand::Close {
                             correlation_id: 0,
                             closing_code: ResponseCode::FrameTooLarge,
                             closing_reason: format!("frame size {size} exceeds frame_max {max}"),
-                        }).await;
+                        });
                         conn_err = Some(RustMqError::Protocol(format!(
                             "stream frame size {size} exceeds frame_max {max}"
                         )));
@@ -469,14 +482,23 @@ where
                     }
                 }
             }
+            () = &mut handshake_sleep, if awaiting_open => {
+                warn!(peer = %conn.peer_addr, "stream connection handshake timed out before Open");
+                let _ = conn.try_send_control(&StreamCommand::Close {
+                    correlation_id: 0,
+                    closing_code: ResponseCode::Ok,
+                    closing_reason: "Handshake timeout".into(),
+                });
+                break;
+            }
             res = shutdown.changed() => {
                 if res.is_err() || *shutdown.borrow() {
                     conn.stop_all_subscriptions().await;
-                    let _ = conn.send(&StreamCommand::Close {
+                    let _ = conn.try_send_control(&StreamCommand::Close {
                         correlation_id: 0,
                         closing_code: ResponseCode::Ok,
                         closing_reason: "Server shutting down".into(),
-                    }).await;
+                    });
                     break;
                 }
             }
@@ -490,16 +512,15 @@ where
                     let timeout = Duration::from_secs(u64::from(hb).saturating_mul(3));
                     if last_rx.elapsed() > timeout {
                         warn!(peer = %conn.peer_addr, "stream connection heartbeat timeout");
-                        let _ = conn.send(&StreamCommand::Close {
+                        let _ = conn.try_send_control(&StreamCommand::Close {
                             correlation_id: 0,
                             closing_code: ResponseCode::Ok,
                             closing_reason: "Heartbeat timeout".into(),
-                        }).await;
+                        });
                         break;
                     }
-                    if conn.send(&StreamCommand::Heartbeat).await.is_err() {
-                        break;
-                    }
+                    // Best-effort non-blocking enqueue so a stalled subscriber queue cannot deadlock heartbeat checks.
+                    let _ = conn.try_send_control(&StreamCommand::Heartbeat);
                 }
             }
         }
@@ -628,7 +649,7 @@ async fn dispatch_command(conn: &mut ConnectionState, cmd: StreamCommand) -> Res
                     connection_properties: Vec::new(),
                 })
                 .await?;
-                return Ok(ContinueAction::Continue);
+                return Ok(ContinueAction::Close);
             };
 
             match conn.broker.user_meta_has_vhost_access(user, &virtual_host) {
@@ -654,6 +675,7 @@ async fn dispatch_command(conn: &mut ConnectionState, cmd: StreamCommand) -> Res
                         connection_properties: Vec::new(),
                     })
                     .await?;
+                    return Ok(ContinueAction::Close);
                 }
             }
         }
@@ -1217,6 +1239,7 @@ async fn handle_publish(
     let mut confirmed: Vec<u64> = Vec::with_capacity(messages.len());
     let mut errors: Vec<PublishErrorEntry> = Vec::new();
     let mut seq_dirty = false;
+    let mut batch_failed = false;
 
     for msg in messages {
         // Deduplicate named publishers when `publishing_id <= last_seq`, still confirming receipt.
@@ -1239,12 +1262,13 @@ async fn handle_publish(
         {
             Ok(_offset) => {
                 confirmed.push(msg.publishing_id);
-                if has_ref {
+                if has_ref && !batch_failed {
                     last_seq = Some(msg.publishing_id);
                     seq_dirty = true;
                 }
             }
             Err(e) => {
+                batch_failed = true;
                 errors.push(PublishErrorEntry {
                     publishing_id: msg.publishing_id,
                     code: map_amqp_error(&e),
@@ -1477,7 +1501,21 @@ async fn run_subscription_task(
             }
         }
 
-        let packed = match pack_stream_entries_into_chunk(&entries, max_chunk_bytes) {
+        let packed_count = select_chunk_entry_count(&entries, max_chunk_bytes);
+        if packed_count == 0 {
+            continue;
+        }
+        next_offset = entries[0].offset.saturating_add(packed_count as u64);
+
+        // Apply server-side filter BEFORE allocating/encoding/CRC32-hashing the Osiris chunk.
+        if let Some(ref f) = filter
+            && !f.chunk_matches(&entries[..packed_count])
+        {
+            continue;
+        }
+
+        let packed = match pack_stream_entries_into_chunk(&entries[..packed_count], max_chunk_bytes)
+        {
             Ok(Some(p)) => p,
             Ok(None) => continue,
             Err(e) => {
@@ -1485,14 +1523,7 @@ async fn run_subscription_task(
                 break;
             }
         };
-        let (chunk, packed_count, new_next_offset) = packed;
-        next_offset = new_next_offset;
-
-        if let Some(ref f) = filter
-            && !f.chunk_matches(&entries[..packed_count])
-        {
-            continue;
-        }
+        let (chunk, _, _) = packed;
 
         let frame = match encode_framed_command(&StreamCommand::Deliver {
             subscription_id,
@@ -1626,8 +1657,13 @@ fn handle_stream_stats(conn: &ConnectionState, stream: &str) -> (ResponseCode, V
     }
     match conn.broker.stream_info(vhost, stream) {
         Ok(info) => {
-            let first = i64::try_from(info.first_offset).unwrap_or(i64::MAX);
-            let committed = if info.next_offset > info.first_offset {
+            let has_entries = info.next_offset > info.first_offset;
+            let first = if has_entries {
+                i64::try_from(info.first_offset).unwrap_or(i64::MAX)
+            } else {
+                -1
+            };
+            let committed = if has_entries {
                 i64::try_from(info.next_offset - 1).unwrap_or(i64::MAX)
             } else {
                 -1
@@ -1654,7 +1690,14 @@ fn handle_create_super_stream(
     let Some(vhost) = conn.vhost.as_deref() else {
         return ResponseCode::AccessRefused;
     };
-    if name.is_empty() || partitions.is_empty() || partitions.len() != binding_keys.len() {
+    if name.is_empty()
+        || name.starts_with("amq.")
+        || partitions.is_empty()
+        || partitions.len() != binding_keys.len()
+        || partitions
+            .iter()
+            .any(|p| p.is_empty() || p.starts_with("amq."))
+    {
         return ResponseCode::PreconditionFailed;
     }
 

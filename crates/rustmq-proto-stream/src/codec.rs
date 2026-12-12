@@ -41,9 +41,15 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     max_frame_size: u32,
 ) -> std::result::Result<Option<Bytes>, FrameReadError> {
     let mut len_buf = [0u8; 4];
-    match reader.read_exact(&mut len_buf).await {
+    let first_read = reader.read(&mut len_buf[..1]).await.map_err(FrameReadError::Io)?;
+    if first_read == 0 {
+        return Ok(None);
+    }
+    match reader.read_exact(&mut len_buf[1..]).await {
         Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(FrameReadError::UnexpectedEof);
+        }
         Err(e) => return Err(FrameReadError::Io(e)),
     }
 

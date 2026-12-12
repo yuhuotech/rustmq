@@ -1667,7 +1667,7 @@ async fn live_tcp_super_stream_route_partitions_stats_and_frame_too_large() {
         }
     );
 
-    // StreamStats on empty partition returns first_chunk_id=0, committed_chunk_id=-1
+    // StreamStats on empty partition returns first_chunk_id=-1, committed_chunk_id=-1
     send_cmd(
         &mut tcp,
         &StreamCommand::StreamStats {
@@ -1682,7 +1682,7 @@ async fn live_tcp_super_stream_route_partitions_stats_and_frame_too_large() {
             correlation_id: 33,
             code: ResponseCode::Ok,
             stats: vec![
-                ("first_chunk_id".into(), 0),
+                ("first_chunk_id".into(), -1),
                 ("committed_chunk_id".into(), -1),
             ],
         }
@@ -2136,6 +2136,288 @@ async fn heartbeat_mid_fragmented_frame_preserves_framing_and_delete_wakes_idle_
         },
         "exited subscription_id must be reusable after stream deletion"
     );
+
+    let _ = shutdown_tx.send(true);
+    server_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn stream_fixes_match_unfiltered_empty_stats_open_close_super_stream_validation_partial_eof_and_skip_tune_hb() {
+    // 1) read_frame must return Err(UnexpectedEof) on truncated 2-byte length header, not Ok(None).
+    let truncated: &[u8] = &[0x00, 0x00];
+    let mut cursor = std::io::Cursor::new(truncated);
+    assert!(
+        matches!(
+            read_frame(&mut cursor, 4096).await,
+            Err(rustmq_proto_stream::FrameReadError::UnexpectedEof)
+        ),
+        "truncated length header must return UnexpectedEof, not clean EOF"
+    );
+
+    let dir = tempdir().unwrap();
+    let (addr, _storage, broker, shutdown_tx, server_handle) =
+        start_test_server(dir.path(), 1_048_576, 1).await;
+
+    // 2) Open failure must close the TCP connection right after sending OpenResponse.
+    {
+        let mut bad = TcpStream::connect(addr).await.unwrap();
+        send_cmd(
+            &mut bad,
+            &StreamCommand::PeerProperties {
+                correlation_id: 1,
+                properties: vec![],
+            },
+        )
+        .await;
+        let _ = recv_cmd(&mut bad).await;
+        send_cmd(&mut bad, &StreamCommand::SaslHandshake { correlation_id: 2 }).await;
+        let _ = recv_cmd(&mut bad).await;
+        send_cmd(
+            &mut bad,
+            &StreamCommand::SaslAuthenticate {
+                correlation_id: 3,
+                mechanism: "PLAIN".into(),
+                sasl_opaque_data: Bytes::from_static(b"\0guest\0guest"),
+            },
+        )
+        .await;
+        let _ = recv_cmd(&mut bad).await;
+        // Consume server Tune.
+        let _ = recv_cmd(&mut bad).await;
+        send_cmd(
+            &mut bad,
+            &StreamCommand::Open {
+                correlation_id: 4,
+                virtual_host: "/nonexistent".into(),
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_cmd(&mut bad).await,
+            StreamCommand::OpenResponse {
+                correlation_id: 4,
+                code: ResponseCode::VirtualHostAccessFailure,
+                connection_properties: vec![],
+            }
+        );
+        let eof = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut bad, 1_048_576))
+            .await
+            .expect("server must close TCP connection after OpenResponse error")
+            .unwrap();
+        assert!(eof.is_none(), "expected clean EOF after OpenResponse error");
+    }
+
+    // 3) Skipping Tune before Open must still start server heartbeat when server heartbeat_secs=1.
+    {
+        let mut no_tune = TcpStream::connect(addr).await.unwrap();
+        send_cmd(
+            &mut no_tune,
+            &StreamCommand::PeerProperties {
+                correlation_id: 1,
+                properties: vec![],
+            },
+        )
+        .await;
+        let _ = recv_cmd(&mut no_tune).await;
+        send_cmd(&mut no_tune, &StreamCommand::SaslHandshake { correlation_id: 2 }).await;
+        let _ = recv_cmd(&mut no_tune).await;
+        send_cmd(
+            &mut no_tune,
+            &StreamCommand::SaslAuthenticate {
+                correlation_id: 3,
+                mechanism: "PLAIN".into(),
+                sasl_opaque_data: Bytes::from_static(b"\0guest\0guest"),
+            },
+        )
+        .await;
+        let _ = recv_cmd(&mut no_tune).await;
+        let _ = recv_cmd(&mut no_tune).await; // server Tune
+        // Intentionally skip TuneResponse and go straight to Open!
+        send_cmd(
+            &mut no_tune,
+            &StreamCommand::Open {
+                correlation_id: 4,
+                virtual_host: "/".into(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv_cmd(&mut no_tune).await,
+            StreamCommand::OpenResponse {
+                code: ResponseCode::Ok,
+                ..
+            }
+        ));
+        let hb = tokio::time::timeout(Duration::from_millis(2200), recv_cmd(&mut no_tune))
+            .await
+            .expect("server must send Heartbeat after Open even if client skipped Tune");
+        assert_eq!(hb, StreamCommand::Heartbeat);
+    }
+
+    // 4) Empty stream stats, CreateSuperStream validation, and official "match-unfiltered" filter key.
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    handshake_and_open(&mut tcp, "guest", "guest", "/", 1_048_576, 0).await;
+
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Create {
+            correlation_id: 10,
+            stream: "empty.stats.s".into(),
+            arguments: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::CreateResponse {
+            correlation_id: 10,
+            code: ResponseCode::Ok,
+        }
+    );
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::StreamStats {
+            correlation_id: 11,
+            stream: "empty.stats.s".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::StreamStatsResponse {
+            correlation_id: 11,
+            code: ResponseCode::Ok,
+            stats: vec![
+                ("first_chunk_id".into(), -1),
+                ("committed_chunk_id".into(), -1),
+            ],
+        },
+        "empty stream must return first_chunk_id=-1 and committed_chunk_id=-1"
+    );
+
+    // CreateSuperStream rejects amq. name and empty partition name without leaving an exchange behind.
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::CreateSuperStream {
+            correlation_id: 12,
+            name: "amq.bad".into(),
+            partitions: vec!["p0".into()],
+            binding_keys: vec!["0".into()],
+            arguments: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::CreateSuperStreamResponse {
+            correlation_id: 12,
+            code: ResponseCode::PreconditionFailed,
+        }
+    );
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::CreateSuperStream {
+            correlation_id: 13,
+            name: "good.ss".into(),
+            partitions: vec!["".into()],
+            binding_keys: vec!["0".into()],
+            arguments: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::CreateSuperStreamResponse {
+            correlation_id: 13,
+            code: ResponseCode::PreconditionFailed,
+        }
+    );
+    assert!(
+        broker.get_exchange("/", "good.ss").is_none(),
+        "rejected CreateSuperStream must not leave partial exchange behind"
+    );
+
+    // Official "match-unfiltered"="true" property must deliver unfiltered entries alongside matching ones.
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::DeclarePublisher {
+            correlation_id: 14,
+            publisher_id: 1,
+            publisher_reference: String::new(),
+            stream: "empty.stats.s".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::DeclarePublisherResponse {
+            correlation_id: 14,
+            code: ResponseCode::Ok,
+        }
+    );
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Publish {
+            version: 2,
+            publisher_id: 1,
+            messages: vec![
+                rustmq_proto_stream::PublishMessage {
+                    publishing_id: 1,
+                    filter_value: None,
+                    data: Bytes::from_static(b"unfiltered-msg"),
+                },
+                rustmq_proto_stream::PublishMessage {
+                    publishing_id: 2,
+                    filter_value: Some("eu".into()),
+                    data: Bytes::from_static(b"eu-msg"),
+                },
+            ],
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::PublishConfirm { .. }
+    ));
+
+    // Subscribe with official "match-unfiltered"="true" and filter.0="us" (only unfiltered-msg matches).
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Subscribe {
+            correlation_id: 15,
+            subscription_id: 1,
+            stream: "empty.stats.s".into(),
+            offset: StreamOffsetSpec::First,
+            credit: 5,
+            properties: vec![
+                ("filter.0".into(), "us".into()),
+                ("match-unfiltered".into(), "true".into()),
+            ],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::SubscribeResponse {
+            correlation_id: 15,
+            code: ResponseCode::Ok,
+        }
+    );
+    let delivered = tokio::time::timeout(Duration::from_secs(2), recv_cmd(&mut tcp))
+        .await
+        .expect("official match-unfiltered=true must deliver unfiltered chunk");
+    match delivered {
+        StreamCommand::Deliver { chunk, .. } => {
+            let decoded = rustmq_proto_stream::decode_osiris_chunk(&chunk).unwrap();
+            assert!(
+                decoded
+                    .entries
+                    .iter()
+                    .any(|e| e.as_ref() == b"unfiltered-msg")
+            );
+        }
+        other => panic!("expected Deliver, got {other:?}"),
+    }
 
     let _ = shutdown_tx.send(true);
     server_handle.await.unwrap();
