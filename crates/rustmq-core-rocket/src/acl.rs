@@ -10,6 +10,7 @@ use rustmq_config::RocketMqAclAccountConfig;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 
+use crate::constants::{DLQ_GROUP_TOPIC_PREFIX, RETRY_GROUP_TOPIC_PREFIX};
 use crate::types::{BrokerError, BrokerResult};
 
 type HmacSha1 = Hmac<Sha1>;
@@ -61,13 +62,22 @@ impl AclCredential {
             return Ok(());
         }
 
-        if let Some(t) = topic
-            && !t.is_empty()
-        {
+        if let Some(t) = topic {
+            if t.is_empty() {
+                return Err(BrokerError::NoPermission(format!(
+                    "ACL access_key '{}' denied: empty topic name",
+                    self.access_key
+                )));
+            }
             let perm = self
                 .topic_perms
                 .get(t)
                 .map(String::as_str)
+                .or_else(|| {
+                    t.strip_prefix(RETRY_GROUP_TOPIC_PREFIX)
+                        .or_else(|| t.strip_prefix(DLQ_GROUP_TOPIC_PREFIX))
+                        .and_then(|g| self.group_perms.get(g).map(String::as_str))
+                })
                 .unwrap_or(&self.default_topic_perm);
             if !perm_allows(perm, need_pub, need_sub) {
                 return Err(BrokerError::NoPermission(format!(
@@ -77,9 +87,13 @@ impl AclCredential {
             }
         }
 
-        if let Some(g) = group
-            && !g.is_empty()
-        {
+        if let Some(g) = group {
+            if g.is_empty() {
+                return Err(BrokerError::NoPermission(format!(
+                    "ACL access_key '{}' denied: empty consumer/producer group",
+                    self.access_key
+                )));
+            }
             let perm = self
                 .group_perms
                 .get(g)
@@ -174,6 +188,56 @@ pub fn verify_signature(
         .map_err(|_| BrokerError::AuthFailed("invalid RocketMQ ACL signature".into()))
 }
 
+/// Computes an Apache RocketMQ 5.x gRPC `authorization` metadata header value:
+/// `MQv2-HMAC-SHA1 Credential=<access_key>, SignedHeaders=x-mq-date-time, Signature=<hex>`.
+pub fn compute_grpc_v2_authorization(
+    access_key: &str,
+    secret_key: &str,
+    date_time: &str,
+) -> String {
+    let mut mac =
+        HmacSha1::new_from_slice(secret_key.as_bytes()).expect("HMAC accepts keys of any length");
+    mac.update(date_time.as_bytes());
+    let sig_hex = hex::encode(mac.finalize().into_bytes());
+    format!("MQv2-HMAC-SHA1 Credential={access_key}, SignedHeaders=x-mq-date-time, Signature={sig_hex}")
+}
+
+/// Parses an Apache RocketMQ 5.x `authorization` header into `(access_key, signature_hex)`.
+pub fn parse_grpc_v2_authorization(header: &str) -> Option<(String, String)> {
+    let rest = header.trim().strip_prefix("MQv2-HMAC-SHA1")?.trim();
+    let mut credential: Option<String> = None;
+    let mut signature: Option<String> = None;
+    for part in rest.split(',') {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix("Credential=") {
+            credential = Some(v.trim().to_string());
+        } else if let Some(v) = part.strip_prefix("Signature=") {
+            signature = Some(v.trim().to_string());
+        }
+    }
+    let ak = credential.filter(|s| !s.is_empty())?;
+    let sig = signature.filter(|s| !s.is_empty())?;
+    Some((ak, sig))
+}
+
+/// Verifies a RocketMQ 5.x gRPC `MQv2-HMAC-SHA1` hex signature over `x-mq-date-time` in constant time.
+pub fn verify_grpc_v2_signature(
+    secret_key: &str,
+    date_time: &str,
+    provided_sig_hex: &str,
+) -> BrokerResult<()> {
+    if date_time.trim().is_empty() {
+        return Err(BrokerError::AuthFailed("missing x-mq-date-time header".into()));
+    }
+    let provided_bytes = hex::decode(provided_sig_hex.trim())
+        .map_err(|_| BrokerError::AuthFailed("malformed hex gRPC ACL signature".into()))?;
+    let mut mac =
+        HmacSha1::new_from_slice(secret_key.as_bytes()).expect("HMAC accepts keys of any length");
+    mac.update(date_time.as_bytes());
+    mac.verify_slice(&provided_bytes)
+        .map_err(|_| BrokerError::AuthFailed("invalid RocketMQ 5.x gRPC ACL signature".into()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -245,6 +309,15 @@ mod tests {
         assert!(
             cred.check_permissions(None, Some("denied-grp"), false, true)
                 .is_err()
+        );
+        // Empty topic/group strings must fail closed rather than silently bypassing ACL checks.
+        assert!(
+            cred.check_permissions(Some(""), None, true, false).is_err(),
+            "empty topic must fail closed"
+        );
+        assert!(
+            cred.check_permissions(None, Some(""), false, true).is_err(),
+            "empty group must fail closed"
         );
     }
 }

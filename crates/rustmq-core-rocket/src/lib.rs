@@ -9,14 +9,15 @@ pub mod sql92;
 pub mod types;
 
 pub use acl::{
-    ACL_ACCESS_KEY, ACL_SIGNATURE, AclCredential, compute_signature, perm_allows, verify_signature,
+    ACL_ACCESS_KEY, ACL_SIGNATURE, AclCredential, compute_grpc_v2_authorization, compute_signature,
+    parse_grpc_v2_authorization, perm_allows, verify_grpc_v2_signature, verify_signature,
 };
 pub use broker::RocketMqBroker;
 pub use client_registry::ConsumerGroupState;
 pub use message::{
     MessageExt, compress_zlib, decode_batch_messages, decode_message_id, decode_properties,
     decompress_zlib, encode_batch_messages, encode_message_id, encode_properties,
-    java_string_hash_code,
+    java_string_hash_code, validate_properties,
 };
 pub use sql92::{Sql92Expr, match_tag_expression};
 pub use types::{

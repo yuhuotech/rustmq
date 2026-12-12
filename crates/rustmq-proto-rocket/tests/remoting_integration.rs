@@ -778,20 +778,22 @@ async fn live_tcp_acl_remoting_pop_and_admin_endpoints() {
     );
 
     let mut ns_conn = TcpStream::connect(ns_addr).await.unwrap();
-    let cluster_info = RemotingCommand::new_request(
+    let cluster_info = sign(RemotingCommand::new_request(
         request_code::GET_BROKER_CLUSTER_INFO,
         14,
         SerializeType::Json,
-    );
+    ));
     let ci_resp = rpc(&mut ns_conn, &cluster_info).await;
     assert_eq!(ci_resp.code, response_code::SUCCESS);
 
-    let wipe = RemotingCommand::new_request(
-        request_code::WIPE_WRITE_PERM_OF_BROKER,
-        15,
-        SerializeType::Json,
-    )
-    .with_ext("brokerName", broker.broker_name());
+    let wipe = sign(
+        RemotingCommand::new_request(
+            request_code::WIPE_WRITE_PERM_OF_BROKER,
+            15,
+            SerializeType::Json,
+        )
+        .with_ext("brokerName", broker.broker_name()),
+    );
     let w_resp = rpc(&mut ns_conn, &wipe).await;
     assert_eq!(w_resp.code, response_code::SUCCESS);
 
@@ -1298,10 +1300,14 @@ async fn live_tcp_dynamic_acl_fine_grained_and_all_mqadmin_rpcs() {
             .contains(&AUTO_CREATE_TOPIC_KEY_TOPIC.to_string())
     );
 
-    let sys_ns = RemotingCommand::new_request(
-        request_code::GET_SYSTEM_TOPIC_LIST_FROM_NS,
-        23,
-        SerializeType::Json,
+    let sys_ns = sign_as(
+        "root-admin",
+        "root-secret",
+        RemotingCommand::new_request(
+            request_code::GET_SYSTEM_TOPIC_LIST_FROM_NS,
+            23,
+            SerializeType::Json,
+        ),
     );
     let sys_ns_resp = rpc(&mut ns_conn, &sys_ns).await;
     assert_eq!(sys_ns_resp.code, response_code::SUCCESS);
@@ -1510,6 +1516,209 @@ async fn oneway_end_transaction_survives_immediate_disconnect() {
     assert_eq!(msgs[0].body, Bytes::from_static(b"committed-before-close"));
 
     let _ = shutdown_tx.send(true);
+    let _ = br_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn acl_blocks_non_admin_broker_and_namesrv_mutations_and_cross_topic_reads() {
+    let dir = tempdir().unwrap();
+    let mut cfg = make_cfg(dir.path());
+    cfg.rocketmq.acl_enabled = true;
+    let mut topic_perms = BTreeMap::new();
+    topic_perms.insert("allowed-topic".into(), "PUB|SUB".into());
+    topic_perms.insert("secret-topic".into(), "DENY".into());
+    let mut group_perms = BTreeMap::new();
+    group_perms.insert("allowed-grp".into(), "SUB".into());
+    cfg.rocketmq.acl_accounts = vec![
+        rustmq_config::RocketMqAclAccountConfig {
+            access_key: "admin-ak".into(),
+            secret_key: "admin-sk".into(),
+            admin: true,
+            default_topic_perm: "PUB|SUB".into(),
+            default_group_perm: "PUB|SUB".into(),
+            topic_perms: BTreeMap::new(),
+            group_perms: BTreeMap::new(),
+        },
+        rustmq_config::RocketMqAclAccountConfig {
+            access_key: "low-ak".into(),
+            secret_key: "low-sk".into(),
+            admin: false,
+            default_topic_perm: "DENY".into(),
+            default_group_perm: "DENY".into(),
+            topic_perms,
+            group_perms,
+        },
+    ];
+
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+    let ns_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ns_addr = ns_listener.local_addr().unwrap();
+    let br_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let br_addr = br_listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let ns_task = tokio::spawn(start_namesrv(
+        ns_listener,
+        Arc::clone(&broker),
+        shutdown_rx.clone(),
+    ));
+    let br_task = tokio::spawn(start_broker_remoting(
+        br_listener,
+        Arc::clone(&broker),
+        shutdown_rx,
+    ));
+
+    let sign_as = |ak: &str, sk: &str, mut cmd: RemotingCommand| -> RemotingCommand {
+        cmd.ext_fields.insert(ACL_ACCESS_KEY.into(), ak.into());
+        let sig = compute_signature(sk, &cmd.ext_fields, &cmd.body);
+        cmd.ext_fields.insert(ACL_SIGNATURE.into(), sig);
+        cmd
+    };
+
+    let mut br = TcpStream::connect(br_addr).await.unwrap();
+    let mut ns = TcpStream::connect(ns_addr).await.unwrap();
+
+    // Seed a secret message as admin.
+    let send_secret = sign_as(
+        "admin-ak",
+        "admin-sk",
+        RemotingCommand::new_request(request_code::SEND_MESSAGE_V2, 1, SerializeType::Json)
+            .with_ext("a", "pg-admin")
+            .with_ext("b", "secret-topic")
+            .with_ext("c", AUTO_CREATE_TOPIC_KEY_TOPIC)
+            .with_ext("d", "4")
+            .with_ext("e", "0")
+            .with_ext("f", "0")
+            .with_ext("g", now_millis().to_string())
+            .with_ext("h", "0")
+            .with_ext("i", "KEYS\x01secret-key\x02")
+            .with_body(Bytes::from_static(b"top-secret")),
+    );
+    let send_resp = rpc(&mut br, &send_secret).await;
+    assert_eq!(send_resp.code, response_code::SUCCESS);
+    let secret_msg_id = send_resp.ext_fields.get("msgId").unwrap().clone();
+    let secret_phy_offset = broker
+        .view_message_by_id(Some("secret-topic"), &secret_msg_id)
+        .unwrap()
+        .physical_offset;
+
+    // 1) Low-priv user MUST be blocked from admin RPCs on Broker.
+    for (op, cmd) in [
+        (
+            2,
+            RemotingCommand::new_request(
+                request_code::DELETE_TOPIC_IN_BROKER,
+                2,
+                SerializeType::Json,
+            )
+            .with_ext("topic", "secret-topic"),
+        ),
+        (
+            3,
+            RemotingCommand::new_request(
+                request_code::GET_BROKER_CLUSTER_ACL_INFO,
+                3,
+                SerializeType::Json,
+            ),
+        ),
+        (
+            4,
+            RemotingCommand::new_request(
+                request_code::GET_BROKER_CONFIG,
+                4,
+                SerializeType::Json,
+            ),
+        ),
+        (
+            5,
+            RemotingCommand::new_request(
+                request_code::UPDATE_AND_CREATE_TOPIC,
+                5,
+                SerializeType::Json,
+            )
+            .with_ext("topic", "rogue-topic"),
+        ),
+    ] {
+        let resp = rpc(&mut br, &sign_as("low-ak", "low-sk", cmd)).await;
+        assert_eq!(
+            resp.code,
+            response_code::NO_PERMISSION,
+            "low-priv user must be denied admin broker RPC op={op}"
+        );
+    }
+
+    // 2) Low-priv user MUST be blocked from reading secret-topic via VIEW_MESSAGE_BY_ID, QUERY_MESSAGE, or CONSUMER_SEND_MSG_BACK.
+    let view_cmd = sign_as(
+        "low-ak",
+        "low-sk",
+        RemotingCommand::new_request(request_code::VIEW_MESSAGE_BY_ID, 6, SerializeType::Json)
+            .with_ext("offset", secret_phy_offset.to_string()),
+    );
+    assert_eq!(
+        rpc(&mut br, &view_cmd).await.code,
+        response_code::NO_PERMISSION
+    );
+
+    let query_cmd = sign_as(
+        "low-ak",
+        "low-sk",
+        RemotingCommand::new_request(request_code::QUERY_MESSAGE, 7, SerializeType::Json)
+            .with_ext("topic", "secret-topic")
+            .with_ext("key", "secret-key"),
+    );
+    assert_eq!(
+        rpc(&mut br, &query_cmd).await.code,
+        response_code::NO_PERMISSION
+    );
+
+    let send_back_cmd = sign_as(
+        "low-ak",
+        "low-sk",
+        RemotingCommand::new_request(
+            request_code::CONSUMER_SEND_MSG_BACK,
+            8,
+            SerializeType::Json,
+        )
+        .with_ext("group", "allowed-grp")
+        .with_ext("originTopic", "allowed-topic")
+        .with_ext("offset", secret_phy_offset.to_string()),
+    );
+    assert_eq!(
+        rpc(&mut br, &send_back_cmd).await.code,
+        response_code::NO_PERMISSION
+    );
+
+    // 3) NameServer must enforce ACL: unsigned and non-admin mutating requests must fail.
+    let unsigned_wipe = RemotingCommand::new_request(
+        request_code::WIPE_WRITE_PERM_OF_BROKER,
+        9,
+        SerializeType::Json,
+    )
+    .with_ext("brokerName", broker.broker_name());
+    assert_eq!(
+        rpc(&mut ns, &unsigned_wipe).await.code,
+        response_code::NO_PERMISSION
+    );
+
+    let non_admin_del = sign_as(
+        "low-ak",
+        "low-sk",
+        RemotingCommand::new_request(
+            request_code::DELETE_TOPIC_IN_NAMESRV,
+            10,
+            SerializeType::Json,
+        )
+        .with_ext("topic", "secret-topic"),
+    );
+    assert_eq!(
+        rpc(&mut ns, &non_admin_del).await.code,
+        response_code::NO_PERMISSION
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = ns_task.await;
     let _ = br_task.await;
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();

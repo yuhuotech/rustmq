@@ -934,6 +934,7 @@ async fn live_tls_grpc_5x_proxy_roundtrip() {
         listener,
         cert_pem.clone(),
         key_pem,
+        None,
         Arc::clone(&broker),
         shutdown_rx,
     ));
@@ -1041,6 +1042,142 @@ async fn live_tls_grpc_5x_proxy_roundtrip() {
         .unwrap()
         .into_inner();
     assert_eq!(ack.status.unwrap().code, Code::Ok as i32);
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn grpc_enforces_acl_and_strips_reserved_user_properties() {
+    let dir = tempdir().unwrap();
+    let mut cfg = make_cfg(dir.path());
+    cfg.rocketmq.acl_enabled = true;
+    cfg.rocketmq.acl_accounts = vec![rustmq_config::RocketMqAclAccountConfig {
+        access_key: "grpc-ak".into(),
+        secret_key: "grpc-sk".into(),
+        admin: false,
+        default_topic_perm: "DENY".into(),
+        default_group_perm: "DENY".into(),
+        topic_perms: std::collections::BTreeMap::from([("grpc-pub-ok".into(), "PUB".into())]),
+        group_perms: std::collections::BTreeMap::new(),
+    }];
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_addr = listener.local_addr().unwrap();
+    broker.update_cluster_brokers(vec![ClusterBrokerEndpoint {
+        broker_name: broker.broker_name().to_string(),
+        broker_id: 0,
+        broker_addr: "127.0.0.1:10911".to_string(),
+        grpc_addr: grpc_addr.to_string(),
+    }]);
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(start_grpc_proxy(listener, Arc::clone(&broker), shutdown_rx));
+
+    let channel = Channel::from_shared(format!("http://{}", grpc_addr))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = MessagingServiceClient::new(channel);
+
+    // Unauthenticated SendMessage must be rejected with UNAUTHORIZED.
+    let unauth = client
+        .send_message(with_client_id(
+            SendMessageRequest {
+                messages: vec![Message {
+                    topic: Some(Resource {
+                        resource_namespace: String::new(),
+                        name: "grpc-pub-ok".into(),
+                    }),
+                    user_properties: HashMap::new(),
+                    system_properties: Some(SystemProperties::default()),
+                    body: b"unauth".to_vec(),
+                }],
+            },
+            "unauth-client",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        unauth.status.unwrap().code,
+        Code::Unauthorized as i32,
+        "unauthenticated gRPC SendMessage must be rejected when ACL is enabled"
+    );
+
+    // Properly signed MQv2-HMAC-SHA1 request succeeds on grpc-pub-ok, strips reserved user properties,
+    // and is Forbidden on denied topic.
+    let date_time = "20261212T120000Z";
+    let auth_hdr = rustmq_core_rocket::compute_grpc_v2_authorization("grpc-ak", "grpc-sk", date_time);
+    let mut signed_req = with_client_id(
+        SendMessageRequest {
+            messages: vec![Message {
+                topic: Some(Resource {
+                    resource_namespace: String::new(),
+                    name: "grpc-pub-ok".into(),
+                }),
+                user_properties: HashMap::from([
+                    ("TRAN_MSG".into(), "true".into()),
+                    ("REAL_TOPIC".into(), "hijacked".into()),
+                    ("safe_key".into(), "safe_val".into()),
+                ]),
+                system_properties: Some(SystemProperties::default()),
+                body: b"auth-ok".to_vec(),
+            }],
+        },
+        "auth-client",
+    );
+    signed_req
+        .metadata_mut()
+        .insert("authorization", auth_hdr.parse().unwrap());
+    signed_req
+        .metadata_mut()
+        .insert("x-mq-date-time", date_time.parse().unwrap());
+    let ok_resp = client.send_message(signed_req).await.unwrap().into_inner();
+    assert_eq!(ok_resp.status.unwrap().code, Code::Ok as i32);
+    // Verify reserved properties were stripped (stored as normal message, NOT half tx!).
+    assert_eq!(broker.get_max_offset("grpc-pub-ok", 0), 1);
+
+    let mut denied_req = with_client_id(
+        SendMessageRequest {
+            messages: vec![Message {
+                topic: Some(Resource {
+                    resource_namespace: String::new(),
+                    name: "grpc-denied-topic".into(),
+                }),
+                user_properties: HashMap::new(),
+                system_properties: Some(SystemProperties::default()),
+                body: b"nope".to_vec(),
+            }],
+        },
+        "auth-client",
+    );
+    denied_req
+        .metadata_mut()
+        .insert("authorization", auth_hdr.parse().unwrap());
+    denied_req
+        .metadata_mut()
+        .insert("x-mq-date-time", date_time.parse().unwrap());
+    let denied_resp = client.send_message(denied_req).await.unwrap().into_inner();
+    assert_eq!(denied_resp.status.unwrap().code, Code::Forbidden as i32);
+
+    // Unauthenticated Telemetry stream must fail at gRPC status layer.
+    let (_, rx) = tokio::sync::mpsc::channel::<TelemetryCommand>(1);
+    let tele_res = client
+        .telemetry(with_client_id(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+            "unauth-tele",
+        ))
+        .await;
+    assert!(
+        tele_res.is_err(),
+        "unauthenticated gRPC Telemetry must be rejected when ACL is enabled"
+    );
 
     let _ = shutdown_tx.send(true);
     let _ = server_task.await;

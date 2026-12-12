@@ -12,20 +12,26 @@ use futures::{Stream, StreamExt};
 use prost_types::{Duration as ProtoDuration, Timestamp as ProtoTimestamp};
 use rustmq_common::{Result, RustMqError, crc32, now_millis};
 use rustmq_core_rocket::constants::{
-    PERM_READ, PERM_WRITE, PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS, PROPERTY_KEYS,
-    PROPERTY_SHARDING_KEY, PROPERTY_TAGS, PROPERTY_TIMER_DELIVER_MS, PROPERTY_TRANSACTION_PREPARED,
-    PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX, SYS_FLAG_COMPRESSED, SYS_FLAG_TRANSACTION_PREPARED_TYPE,
-    split_namespace,
+    PERM_READ, PERM_WRITE, PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS, PROPERTY_DELAY_TIME_LEVEL,
+    PROPERTY_DLQ_ORIGIN_MESSAGE_ID, PROPERTY_DLQ_ORIGIN_TOPIC, PROPERTY_INNER_MULTI_DISPATCH,
+    PROPERTY_KEYS, PROPERTY_ORIGIN_MESSAGE_ID, PROPERTY_POP_CK, PROPERTY_PRODUCER_GROUP,
+    PROPERTY_REAL_QUEUE_ID, PROPERTY_REAL_TOPIC, PROPERTY_RETRY_TOPIC, PROPERTY_SHARDING_KEY,
+    PROPERTY_TAGS, PROPERTY_TIMER_DELAY_MS, PROPERTY_TIMER_DELAY_SEC, PROPERTY_TIMER_DELIVER_MS,
+    PROPERTY_TIMER_DEQUEUE_MS, PROPERTY_TIMER_ENQUEUE_MS, PROPERTY_TRANSACTION_ID,
+    PROPERTY_TRANSACTION_PREPARED, PROPERTY_TRANSACTION_PREPARED_QUEUE_OFFSET,
+    PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX, SYS_FLAG_COMPRESSED,
+    SYS_FLAG_TRANSACTION_PREPARED_TYPE, split_namespace,
 };
 use rustmq_core_rocket::{
     BrokerError, ClientHeartbeat, ConsumerGroupHeartbeat, EndTransactionRequest as CoreEndTxReq,
     MessageExt, PopMessageRequest, PutMessageRequest, RocketMqBroker, SubscriptionFilter,
-    TopicConfig, TransactionCommitState, java_string_hash_code,
+    TopicConfig, TransactionCommitState, java_string_hash_code, parse_grpc_v2_authorization,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::transport::{Identity, Server, ServerTlsConfig};
+use tonic::metadata::MetadataMap;
+use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status as TonicStatus, Streaming};
 use tracing::{debug, info};
 use uuid::Uuid;
@@ -98,21 +104,26 @@ pub async fn start_grpc_proxy(
     Ok(())
 }
 
-/// Runs the RocketMQ 5.x gRPC Proxy over TLS (`tonic::transport::ServerTlsConfig`) on `listener`
+/// Runs the RocketMQ 5.x gRPC Proxy over TLS/mTLS (`tonic::transport::ServerTlsConfig`) on `listener`
 /// until `shutdown` signals `true`.
 pub async fn start_grpc_proxy_tls(
     listener: TcpListener,
     cert_pem: Vec<u8>,
     key_pem: Vec<u8>,
+    client_ca_pem: Option<Vec<u8>>,
     broker: Arc<RocketMqBroker>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     rustmq_common::tls::ensure_crypto_provider();
     let local_addr = listener.local_addr()?;
-    info!(addr = %local_addr, tls = true, "RocketMQ 5.x gRPC Proxy listening");
+    let mtls = client_ca_pem.is_some();
+    info!(addr = %local_addr, tls = true, mtls, "RocketMQ 5.x gRPC Proxy listening");
 
     let identity = Identity::from_pem(cert_pem, key_pem);
-    let tls_config = ServerTlsConfig::new().identity(identity);
+    let mut tls_config = ServerTlsConfig::new().identity(identity);
+    if let Some(ca_pem) = client_ca_pem {
+        tls_config = tls_config.client_ca_root(Certificate::from_pem(ca_pem));
+    }
 
     let service = RocketMqGrpcService {
         broker,
@@ -141,6 +152,52 @@ struct RocketMqGrpcService {
 }
 
 impl RocketMqGrpcService {
+    fn extract_grpc_acl_creds(metadata: &MetadataMap) -> std::result::Result<(String, String, String), BrokerError> {
+        let auth_hdr = metadata
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| BrokerError::AuthFailed("missing authorization metadata header".into()))?;
+        let (access_key, sig_hex) = parse_grpc_v2_authorization(auth_hdr)
+            .ok_or_else(|| BrokerError::AuthFailed("malformed MQv2-HMAC-SHA1 authorization header".into()))?;
+        let date_time = metadata
+            .get("x-mq-date-time")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| BrokerError::AuthFailed("missing x-mq-date-time metadata header".into()))?;
+        Ok((access_key, date_time.to_string(), sig_hex))
+    }
+
+    fn authorize_grpc(
+        &self,
+        metadata: &MetadataMap,
+        topic: Option<&str>,
+        group: Option<&str>,
+        need_pub: bool,
+        need_sub: bool,
+    ) -> std::result::Result<(), ProtoStatus> {
+        if !self.broker.acl_enabled() {
+            return Ok(());
+        }
+        let (ak, dt, sig) = Self::extract_grpc_acl_creds(metadata).map_err(broker_err_to_status)?;
+        self.broker
+            .authorize_grpc_acl(&ak, &dt, &sig, topic, group, need_pub, need_sub)
+            .map_err(broker_err_to_status)
+    }
+
+    fn authorize_grpc_route(
+        &self,
+        metadata: &MetadataMap,
+        topic: &str,
+    ) -> std::result::Result<(), ProtoStatus> {
+        if !self.broker.acl_enabled() {
+            return Ok(());
+        }
+        let (ak, dt, sig) = Self::extract_grpc_acl_creds(metadata).map_err(broker_err_to_status)?;
+        self.broker
+            .authorize_grpc_route_acl(&ak, &dt, &sig, topic)
+            .map_err(broker_err_to_status)
+    }
+
     fn qualify_resource(&self, res: Option<&Resource>) -> String {
         match res {
             Some(r) if !r.name.is_empty() => {
@@ -219,6 +276,7 @@ impl MessagingService for RocketMqGrpcService {
         &self,
         request: Request<QueryRouteRequest>,
     ) -> std::result::Result<Response<QueryRouteResponse>, TonicStatus> {
+        let metadata = request.metadata().clone();
         let req = request.into_inner();
         let Some(topic_res) = req.topic.filter(|t| !t.name.is_empty()) else {
             return Ok(Response::new(QueryRouteResponse {
@@ -228,6 +286,12 @@ impl MessagingService for RocketMqGrpcService {
         };
 
         let qualified_topic = self.qualify_resource(Some(&topic_res));
+        if let Err(st) = self.authorize_grpc_route(&metadata, &qualified_topic) {
+            return Ok(Response::new(QueryRouteResponse {
+                status: Some(st),
+                message_queues: Vec::new(),
+            }));
+        }
         match self.broker.ensure_topic_for_route(&qualified_topic) {
             Ok(cfg) => {
                 let message_queues = self.build_message_queues(&topic_res, &cfg);
@@ -247,6 +311,7 @@ impl MessagingService for RocketMqGrpcService {
         &self,
         request: Request<HeartbeatRequest>,
     ) -> std::result::Result<Response<HeartbeatResponse>, TonicStatus> {
+        let metadata = request.metadata().clone();
         let client_id = extract_client_id(&request);
         let peer_addr = request
             .remote_addr()
@@ -254,6 +319,16 @@ impl MessagingService for RocketMqGrpcService {
             .unwrap_or_else(|| "127.0.0.1:0".to_string());
         let req = request.into_inner();
         let group_name = self.qualify_resource(req.group.as_ref());
+        let is_consumer = !matches!(ClientType::try_from(req.client_type), Ok(ClientType::Producer));
+        if let Err(st) = self.authorize_grpc(
+            &metadata,
+            None,
+            (is_consumer && !group_name.is_empty()).then_some(group_name.as_str()),
+            false,
+            is_consumer && !group_name.is_empty(),
+        ) {
+            return Ok(Response::new(HeartbeatResponse { status: Some(st) }));
+        }
 
         let (producer_groups, consumer_groups) = match ClientType::try_from(req.client_type) {
             Ok(ClientType::Producer) => {
@@ -298,6 +373,7 @@ impl MessagingService for RocketMqGrpcService {
         &self,
         request: Request<SendMessageRequest>,
     ) -> std::result::Result<Response<SendMessageResponse>, TonicStatus> {
+        let metadata = request.metadata().clone();
         let client_id = extract_client_id(&request);
         let peer_addr = request
             .remote_addr()
@@ -305,6 +381,12 @@ impl MessagingService for RocketMqGrpcService {
         let req = request.into_inner();
 
         if req.messages.is_empty() {
+            if let Err(st) = self.authorize_grpc(&metadata, None, None, false, false) {
+                return Ok(Response::new(SendMessageResponse {
+                    status: Some(st),
+                    entries: Vec::new(),
+                }));
+            }
             return Ok(Response::new(SendMessageResponse {
                 status: Some(status(Code::BadRequest, "messages list cannot be empty")),
                 entries: Vec::new(),
@@ -327,9 +409,24 @@ impl MessagingService for RocketMqGrpcService {
                 });
                 continue;
             }
+            if let Err(st) = self.authorize_grpc(&metadata, Some(&topic), None, true, false) {
+                first_err.get_or_insert_with(|| st.clone());
+                entries.push(SendResultEntry {
+                    status: Some(st),
+                    message_id: String::new(),
+                    transaction_id: String::new(),
+                    offset: 0,
+                });
+                continue;
+            }
 
             let sys = msg.system_properties.unwrap_or_default();
-            let mut props: BTreeMap<String, String> = msg.user_properties.into_iter().collect();
+            // Filter out reserved broker-internal system property keys from untrusted user_properties.
+            let mut props: BTreeMap<String, String> = msg
+                .user_properties
+                .into_iter()
+                .filter(|(k, _)| !is_reserved_system_property(k))
+                .collect();
 
             if let Some(tag) = sys.tag.filter(|t| !t.is_empty()) {
                 props.insert(PROPERTY_TAGS.to_string(), tag);
@@ -436,6 +533,7 @@ impl MessagingService for RocketMqGrpcService {
         &self,
         request: Request<QueryAssignmentRequest>,
     ) -> std::result::Result<Response<QueryAssignmentResponse>, TonicStatus> {
+        let metadata = request.metadata().clone();
         let req = request.into_inner();
         let Some(topic_res) = req.topic.filter(|t| !t.name.is_empty()) else {
             return Ok(Response::new(QueryAssignmentResponse {
@@ -444,11 +542,23 @@ impl MessagingService for RocketMqGrpcService {
             }));
         };
         let qualified_group = self.qualify_resource(req.group.as_ref());
+        let qualified_topic = self.qualify_resource(Some(&topic_res));
+        if let Err(st) = self.authorize_grpc(
+            &metadata,
+            Some(&qualified_topic),
+            Some(&qualified_group),
+            false,
+            true,
+        ) {
+            return Ok(Response::new(QueryAssignmentResponse {
+                status: Some(st),
+                assignments: Vec::new(),
+            }));
+        }
         if !qualified_group.is_empty() {
             let _ = self.broker.ensure_subscription_group(&qualified_group);
         }
 
-        let qualified_topic = self.qualify_resource(Some(&topic_res));
         match self.broker.ensure_topic_for_route(&qualified_topic) {
             Ok(cfg) => {
                 let assignments = self
@@ -474,12 +584,22 @@ impl MessagingService for RocketMqGrpcService {
         &self,
         request: Request<ReceiveMessageRequest>,
     ) -> std::result::Result<Response<Self::ReceiveMessageStream>, TonicStatus> {
+        let metadata = request.metadata().clone();
         let req = request.into_inner();
         let group = self.qualify_resource(req.group.as_ref());
         let (topic, queue_id) = match req.message_queue {
             Some(mq) => (self.qualify_resource(mq.topic.as_ref()), mq.id),
             None => (String::new(), -1),
         };
+        if let Err(st) = self.authorize_grpc(&metadata, Some(&topic), Some(&group), false, true) {
+            let (tx, rx) = mpsc::channel(1);
+            let _ = tx
+                .send(Ok(ReceiveMessageResponse {
+                    content: Some(receive_message_response::Content::Status(st)),
+                }))
+                .await;
+            return Ok(Response::new(ReceiverStream::new(rx)));
+        }
         let order = self.is_fifo_consumption(&group, &topic);
         let batch_size = req.batch_size.clamp(1, 256) as u32;
         let invisible_ms = req
@@ -637,9 +757,16 @@ impl MessagingService for RocketMqGrpcService {
         &self,
         request: Request<AckMessageRequest>,
     ) -> std::result::Result<Response<AckMessageResponse>, TonicStatus> {
+        let metadata = request.metadata().clone();
         let req = request.into_inner();
         let group = self.qualify_resource(req.group.as_ref());
         let topic = self.qualify_resource(req.topic.as_ref());
+        if let Err(st) = self.authorize_grpc(&metadata, Some(&topic), Some(&group), false, true) {
+            return Ok(Response::new(AckMessageResponse {
+                status: Some(st),
+                entries: Vec::new(),
+            }));
+        }
 
         let mut results = Vec::with_capacity(req.entries.len());
         let mut any_err = false;
@@ -679,9 +806,15 @@ impl MessagingService for RocketMqGrpcService {
         &self,
         request: Request<ForwardMessageToDeadLetterQueueRequest>,
     ) -> std::result::Result<Response<ForwardMessageToDeadLetterQueueResponse>, TonicStatus> {
+        let metadata = request.metadata().clone();
         let req = request.into_inner();
         let group = self.qualify_resource(req.group.as_ref());
         let topic = self.qualify_resource(req.topic.as_ref());
+        if let Err(st) = self.authorize_grpc(&metadata, Some(&topic), Some(&group), false, true) {
+            return Ok(Response::new(ForwardMessageToDeadLetterQueueResponse {
+                status: Some(st),
+            }));
+        }
 
         let st = match self
             .broker
@@ -700,8 +833,13 @@ impl MessagingService for RocketMqGrpcService {
         &self,
         request: Request<EndTransactionRequest>,
     ) -> std::result::Result<Response<EndTransactionResponse>, TonicStatus> {
+        let metadata = request.metadata().clone();
         let client_id = extract_client_id(&request);
         let req = request.into_inner();
+        let topic = self.qualify_resource(req.topic.as_ref());
+        if let Err(st) = self.authorize_grpc(&metadata, Some(&topic), None, true, false) {
+            return Ok(Response::new(EndTransactionResponse { status: Some(st) }));
+        }
         let commit_or_rollback = match TransactionResolution::try_from(req.resolution) {
             Ok(TransactionResolution::Commit) => TransactionCommitState::Commit,
             Ok(TransactionResolution::Rollback) => TransactionCommitState::Rollback,
@@ -729,9 +867,16 @@ impl MessagingService for RocketMqGrpcService {
         &self,
         request: Request<ChangeInvisibleDurationRequest>,
     ) -> std::result::Result<Response<ChangeInvisibleDurationResponse>, TonicStatus> {
+        let metadata = request.metadata().clone();
         let req = request.into_inner();
         let group = self.qualify_resource(req.group.as_ref());
         let topic = self.qualify_resource(req.topic.as_ref());
+        if let Err(st) = self.authorize_grpc(&metadata, Some(&topic), Some(&group), false, true) {
+            return Ok(Response::new(ChangeInvisibleDurationResponse {
+                status: Some(st),
+                receipt_handle: String::new(),
+            }));
+        }
         let new_ms = req
             .invisible_duration
             .as_ref()
@@ -757,6 +902,12 @@ impl MessagingService for RocketMqGrpcService {
         &self,
         request: Request<NotifyClientTerminationRequest>,
     ) -> std::result::Result<Response<NotifyClientTerminationResponse>, TonicStatus> {
+        let metadata = request.metadata().clone();
+        if let Err(st) = self.authorize_grpc(&metadata, None, None, false, false) {
+            return Ok(Response::new(NotifyClientTerminationResponse {
+                status: Some(st),
+            }));
+        }
         let client_id = extract_client_id(&request);
         let group = request
             .into_inner()
@@ -775,6 +926,9 @@ impl MessagingService for RocketMqGrpcService {
         &self,
         request: Request<Streaming<TelemetryCommand>>,
     ) -> std::result::Result<Response<Self::TelemetryStream>, TonicStatus> {
+        if let Err(st) = self.authorize_grpc(request.metadata(), None, None, false, false) {
+            return Err(TonicStatus::unauthenticated(st.message));
+        }
         let client_id = extract_client_id(&request);
         let mut inbound = request.into_inner();
         let (outbound_tx, outbound_rx) = mpsc::channel(64);
@@ -1104,6 +1258,37 @@ fn millis_to_proto_timestamp(ms: i64) -> ProtoTimestamp {
         seconds: ms / 1000,
         nanos: ((ms % 1000) * 1_000_000) as i32,
     }
+}
+
+/// Returns `true` for broker-internal RocketMQ system property keys that clients must not forge
+/// via gRPC `user_properties`.
+fn is_reserved_system_property(key: &str) -> bool {
+    matches!(
+        key,
+        PROPERTY_REAL_TOPIC
+            | PROPERTY_REAL_QUEUE_ID
+            | PROPERTY_TRANSACTION_PREPARED
+            | PROPERTY_TRANSACTION_PREPARED_QUEUE_OFFSET
+            | PROPERTY_TRANSACTION_ID
+            | PROPERTY_DELAY_TIME_LEVEL
+            | PROPERTY_TIMER_DELIVER_MS
+            | PROPERTY_TIMER_DELAY_SEC
+            | PROPERTY_TIMER_DELAY_MS
+            | PROPERTY_TIMER_ENQUEUE_MS
+            | PROPERTY_TIMER_DEQUEUE_MS
+            | PROPERTY_RETRY_TOPIC
+            | PROPERTY_ORIGIN_MESSAGE_ID
+            | PROPERTY_DLQ_ORIGIN_TOPIC
+            | PROPERTY_DLQ_ORIGIN_MESSAGE_ID
+            | PROPERTY_INNER_MULTI_DISPATCH
+            | PROPERTY_POP_CK
+            | PROPERTY_PRODUCER_GROUP
+            | PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX
+            | PROPERTY_TAGS
+            | PROPERTY_KEYS
+            | PROPERTY_SHARDING_KEY
+            | "CLUSTER"
+    )
 }
 
 /// Re-exports `Settings` for external gRPC client/test convenience.

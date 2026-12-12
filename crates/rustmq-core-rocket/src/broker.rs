@@ -24,7 +24,9 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::acl::{ACL_ACCESS_KEY, ACL_SIGNATURE, AclCredential, verify_signature};
+use crate::acl::{
+    ACL_ACCESS_KEY, ACL_SIGNATURE, AclCredential, verify_grpc_v2_signature, verify_signature,
+};
 use crate::client_registry::{ClientRegistry, ConsumerGroupState};
 use crate::constants::{
     AUTO_CREATE_TOPIC_KEY_TOPIC, DEFAULT_CLIENT_EXPIRE_MS, DEFAULT_MQ_LOCK_TTL_MS,
@@ -45,7 +47,7 @@ use crate::constants::{
     SYS_FLAG_TRANSACTION_TYPE_MASK, dlq_topic, is_lmq, is_system_topic, qualify_with_namespace,
     retry_topic,
 };
-use crate::message::{MessageExt, decode_message_id};
+use crate::message::{MessageExt, decode_message_id, validate_properties};
 use crate::sql92::{Sql92Expr, match_tag_expression};
 use crate::types::{
     BrokerError, BrokerResult, BrokerRuntimeStats, BrokerStorageOptions, ClientConnectionInfo,
@@ -478,6 +480,66 @@ impl RocketMqBroker {
         cred.check_permissions(topic, group, need_pub, need_sub)
     }
 
+    /// Verifies RocketMQ 5.x gRPC `MQv2-HMAC-SHA1` credentials and fine-grained Topic/Group ACL.
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_grpc_acl(
+        &self,
+        access_key: &str,
+        date_time: &str,
+        sig_hex: &str,
+        topic: Option<&str>,
+        group: Option<&str>,
+        need_pub: bool,
+        need_sub: bool,
+    ) -> BrokerResult<()> {
+        if !self.acl_enabled() {
+            return Ok(());
+        }
+        let cred = self.authenticate_grpc_acl(access_key, date_time, sig_hex)?;
+        cred.check_permissions(topic, group, need_pub, need_sub)
+    }
+
+    /// Verifies RocketMQ 5.x gRPC credentials and requires either PUB or SUB access to `topic`.
+    pub fn authorize_grpc_route_acl(
+        &self,
+        access_key: &str,
+        date_time: &str,
+        sig_hex: &str,
+        topic: &str,
+    ) -> BrokerResult<()> {
+        if !self.acl_enabled() {
+            return Ok(());
+        }
+        let cred = self.authenticate_grpc_acl(access_key, date_time, sig_hex)?;
+        if cred.check_permissions(Some(topic), None, true, false).is_ok()
+            || cred.check_permissions(Some(topic), None, false, true).is_ok()
+        {
+            return Ok(());
+        }
+        Err(BrokerError::NoPermission(format!(
+            "ACL access_key '{}' has neither PUB nor SUB permission on topic '{topic}'",
+            cred.access_key
+        )))
+    }
+
+    fn authenticate_grpc_acl(
+        &self,
+        access_key: &str,
+        date_time: &str,
+        sig_hex: &str,
+    ) -> BrokerResult<AclCredential> {
+        if access_key.is_empty() {
+            return Err(BrokerError::AuthFailed("missing AccessKey".into()));
+        }
+        let cred = self
+            .acls
+            .get(access_key)
+            .map(|c| c.value().clone())
+            .ok_or_else(|| BrokerError::AuthFailed(format!("unknown AccessKey '{access_key}'")))?;
+        verify_grpc_v2_signature(&cred.secret_key, date_time, sig_hex)?;
+        Ok(cred)
+    }
+
     /// Verifies HmacSHA1 signature AND requires `admin == true` when `acl_enabled` is true.
     pub fn authorize_acl_admin(
         &self,
@@ -817,11 +879,7 @@ impl RocketMqBroker {
         cfg: SubscriptionGroupConfig,
         emit_hook: bool,
     ) -> BrokerResult<()> {
-        if cfg.group_name.trim().is_empty() {
-            return Err(BrokerError::InvalidArgument(
-                "subscription group name cannot be empty".into(),
-            ));
-        }
+        validate_group_name(&cfg.group_name)?;
         let group_name = cfg.group_name.clone();
         let retry_queues = cfg.retry_queue_nums.max(1);
         let key = format!("{KV_PREFIX_SUB_GROUP}{group_name}");
@@ -872,6 +930,7 @@ impl RocketMqBroker {
     }
 
     pub fn ensure_subscription_group(&self, group: &str) -> BrokerResult<SubscriptionGroupConfig> {
+        validate_group_name(group)?;
         if let Some(existing) = self.get_subscription_group(group) {
             return Ok(existing);
         }
@@ -923,6 +982,7 @@ impl RocketMqBroker {
             ));
         }
         validate_topic_name(&req.topic)?;
+        validate_properties(&req.properties)?;
 
         let topic_cfg = self.resolve_or_create_topic(
             &req.topic,
@@ -1001,6 +1061,9 @@ impl RocketMqBroker {
             ));
         }
         validate_topic_name(&req.topic)?;
+        for item in &req.items {
+            validate_properties(&item.properties)?;
+        }
         let topic_cfg = self.resolve_or_create_topic(
             &req.topic,
             req.default_topic.as_deref(),
@@ -1346,6 +1409,7 @@ impl RocketMqBroker {
     /// are available yet.
     pub async fn pull_message(&self, req: PullMessageRequest) -> BrokerResult<PullMessageResult> {
         validate_topic_name(&req.topic)?;
+        validate_group_name(&req.consumer_group)?;
 
         if (req.sys_flag & PULL_SYS_FLAG_COMMIT_OFFSET) != 0 && req.commit_offset >= 0 {
             let _ = self.update_consumer_offset(
@@ -1521,6 +1585,7 @@ impl RocketMqBroker {
     /// supports async long polling.
     pub async fn pop_message(&self, req: PopMessageRequest) -> BrokerResult<PopMessageResult> {
         validate_topic_name(&req.topic)?;
+        validate_group_name(&req.consumer_group)?;
         let _ = self.ensure_subscription_group(&req.consumer_group);
 
         let compiled_filter = CompiledFilter::compile(&req.filter)?;
@@ -1894,18 +1959,23 @@ impl RocketMqBroker {
         topic: &str,
         receipt_handle: &str,
     ) -> BrokerResult<()> {
+        if group.is_empty() || topic.is_empty() {
+            return Err(BrokerError::InvalidReceiptHandle(
+                "ack_message requires non-empty group and topic".into(),
+            ));
+        }
         let Some((_, ck)) = self.pop_checkpoints.remove(receipt_handle) else {
             return Err(BrokerError::InvalidReceiptHandle(format!(
                 "receipt handle not found or already expired/acked: '{receipt_handle}'"
             )));
         };
-        if !group.is_empty() && ck.group != group {
+        if ck.group != group {
             self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
             return Err(BrokerError::InvalidReceiptHandle(
                 "receipt handle group mismatch".into(),
             ));
         }
-        if !topic.is_empty() && ck.topic != topic && ck.source_topic != topic {
+        if ck.topic != topic && ck.source_topic != topic {
             self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
             return Err(BrokerError::InvalidReceiptHandle(
                 "receipt handle topic mismatch".into(),
@@ -1946,14 +2016,17 @@ impl RocketMqBroker {
         receipt_handle: &str,
         new_invisible_ms: u64,
     ) -> BrokerResult<String> {
+        if group.is_empty() || topic.is_empty() {
+            return Err(BrokerError::InvalidReceiptHandle(
+                "change_invisible_duration requires non-empty group and topic".into(),
+            ));
+        }
         let Some((_, mut ck)) = self.pop_checkpoints.remove(receipt_handle) else {
             return Err(BrokerError::InvalidReceiptHandle(format!(
                 "receipt handle not found or expired: '{receipt_handle}'"
             )));
         };
-        if (!group.is_empty() && ck.group != group)
-            || (!topic.is_empty() && ck.topic != topic && ck.source_topic != topic)
-        {
+        if ck.group != group || (ck.topic != topic && ck.source_topic != topic) {
             self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
             return Err(BrokerError::InvalidReceiptHandle(
                 "receipt handle group/topic mismatch".into(),
@@ -2004,11 +2077,22 @@ impl RocketMqBroker {
         topic: &str,
         receipt_handle: &str,
     ) -> BrokerResult<PutMessageResult> {
+        if group.is_empty() || topic.is_empty() {
+            return Err(BrokerError::InvalidReceiptHandle(
+                "forward_to_dlq requires non-empty group and topic".into(),
+            ));
+        }
         let Some((_, ck)) = self.pop_checkpoints.remove(receipt_handle) else {
             return Err(BrokerError::InvalidReceiptHandle(format!(
                 "receipt handle not found: '{receipt_handle}'"
             )));
         };
+        if ck.group != group || (ck.topic != topic && ck.source_topic != topic) {
+            self.pop_checkpoints.insert(ck.receipt_handle.clone(), ck);
+            return Err(BrokerError::InvalidReceiptHandle(
+                "receipt handle group/topic mismatch".into(),
+            ));
+        }
         let ck_key = format!("{KV_PREFIX_POP_CK}{receipt_handle}");
         self.meta_kv
             .delete(KvNamespace::RocketMqMeta, ck_key.as_bytes())?;
@@ -2018,6 +2102,18 @@ impl RocketMqBroker {
         let orig = self.read_message_at(ck.commit_log_offset, Some(ck.queue_offset))?;
         self.write_to_dlq(group, topic, orig, ck.reconsume_times + 1)
             .await
+    }
+
+    /// Reads the CommitLog record at `commit_log_offset` and returns its effective target topic
+    /// (for ACL verification before mutating retry/DLQ state).
+    pub fn peek_message_topic_at(&self, commit_log_offset: i64) -> BrokerResult<String> {
+        let orig = self.read_message_at(commit_log_offset, None)?;
+        Ok(orig
+            .properties
+            .get(PROPERTY_RETRY_TOPIC)
+            .or_else(|| orig.properties.get(PROPERTY_REAL_TOPIC))
+            .cloned()
+            .unwrap_or(orig.topic))
     }
 
     // -------------------------------------------------------------------------
@@ -2195,6 +2291,17 @@ impl RocketMqBroker {
             )));
         };
 
+        if let Some(existing) = self.half_txs.get(&offset)
+            && !req.producer_group.is_empty()
+            && !existing.producer_group.is_empty()
+            && existing.producer_group != req.producer_group
+        {
+            return Err(BrokerError::NoPermission(format!(
+                "transaction producer group mismatch: expected '{}', got '{}'",
+                existing.producer_group, req.producer_group
+            )));
+        }
+
         let Some((_, entry)) = self.half_txs.remove(&offset) else {
             return Ok(());
         };
@@ -2286,6 +2393,8 @@ impl RocketMqBroker {
         offset: i64,
         emit_hook: bool,
     ) -> BrokerResult<()> {
+        validate_group_name(group)?;
+        validate_topic_name(topic)?;
         let key = format!("{KV_PREFIX_OFFSET}{group}/{topic}/{queue_id}");
         self.meta_kv.put(
             KvNamespace::RocketMqOffsets,
@@ -3773,13 +3882,34 @@ fn validate_topic_name(topic: &str) -> BrokerResult<()> {
             "illegal path characters in topic name '{topic}'"
         )));
     }
-    // Check path component safety as well.
-    if Path::new(topic).components().count() != 1 {
-        return Err(BrokerError::InvalidArgument(format!(
+    // Require a single Normal path component (rejects ".", "..", "/", drive prefixes).
+    let mut comps = Path::new(topic).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => Err(BrokerError::InvalidArgument(format!(
             "invalid topic name '{topic}'"
+        ))),
+    }
+}
+
+fn validate_group_name(group: &str) -> BrokerResult<()> {
+    if group.trim().is_empty() || group.len() > 127 {
+        return Err(BrokerError::InvalidArgument(format!(
+            "invalid subscription group name length: '{group}'"
         )));
     }
-    Ok(())
+    if group.contains('/') || group.contains('\\') || group.contains('\0') || group.contains("..") {
+        return Err(BrokerError::InvalidArgument(format!(
+            "illegal characters in group name '{group}'"
+        )));
+    }
+    let mut comps = Path::new(group).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => Err(BrokerError::InvalidArgument(format!(
+            "invalid group name '{group}'"
+        ))),
+    }
 }
 
 fn parse_offset_key(full_key: &str, prefix: &str) -> Option<(String, String, i32)> {

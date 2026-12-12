@@ -11,8 +11,8 @@ use parking_lot::Mutex;
 use rustmq_common::Result;
 use rustmq_core_rocket::constants::{
     MESSAGE_TYPE_REPLY, MESSAGE_TYPE_REQUEST, PERM_READ, PERM_WRITE, PROPERTY_CORRELATION_ID,
-    PROPERTY_MESSAGE_REPLY_TO_CLIENT, PROPERTY_MESSAGE_TYPE, SYS_FLAG_TRANSACTION_COMMIT_TYPE,
-    SYS_FLAG_TRANSACTION_ROLLBACK_TYPE,
+    PROPERTY_MESSAGE_REPLY_TO_CLIENT, PROPERTY_MESSAGE_TYPE, PROPERTY_REAL_TOPIC,
+    SYS_FLAG_TRANSACTION_COMMIT_TYPE, SYS_FLAG_TRANSACTION_ROLLBACK_TYPE,
 };
 use rustmq_core_rocket::{
     AclCredential, BrokerError, BrokerResult, ClientHeartbeat, ConsumerGroupHeartbeat,
@@ -360,7 +360,16 @@ fn authorize_broker_command(broker: &RocketMqBroker, cmd: &RemotingCommand) -> B
     match cmd.code {
         request_code::UPDATE_AND_CREATE_ACCESS_CONFIG
         | request_code::DELETE_ACCESS_CONFIG
-        | request_code::UPDATE_BROKER_CONFIG => {
+        | request_code::GET_BROKER_CLUSTER_ACL_INFO
+        | request_code::UPDATE_BROKER_CONFIG
+        | request_code::GET_BROKER_CONFIG
+        | request_code::UPDATE_AND_CREATE_TOPIC
+        | request_code::DELETE_TOPIC_IN_BROKER
+        | request_code::UPDATE_AND_CREATE_SUBSCRIPTIONGROUP
+        | request_code::DELETE_SUBSCRIPTIONGROUP
+        | request_code::RESET_CONSUMER_CLIENT_OFFSET
+        | request_code::CLONE_GROUP_OFFSET
+        | request_code::CONSUME_MESSAGE_DIRECTLY => {
             broker.authorize_acl_admin(&cmd.ext_fields, &cmd.body)
         }
         request_code::SEND_MESSAGE
@@ -384,14 +393,33 @@ fn authorize_broker_command(broker: &RocketMqBroker, cmd: &RemotingCommand) -> B
         | request_code::CHANGE_MESSAGE_INVISIBILITY_TIME
         | request_code::QUERY_CONSUMER_OFFSET
         | request_code::UPDATE_CONSUMER_OFFSET => {
-            let topic = cmd.ext_fields.get("topic").map(String::as_str);
-            let group = cmd.ext_fields.get("consumerGroup").map(String::as_str);
-            broker.authorize_acl(&cmd.ext_fields, &cmd.body, topic, group, false, true)
+            let topic = cmd.ext_fields.get("topic").map(String::as_str).unwrap_or("");
+            let group = cmd
+                .ext_fields
+                .get("consumerGroup")
+                .map(String::as_str)
+                .unwrap_or("");
+            broker.authorize_acl(
+                &cmd.ext_fields,
+                &cmd.body,
+                Some(topic),
+                Some(group),
+                false,
+                true,
+            )
+        }
+        request_code::QUERY_MESSAGE
+        | request_code::SEARCH_OFFSET_BY_TIMESTAMP
+        | request_code::GET_MAX_OFFSET
+        | request_code::GET_MIN_OFFSET
+        | request_code::GET_EARLIEST_MSG_STORETIME => {
+            let topic = cmd.ext_fields.get("topic").map(String::as_str).unwrap_or("");
+            broker.authorize_acl(&cmd.ext_fields, &cmd.body, Some(topic), None, false, true)
         }
         request_code::CONSUMER_SEND_MSG_BACK => {
-            let topic = cmd.ext_fields.get("originTopic").map(String::as_str);
-            let group = cmd.ext_fields.get("group").map(String::as_str);
-            broker.authorize_acl(&cmd.ext_fields, &cmd.body, topic, group, false, true)
+            let group = cmd.ext_fields.get("group").map(String::as_str).unwrap_or("");
+            // Group SUB checked up front; real CommitLog topic SUB is enforced inside handle_send_msg_back.
+            broker.authorize_acl(&cmd.ext_fields, &cmd.body, None, Some(group), false, true)
         }
         _ => broker.verify_acl(&cmd.ext_fields, &cmd.body),
     }
@@ -910,12 +938,32 @@ fn handle_view_message_by_id(broker: &RocketMqBroker, cmd: &RemotingCommand) -> 
     };
 
     match result {
-        Ok(msg) => match msg.encode() {
-            Ok(body) => {
-                RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
+        Ok(msg) => {
+            if broker.acl_enabled() {
+                let effective_topic = msg
+                    .properties
+                    .get(PROPERTY_REAL_TOPIC)
+                    .map(String::as_str)
+                    .unwrap_or(&msg.topic);
+                if let Err(err) = broker.authorize_acl(
+                    &cmd.ext_fields,
+                    &cmd.body,
+                    Some(effective_topic),
+                    None,
+                    false,
+                    true,
+                ) {
+                    return error_response(cmd, err);
+                }
             }
-            Err(e) => error_response(cmd, BrokerError::from(e)),
-        },
+            match msg.encode() {
+                Ok(body) => {
+                    RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+                        .with_body(body)
+                }
+                Err(e) => error_response(cmd, BrokerError::from(e)),
+            }
+        }
         Err(e) => error_response(cmd, e),
     }
 }
@@ -1051,6 +1099,23 @@ async fn handle_send_msg_back(
     let max_reconsume_times = ext
         .get("maxReconsumeTimes")
         .and_then(|v| v.parse::<i32>().ok());
+
+    if broker.acl_enabled() {
+        let real_topic = match broker.peek_message_topic_at(commit_log_offset) {
+            Ok(t) => t,
+            Err(e) => return error_response(cmd, e),
+        };
+        if let Err(err) = broker.authorize_acl(
+            &cmd.ext_fields,
+            &cmd.body,
+            Some(&real_topic),
+            Some(&group),
+            false,
+            true,
+        ) {
+            return error_response(cmd, err);
+        }
+    }
 
     let req = SendMsgBackRequest {
         commit_log_offset,

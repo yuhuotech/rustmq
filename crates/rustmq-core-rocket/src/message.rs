@@ -104,6 +104,18 @@ impl MessageExt {
             )));
         }
 
+        for (k, v) in &self.properties {
+            if k.is_empty()
+                || k.contains(NAME_VALUE_SEPARATOR)
+                || k.contains(PROPERTY_SEPARATOR)
+                || v.contains(NAME_VALUE_SEPARATOR)
+                || v.contains(PROPERTY_SEPARATOR)
+            {
+                return Err(RustMqError::Protocol(
+                    "RocketMQ message property key/value must not be empty or contain delimiter bytes (0x01/0x02)".into(),
+                ));
+            }
+        }
         let props_str = encode_properties(&self.properties);
         let props_bytes = props_str.as_bytes();
         if props_bytes.len() > i16::MAX as usize {
@@ -317,6 +329,23 @@ impl MessageExt {
         }
         Ok(out)
     }
+}
+
+/// Validates that message properties contain no empty keys or wire separator bytes (`0x01`/`0x02`).
+pub fn validate_properties(props: &BTreeMap<String, String>) -> crate::types::BrokerResult<()> {
+    for (k, v) in props {
+        if k.is_empty()
+            || k.contains(NAME_VALUE_SEPARATOR)
+            || k.contains(PROPERTY_SEPARATOR)
+            || v.contains(NAME_VALUE_SEPARATOR)
+            || v.contains(PROPERTY_SEPARATOR)
+        {
+            return Err(crate::types::BrokerError::InvalidArgument(
+                "message property key/value must not be empty or contain wire delimiter bytes (0x01/0x02)".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Encodes RocketMQ properties map to `key\x01value\x02` wire format.

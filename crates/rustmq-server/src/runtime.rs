@@ -405,14 +405,18 @@ impl RustMqServer {
                 let grpc_tls_pem = if rocket_tls {
                     let cert = fs::read(cfg.tls.cert_path.as_ref().expect("validated cert_path"))?;
                     let key = fs::read(cfg.tls.key_path.as_ref().expect("validated key_path"))?;
-                    Some((cert, key))
+                    let client_ca = match cfg.tls.client_ca_path.as_ref() {
+                        Some(p) => Some(fs::read(p)?),
+                        None => None,
+                    };
+                    Some((cert, key, client_ca))
                 } else {
                     None
                 };
                 server_tasks.push(tokio::spawn(async move {
                     let res = match grpc_tls_pem {
-                        Some((cert, key)) => {
-                            start_grpc_proxy_tls(listener, cert, key, b, rx).await
+                        Some((cert, key, client_ca)) => {
+                            start_grpc_proxy_tls(listener, cert, key, client_ca, b, rx).await
                         }
                         None => start_grpc_proxy(listener, b, rx).await,
                     };

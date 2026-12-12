@@ -174,7 +174,37 @@ async fn handle_namesrv_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 's
     }
 }
 
+fn authorize_namesrv_command(
+    broker: &RocketMqBroker,
+    cmd: &RemotingCommand,
+) -> Option<RemotingCommand> {
+    if !broker.acl_enabled() {
+        return None;
+    }
+    let res = match cmd.code {
+        request_code::PUT_KV_CONFIG
+        | request_code::DELETE_KV_CONFIG
+        | request_code::REGISTER_BROKER
+        | request_code::UNREGISTER_BROKER
+        | request_code::WIPE_WRITE_PERM_OF_BROKER
+        | request_code::DELETE_TOPIC_IN_NAMESRV => {
+            broker.authorize_acl_admin(&cmd.ext_fields, &cmd.body)
+        }
+        _ => broker.verify_acl(&cmd.ext_fields, &cmd.body),
+    };
+    res.err().map(|err| {
+        RemotingCommand::create_response(
+            cmd,
+            response_code::NO_PERMISSION,
+            Some(err.to_string()),
+        )
+    })
+}
+
 fn dispatch_namesrv_command(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+    if let Some(resp) = authorize_namesrv_command(broker, cmd) {
+        return resp;
+    }
     match cmd.code {
         request_code::PUT_KV_CONFIG => handle_put_kv(broker, cmd),
         request_code::GET_KV_CONFIG => handle_get_kv(broker, cmd),

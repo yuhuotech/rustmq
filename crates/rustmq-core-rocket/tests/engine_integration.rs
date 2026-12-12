@@ -1156,3 +1156,147 @@ async fn sync_replication_hook_and_apply_replicated_command_converges_follower()
     storage_leader.shutdown().await.unwrap();
     storage_follower.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn topic_dot_group_slash_property_delimiters_and_pop_tx_ownership_enforced() {
+    let dir = tempdir().unwrap();
+    let cfg = make_test_config(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    // 1) Topic "." and group containing "/" must be rejected.
+    assert!(
+        broker.upsert_topic(TopicConfig::new(".", 1, 1)).is_err(),
+        "topic '.' must be rejected"
+    );
+    assert!(
+        broker.ensure_subscription_group("bad/group").is_err(),
+        "group containing '/' must be rejected"
+    );
+
+    // 2) Message properties containing wire delimiters (\x01 or \x02) must be rejected.
+    let mut bad_props = BTreeMap::new();
+    bad_props.insert("k".into(), "v\x02TRAN_MSG\x01true".into());
+    assert!(
+        broker
+            .put_message(PutMessageRequest {
+                producer_group: "pg".into(),
+                topic: "prop-topic".into(),
+                default_topic: None,
+                default_topic_queue_nums: None,
+                queue_id: Some(0),
+                sys_flag: 0,
+                flag: 0,
+                born_timestamp: now_millis() as i64,
+                born_host: born_addr(),
+                reconsume_times: 0,
+                body: Bytes::from_static(b"bad"),
+                properties: bad_props,
+            })
+            .await
+            .is_err(),
+        "properties with wire separator bytes must be rejected"
+    );
+
+    // 3) Pop ack / change_invisible_duration / forward_to_dlq must reject empty or mismatched group/topic.
+    broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg".into(),
+            topic: "own-topic".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"msg"),
+            properties: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    let pop = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-owner".into(),
+            topic: "own-topic".into(),
+            queue_id: 0,
+            max_msg_nums: 1,
+            invisible_time_ms: 10_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: false,
+        })
+        .await
+        .unwrap();
+    let rh = pop.items[0].receipt_handle.clone();
+    assert!(
+        broker.ack_message("", "", &rh).is_err(),
+        "ack_message with empty group/topic must fail"
+    );
+    assert!(
+        broker.change_invisible_duration("", "", &rh, 5_000).is_err(),
+        "change_invisible_duration with empty group/topic must fail"
+    );
+    assert!(
+        broker.forward_to_dlq("cg-attacker", "own-topic", &rh).await.is_err(),
+        "forward_to_dlq with mismatched group must fail"
+    );
+    assert!(
+        broker.forward_to_dlq("", "", &rh).await.is_err(),
+        "forward_to_dlq with empty group/topic must fail"
+    );
+    // Legitimate owner can still ack!
+    broker.ack_message("cg-owner", "own-topic", &rh).unwrap();
+
+    // 4) end_transaction with wrong producer_group must fail and preserve the half tx.
+    let half = broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-real".into(),
+            topic: "tx-own-topic".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: SYS_FLAG_TRANSACTION_PREPARED_TYPE,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"secret-tx"),
+            properties: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        broker
+            .end_transaction(EndTransactionRequest {
+                producer_group: "pg-attacker".into(),
+                tran_state_table_offset: half.queue_offset,
+                commit_log_offset: half.commit_log_offset,
+                commit_or_rollback: TransactionCommitState::Rollback,
+                from_transaction_check: false,
+                msg_id: Some(half.msg_id.clone()),
+                transaction_id: half.transaction_id.clone(),
+            })
+            .await
+            .is_err(),
+        "end_transaction with mismatched producer_group must fail"
+    );
+    // Legitimate owner can still commit!
+    broker
+        .end_transaction(EndTransactionRequest {
+            producer_group: "pg-real".into(),
+            tran_state_table_offset: half.queue_offset,
+            commit_log_offset: half.commit_log_offset,
+            commit_or_rollback: TransactionCommitState::Commit,
+            from_transaction_check: false,
+            msg_id: Some(half.msg_id),
+            transaction_id: half.transaction_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(broker.get_max_offset("tx-own-topic", 0), 1);
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
