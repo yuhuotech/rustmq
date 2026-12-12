@@ -409,6 +409,8 @@ async fn acl_and_backpressure_and_pop_revive_and_tx_rollback() {
             from_transaction_check: false,
             msg_id: Some(half.msg_id),
             transaction_id: half.transaction_id,
+            expected_topic: None,
+            enforce_producer_group: true,
         })
         .await
         .unwrap();
@@ -1277,10 +1279,48 @@ async fn topic_dot_group_slash_property_delimiters_and_pop_tx_ownership_enforced
                 from_transaction_check: false,
                 msg_id: Some(half.msg_id.clone()),
                 transaction_id: half.transaction_id.clone(),
+                expected_topic: None,
+                enforce_producer_group: true,
             })
             .await
             .is_err(),
         "end_transaction with mismatched producer_group must fail"
+    );
+    // Empty producer_group with enforce_producer_group=true must also fail!
+    assert!(
+        broker
+            .end_transaction(EndTransactionRequest {
+                producer_group: String::new(),
+                tran_state_table_offset: half.queue_offset,
+                commit_log_offset: half.commit_log_offset,
+                commit_or_rollback: TransactionCommitState::Rollback,
+                from_transaction_check: false,
+                msg_id: Some(half.msg_id.clone()),
+                transaction_id: half.transaction_id.clone(),
+                expected_topic: None,
+                enforce_producer_group: true,
+            })
+            .await
+            .is_err(),
+        "end_transaction with empty producer_group must fail when enforce_producer_group=true"
+    );
+    // Mismatched expected_topic must fail even when enforce_producer_group=false (gRPC topic spoofing)!
+    assert!(
+        broker
+            .end_transaction(EndTransactionRequest {
+                producer_group: "different-grpc-client-id".into(),
+                tran_state_table_offset: half.queue_offset,
+                commit_log_offset: half.commit_log_offset,
+                commit_or_rollback: TransactionCommitState::Commit,
+                from_transaction_check: true,
+                msg_id: Some(half.msg_id.clone()),
+                transaction_id: half.transaction_id.clone(),
+                expected_topic: Some("public-spoof-topic".into()),
+                enforce_producer_group: false,
+            })
+            .await
+            .is_err(),
+        "end_transaction with mismatched expected_topic must fail"
     );
     // Legitimate owner can still commit!
     broker
@@ -1292,6 +1332,8 @@ async fn topic_dot_group_slash_property_delimiters_and_pop_tx_ownership_enforced
             from_transaction_check: false,
             msg_id: Some(half.msg_id),
             transaction_id: half.transaction_id,
+            expected_topic: Some("tx-own-topic".into()),
+            enforce_producer_group: true,
         })
         .await
         .unwrap();
@@ -1364,6 +1406,8 @@ async fn rocket_core_tx_id_lookup_multi_topic_pop_retry_client_registry_reset_an
             from_transaction_check: false,
             msg_id: Some(half2.msg_id.clone()),
             transaction_id: half2.transaction_id.clone(),
+            expected_topic: Some("tx-topic-2".into()),
+            enforce_producer_group: true,
         })
         .await
         .unwrap();
@@ -1568,7 +1612,8 @@ async fn rocket_core_tx_id_lookup_multi_topic_pop_retry_client_registry_reset_an
         "unregistering only producer group must NOT release consumer MQ locks"
     );
 
-    // 5) delete_topic removes consumequeue directory, and autoCreateSubscriptionGroup=false blocks unknown Pop group.
+    // 5) delete_topic removes consumequeue directory AND clears stale offsets/pop_offsets/checkpoints
+    //    so recreating the topic delivers offset 0 cleanly instead of skipping the first N messages.
     let cq_dir = cfg.rocketmq_data_dir().join("consumequeue").join("reset-pop");
     assert!(cq_dir.exists());
     broker.delete_topic("reset-pop").unwrap();
@@ -1576,6 +1621,47 @@ async fn rocket_core_tx_id_lookup_multi_topic_pop_retry_client_registry_reset_an
         !cq_dir.exists(),
         "delete_topic must remove on-disk ConsumeQueue directory"
     );
+    assert_eq!(
+        broker.query_consumer_offset("cg-reset", "reset-pop", 0),
+        None,
+        "delete_topic must clear topic consumer offsets"
+    );
+    broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-reset".into(),
+            topic: "reset-pop".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"recreated-msg-0"),
+            properties: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    let p_recreated = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-reset".into(),
+            topic: "reset-pop".into(),
+            queue_id: 0,
+            max_msg_nums: 4,
+            invisible_time_ms: 5_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        p_recreated.items.len(),
+        1,
+        "recreated topic must deliver message at offset 0 rather than skipping via stale pop_offset"
+    );
+    assert_eq!(p_recreated.items[0].message.body.as_ref(), b"recreated-msg-0");
 
     broker.update_broker_config(BTreeMap::from([(
         "autoCreateSubscriptionGroup".into(),

@@ -328,6 +328,12 @@ pub struct EndTransactionRequest {
     pub from_transaction_check: bool,
     pub msg_id: Option<String>,
     pub transaction_id: Option<String>,
+    /// When set (e.g., RocketMQ 5.x gRPC), verify the target half-tx belongs to this topic.
+    pub expected_topic: Option<String>,
+    /// Require non-empty matching `producer_group` (true for Remoting 4.x; false for gRPC 5.x
+    /// where ephemeral client IDs change across producer restarts/replicas and ownership is
+    /// verified via `expected_topic` + PUB ACL).
+    pub enforce_producer_group: bool,
 }
 
 /// Event emitted to live producer connections (Remoting `CHECK_TRANSACTION_STATE` or gRPC Telemetry).

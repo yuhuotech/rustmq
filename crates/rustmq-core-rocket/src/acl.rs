@@ -69,16 +69,20 @@ impl AclCredential {
                     self.access_key
                 )));
             }
-            let perm = self
-                .topic_perms
-                .get(t)
-                .map(String::as_str)
-                .or_else(|| {
-                    t.strip_prefix(RETRY_GROUP_TOPIC_PREFIX)
-                        .or_else(|| t.strip_prefix(DLQ_GROUP_TOPIC_PREFIX))
-                        .and_then(|g| self.group_perms.get(g).map(String::as_str))
-                })
-                .unwrap_or(&self.default_topic_perm);
+            let perm = if let Some(explicit) = self.topic_perms.get(t).map(String::as_str) {
+                explicit
+            } else if let Some(g) = t
+                .strip_prefix(RETRY_GROUP_TOPIC_PREFIX)
+                .or_else(|| t.strip_prefix(DLQ_GROUP_TOPIC_PREFIX))
+                .filter(|g| !g.is_empty())
+            {
+                self.group_perms
+                    .get(g)
+                    .map(String::as_str)
+                    .unwrap_or(&self.default_group_perm)
+            } else {
+                &self.default_topic_perm
+            };
             if !perm_allows(perm, need_pub, need_sub) {
                 return Err(BrokerError::NoPermission(format!(
                     "ACL access_key '{}' has no permission (perm='{}', need_pub={need_pub}, need_sub={need_sub}) on topic '{t}'",
@@ -210,7 +214,10 @@ pub fn parse_grpc_v2_authorization(header: &str) -> Option<(String, String)> {
     for part in rest.split(',') {
         let part = part.trim();
         if let Some(v) = part.strip_prefix("Credential=") {
-            credential = Some(v.trim().to_string());
+            // Official RocketMQ 5.x Go/C++ SDKs emit `Credential=<ak>/<region>/Rocketmq`,
+            // while Java SDK emits `Credential=<ak>`. Extract the first '/'-delimited segment.
+            let ak_part = v.trim().split('/').next().unwrap_or("").trim();
+            credential = Some(ak_part.to_string());
         } else if let Some(v) = part.strip_prefix("Signature=") {
             signature = Some(v.trim().to_string());
         }
@@ -318,6 +325,50 @@ mod tests {
         assert!(
             cred.check_permissions(None, Some(""), false, true).is_err(),
             "empty group must fail closed"
+        );
+
+        // %RETRY% / %DLQ% topics fall back to default_group_perm (not default_topic_perm).
+        let push_cred = AclCredential {
+            access_key: "push-ak".into(),
+            secret_key: "push-sk".into(),
+            admin: false,
+            default_topic_perm: "DENY".into(),
+            default_group_perm: "SUB".into(),
+            topic_perms: BTreeMap::from([("orders".into(), "SUB".into())]),
+            group_perms: BTreeMap::new(),
+        };
+        assert!(
+            push_cred
+                .check_permissions(Some("%RETRY%cg-orders"), None, false, true)
+                .is_ok(),
+            "%RETRY% topic must fall back to default_group_perm='SUB'"
+        );
+        let reverse_cred = AclCredential {
+            access_key: "rev-ak".into(),
+            secret_key: "rev-sk".into(),
+            admin: false,
+            default_topic_perm: "PUB|SUB".into(),
+            default_group_perm: "DENY".into(),
+            topic_perms: BTreeMap::new(),
+            group_perms: BTreeMap::new(),
+        };
+        assert!(
+            reverse_cred
+                .check_permissions(Some("%DLQ%victim"), None, false, true)
+                .is_err(),
+            "%DLQ% topic must fall back to default_group_perm='DENY', not default_topic_perm"
+        );
+
+        // Official Go/C++ gRPC Credential=<ak>/<region>/Rocketmq parses the bare access key.
+        let go_hdr = "MQv2-HMAC-SHA1 Credential=my-ak//Rocketmq, SignedHeaders=x-mq-date-time, Signature=deadbeef";
+        assert_eq!(
+            super::parse_grpc_v2_authorization(go_hdr),
+            Some(("my-ak".into(), "deadbeef".into()))
+        );
+        let cpp_hdr = "MQv2-HMAC-SHA1 Credential=cpp-ak/cn-hangzhou/Rocketmq, SignedHeaders=x-mq-date-time, Signature=cafebabe";
+        assert_eq!(
+            super::parse_grpc_v2_authorization(cpp_hdr),
+            Some(("cpp-ak".into(), "cafebabe".into()))
         );
     }
 }

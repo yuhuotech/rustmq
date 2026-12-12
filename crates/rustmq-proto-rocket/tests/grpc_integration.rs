@@ -1323,3 +1323,161 @@ async fn grpc_committed_tx_reports_transaction_type_and_remoting_rejects_code_ov
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn grpc_tx_cross_replica_recovery_topic_spoof_rejection_and_go_credential_acl() {
+    use std::collections::BTreeMap;
+
+    use rustmq_core_rocket::AclCredential;
+    use rustmq_core_rocket::acl::compute_grpc_v2_authorization;
+    use tonic::metadata::MetadataValue;
+
+    fn signed_go_req<T>(body: T, ak: &str, sk: &str, client_id: &str) -> tonic::Request<T> {
+        let dt = "20260101T000000Z";
+        // Construct Go SDK style `Credential=<ak>//Rocketmq` header!
+        let java_hdr = compute_grpc_v2_authorization(ak, sk, dt);
+        let go_hdr = java_hdr.replacen(
+            &format!("Credential={ak},"),
+            &format!("Credential={ak}//Rocketmq,"),
+            1,
+        );
+        let mut req = tonic::Request::new(body);
+        req.metadata_mut()
+            .insert("x-mq-client-id", MetadataValue::try_from(client_id).unwrap());
+        req.metadata_mut()
+            .insert("x-mq-date-time", MetadataValue::try_from(dt).unwrap());
+        req.metadata_mut()
+            .insert("authorization", MetadataValue::try_from(go_hdr.as_str()).unwrap());
+        req
+    }
+
+    let dir = tempdir().unwrap();
+    let mut cfg = make_cfg(dir.path());
+    cfg.rocketmq.acl_enabled = true;
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    // Alice can PUB on secret-topic; Mallory can ONLY PUB on public-topic.
+    broker
+        .upsert_acl_account(AclCredential {
+            access_key: "alice-ak".into(),
+            secret_key: "alice-sk".into(),
+            admin: false,
+            default_topic_perm: "DENY".into(),
+            default_group_perm: "DENY".into(),
+            topic_perms: BTreeMap::from([("secret-topic".into(), "PUB|SUB".into())]),
+            group_perms: BTreeMap::from([("alice-cg".into(), "SUB".into())]),
+        })
+        .unwrap();
+    broker
+        .upsert_acl_account(AclCredential {
+            access_key: "mallory-ak".into(),
+            secret_key: "mallory-sk".into(),
+            admin: false,
+            default_topic_perm: "DENY".into(),
+            default_group_perm: "DENY".into(),
+            topic_perms: BTreeMap::from([("public-topic".into(), "PUB".into())]),
+            group_perms: BTreeMap::new(),
+        })
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let b_ref = Arc::clone(&broker);
+    let server_task = tokio::spawn(async move {
+        start_grpc_proxy(listener, b_ref, shutdown_rx)
+            .await
+            .unwrap();
+    });
+
+    let mut client = MessagingServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    // 1) Alice sends half-tx on secret-topic using Go SDK Credential=<ak>//Rocketmq & client_id "alice-pod-1".
+    let secret_topic = Resource {
+        resource_namespace: String::new(),
+        name: "secret-topic".into(),
+    };
+    let send = client
+        .send_message(signed_go_req(
+            SendMessageRequest {
+                messages: vec![Message {
+                    topic: Some(secret_topic.clone()),
+                    user_properties: HashMap::new(),
+                    system_properties: Some(SystemProperties {
+                        message_type: MessageType::Transaction as i32,
+                        ..Default::default()
+                    }),
+                    body: b"alice-half-tx".to_vec(),
+                }],
+            },
+            "alice-ak",
+            "alice-sk",
+            "alice-pod-1",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(send.status.unwrap().code, Code::Ok as i32);
+    let entry = &send.entries[0];
+
+    // 2) Mallory tries topic-spoofing EndTransaction (passes topic="public-topic" to satisfy ACL
+    //    while passing Alice's transaction_id) -> MUST be rejected with Code::Forbidden!
+    let spoof = client
+        .end_transaction(signed_go_req(
+            EndTransactionRequest {
+                topic: Some(Resource {
+                    resource_namespace: String::new(),
+                    name: "public-topic".into(),
+                }),
+                message_id: entry.message_id.clone(),
+                transaction_id: entry.transaction_id.clone(),
+                resolution: TransactionResolution::Commit as i32,
+                source: TransactionSource::SourceClient as i32,
+                trace_context: String::new(),
+            },
+            "mallory-ak",
+            "mallory-sk",
+            "mallory-pod",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        spoof.status.unwrap().code,
+        Code::Forbidden as i32,
+        "topic-spoofing gRPC EndTransaction must be rejected with Forbidden"
+    );
+
+    // 3) Alice's restarted replica ("alice-pod-2" — different ephemeral client_id!) commits the orphaned tx -> MUST succeed!
+    let recover = client
+        .end_transaction(signed_go_req(
+            EndTransactionRequest {
+                topic: Some(secret_topic.clone()),
+                message_id: entry.message_id.clone(),
+                transaction_id: entry.transaction_id.clone(),
+                resolution: TransactionResolution::Commit as i32,
+                source: TransactionSource::SourceServerCheck as i32,
+                trace_context: String::new(),
+            },
+            "alice-ak",
+            "alice-sk",
+            "alice-pod-2",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        recover.status.unwrap().code,
+        Code::Ok as i32,
+        "restarted 5.x producer replica with different client_id must be allowed to commit its topic's tx"
+    );
+    assert_eq!(broker.get_max_offset("secret-topic", 0), 1);
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

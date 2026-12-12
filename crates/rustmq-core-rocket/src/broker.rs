@@ -187,6 +187,22 @@ impl PopCheckpointStore {
         expired
     }
 
+    fn remove_for_topic(&self, topic: &str) -> Vec<String> {
+        let mut inner = self.inner.lock();
+        let handles: Vec<String> = inner
+            .by_handle
+            .iter()
+            .filter(|(_, ck)| ck.topic == topic || ck.source_topic == topic)
+            .map(|(h, _)| h.clone())
+            .collect();
+        for h in &handles {
+            if let Some(ck) = inner.by_handle.remove(h) {
+                Self::remove_indices(&mut inner, &ck);
+            }
+        }
+        handles
+    }
+
     fn remove_indices(inner: &mut PopCheckpointInner, ck: &PopCheckPoint) {
         inner
             .by_expire
@@ -956,6 +972,64 @@ impl RocketMqBroker {
         let topic_cq_dir = self.consume_queue_dir.join(topic);
         if topic_cq_dir.exists() {
             let _ = fs::remove_dir_all(&topic_cq_dir);
+        }
+
+        // Clear topic-scoped consumer offsets, pop cursors, in-flight pop checkpoints, and FIFO locks
+        // so recreating the topic starts cleanly at CQ offset 0 without skipping messages or deadlocking.
+        let mut meta_deletes: Vec<KvBatchOp> = Vec::new();
+        let mut offset_deletes: Vec<KvBatchOp> = Vec::new();
+
+        let off_keys: Vec<(String, String, i32)> = self
+            .offsets
+            .iter()
+            .filter(|e| e.key().1 == topic)
+            .map(|e| e.key().clone())
+            .collect();
+        for (g, t, q) in off_keys {
+            self.offsets.remove(&(g.clone(), t.clone(), q));
+            offset_deletes.push(KvBatchOp::Delete {
+                namespace: KvNamespace::RocketMqOffsets,
+                key: format!("{KV_PREFIX_OFFSET}{g}/{t}/{q}").into_bytes(),
+            });
+        }
+
+        let retry_suffix = format!("#{topic}");
+        let pop_off_keys: Vec<(String, String, i32)> = self
+            .pop_offsets
+            .iter()
+            .filter(|e| e.key().1 == topic || e.key().1.ends_with(&retry_suffix))
+            .map(|e| e.key().clone())
+            .collect();
+        for (g, t, q) in pop_off_keys {
+            self.pop_offsets.remove(&(g.clone(), t.clone(), q));
+            meta_deletes.push(KvBatchOp::Delete {
+                namespace: KvNamespace::RocketMqMeta,
+                key: format!("{KV_PREFIX_POP_OFFSET}{g}/{t}/{q}").into_bytes(),
+            });
+        }
+
+        for handle in self.pop_checkpoints.remove_for_topic(topic) {
+            meta_deletes.push(KvBatchOp::Delete {
+                namespace: KvNamespace::RocketMqMeta,
+                key: format!("{KV_PREFIX_POP_CK}{handle}").into_bytes(),
+            });
+        }
+
+        let fifo_keys: Vec<(String, String, String)> = self
+            .pop_fifo_locks
+            .iter()
+            .filter(|e| e.key().1 == topic)
+            .map(|e| e.key().clone())
+            .collect();
+        for k in fifo_keys {
+            self.pop_fifo_locks.remove(&k);
+        }
+
+        if !offset_deletes.is_empty() {
+            self.meta_kv.write_batch(&offset_deletes)?;
+        }
+        if !meta_deletes.is_empty() {
+            self.meta_kv.write_batch(&meta_deletes)?;
         }
 
         if emit_hook {
@@ -2457,41 +2531,68 @@ impl RocketMqBroker {
         }
     }
 
+    fn find_half_tx_offset(
+        &self,
+        commit_log_offset: i64,
+        tran_state_table_offset: i64,
+        transaction_id: Option<&str>,
+        msg_id: Option<&str>,
+    ) -> Option<i64> {
+        let has_tx_id = transaction_id.is_some_and(|s| !s.is_empty());
+        let has_msg_id = msg_id.is_some_and(|s| !s.is_empty());
+
+        if has_tx_id || has_msg_id {
+            self.half_txs.iter().find_map(|e| {
+                let v = e.value();
+                let by_tx =
+                    transaction_id.is_some_and(|tid| !tid.is_empty() && v.transaction_id == tid);
+                let by_msg = msg_id
+                    .is_some_and(|mid| !mid.is_empty() && (v.msg_id == mid || v.offset_msg_id == mid));
+                (by_tx || by_msg).then_some(v.commit_log_offset)
+            })
+        } else if commit_log_offset >= 0 && self.half_txs.contains_key(&commit_log_offset) {
+            Some(commit_log_offset)
+        } else if tran_state_table_offset >= 0 {
+            self.half_txs.iter().find_map(|e| {
+                let v = e.value();
+                (v.tran_state_table_offset == tran_state_table_offset)
+                    .then_some(v.commit_log_offset)
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Resolves the target `real_topic` of a pending half-transaction for ACL authorization
+    /// before executing `end_transaction`.
+    pub fn resolve_half_tx_topic(
+        &self,
+        commit_log_offset: i64,
+        tran_state_table_offset: i64,
+        transaction_id: Option<&str>,
+        msg_id: Option<&str>,
+    ) -> Option<String> {
+        let offset = self.find_half_tx_offset(
+            commit_log_offset,
+            tran_state_table_offset,
+            transaction_id,
+            msg_id,
+        )?;
+        self.half_txs.get(&offset).map(|e| e.real_topic.clone())
+    }
+
     /// Resolves a prepared (Half) transaction message (`COMMIT`, `ROLLBACK`, or `UNKNOWN`).
     pub async fn end_transaction(&self, req: EndTransactionRequest) -> BrokerResult<()> {
         if req.commit_or_rollback == TransactionCommitState::Unknown {
             return Ok(());
         }
 
-        // Prioritize explicit transaction_id / msg_id lookup before commit_log_offset so a
-        // missing/zero commit_log_offset cannot accidentally resolve an unrelated half tx at offset 0.
-        let has_tx_id = req.transaction_id.as_deref().is_some_and(|s| !s.is_empty());
-        let has_msg_id = req.msg_id.as_deref().is_some_and(|s| !s.is_empty());
-
-        let target_offset = if has_tx_id || has_msg_id {
-            self.half_txs.iter().find_map(|e| {
-                let v = e.value();
-                let by_tx = req
-                    .transaction_id
-                    .as_deref()
-                    .is_some_and(|tid| !tid.is_empty() && v.transaction_id == tid);
-                let by_msg = req
-                    .msg_id
-                    .as_deref()
-                    .is_some_and(|mid| !mid.is_empty() && (v.msg_id == mid || v.offset_msg_id == mid));
-                (by_tx || by_msg).then_some(v.commit_log_offset)
-            })
-        } else if req.commit_log_offset >= 0 && self.half_txs.contains_key(&req.commit_log_offset) {
-            Some(req.commit_log_offset)
-        } else if req.tran_state_table_offset >= 0 {
-            self.half_txs.iter().find_map(|e| {
-                let v = e.value();
-                (v.tran_state_table_offset == req.tran_state_table_offset)
-                    .then_some(v.commit_log_offset)
-            })
-        } else {
-            None
-        };
+        let target_offset = self.find_half_tx_offset(
+            req.commit_log_offset,
+            req.tran_state_table_offset,
+            req.transaction_id.as_deref(),
+            req.msg_id.as_deref(),
+        );
 
         let Some(offset) = target_offset else {
             return Err(BrokerError::QueryNotFound(format!(
@@ -2500,15 +2601,25 @@ impl RocketMqBroker {
             )));
         };
 
-        if let Some(existing) = self.half_txs.get(&offset)
-            && !req.producer_group.is_empty()
-            && !existing.producer_group.is_empty()
-            && existing.producer_group != req.producer_group
-        {
-            return Err(BrokerError::NoPermission(format!(
-                "transaction producer group mismatch: expected '{}', got '{}'",
-                existing.producer_group, req.producer_group
-            )));
+        if let Some(existing) = self.half_txs.get(&offset) {
+            if let Some(ref expected) = req.expected_topic
+                && existing.real_topic != *expected
+            {
+                return Err(BrokerError::NoPermission(format!(
+                    "transaction topic mismatch: expected '{}', got '{}'",
+                    existing.real_topic, expected
+                )));
+            }
+            if req.enforce_producer_group
+                && !existing.producer_group.is_empty()
+                && (req.producer_group.is_empty()
+                    || existing.producer_group != req.producer_group)
+            {
+                return Err(BrokerError::NoPermission(format!(
+                    "transaction producer group mismatch: expected '{}', got '{}'",
+                    existing.producer_group, req.producer_group
+                )));
+            }
         }
 
         let Some((_, entry)) = self.half_txs.remove(&offset) else {

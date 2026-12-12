@@ -489,8 +489,16 @@ impl MessagingService for RocketMqGrpcService {
                 .filter(|&ms| ms > 0)
                 .unwrap_or_else(|| now_millis() as i64);
 
+            let producer_group = if self.broker.acl_enabled() {
+                Self::extract_grpc_acl_creds(&metadata)
+                    .map(|(ak, _, _)| format!("__grpc__{ak}__{client_id}"))
+                    .unwrap_or_else(|_| client_id.clone())
+            } else {
+                client_id.clone()
+            };
+
             let put_req = PutMessageRequest {
-                producer_group: client_id.clone(),
+                producer_group,
                 topic,
                 default_topic: Some(rustmq_core_rocket::constants::AUTO_CREATE_TOPIC_KEY_TOPIC.to_string()),
                 default_topic_queue_nums: None,
@@ -861,6 +869,8 @@ impl MessagingService for RocketMqGrpcService {
             from_transaction_check: req.source == proto::TransactionSource::SourceServerCheck as i32,
             msg_id: (!req.message_id.is_empty()).then_some(req.message_id),
             transaction_id: (!req.transaction_id.is_empty()).then_some(req.transaction_id),
+            expected_topic: Some(topic),
+            enforce_producer_group: false,
         };
 
         let st = match self.broker.end_transaction(core_req).await {
@@ -933,10 +943,24 @@ impl MessagingService for RocketMqGrpcService {
         &self,
         request: Request<Streaming<TelemetryCommand>>,
     ) -> std::result::Result<Response<Self::TelemetryStream>, TonicStatus> {
-        if let Err(st) = self.authorize_grpc(request.metadata(), None, None, false, false) {
-            return Err(TonicStatus::unauthenticated(st.message));
-        }
+        let acl_creds = if self.broker.acl_enabled() {
+            let (ak, dt, sig) = Self::extract_grpc_acl_creds(request.metadata())
+                .map_err(|e| TonicStatus::unauthenticated(e.to_string()))?;
+            if let Err(e) = self
+                .broker
+                .authorize_grpc_acl(&ak, &dt, &sig, None, None, false, false)
+            {
+                return Err(TonicStatus::unauthenticated(e.to_string()));
+            }
+            Some((ak, dt, sig))
+        } else {
+            None
+        };
         let client_id = extract_client_id(&request);
+        let tx_client_key = match &acl_creds {
+            Some((ak, _, _)) => format!("__grpc__{ak}__{client_id}"),
+            None => client_id.clone(),
+        };
         let mut inbound = request.into_inner();
         let (outbound_tx, outbound_rx) = mpsc::channel(64);
         let broker = Arc::clone(&self.broker);
@@ -946,10 +970,12 @@ impl MessagingService for RocketMqGrpcService {
             let mut registered_tx_listeners: Vec<(String, u64, tokio::task::JoinHandle<()>)> =
                 Vec::new();
 
-            // Register listener for client_id immediately so producer tx checks push over this stream.
+            // Register listener scoped to (access_key, client_id) so one tenant cannot hijack
+            // another tenant's producer tx checks via arbitrary x-mq-client-id headers.
             register_grpc_tx_forwarder(
                 &broker,
-                &client_id,
+                &tx_client_key,
+                acl_creds.clone(),
                 &outbound_tx,
                 &mut registered_tx_listeners,
             );
@@ -968,12 +994,29 @@ impl MessagingService for RocketMqGrpcService {
                                 if !topic.name.is_empty() {
                                     let q_topic = broker
                                         .qualify_resource(&topic.resource_namespace, &topic.name);
-                                    register_grpc_tx_forwarder(
-                                        &broker,
-                                        &q_topic,
-                                        &outbound_tx,
-                                        &mut registered_tx_listeners,
-                                    );
+                                    let allowed = match &acl_creds {
+                                        Some((ak, dt, sig)) => broker
+                                            .authorize_grpc_acl(
+                                                ak,
+                                                dt,
+                                                sig,
+                                                Some(&q_topic),
+                                                None,
+                                                true,
+                                                false,
+                                            )
+                                            .is_ok(),
+                                        None => true,
+                                    };
+                                    if allowed {
+                                        register_grpc_tx_forwarder(
+                                            &broker,
+                                            &q_topic,
+                                            acl_creds.clone(),
+                                            &outbound_tx,
+                                            &mut registered_tx_listeners,
+                                        );
+                                    }
                                 }
                             }
                         } else if let Some(settings::PubSub::Subscription(ref mut sub_cfg)) =
@@ -985,7 +1028,23 @@ impl MessagingService for RocketMqGrpcService {
                             {
                                 let q_group =
                                     broker.qualify_resource(&grp.resource_namespace, &grp.name);
-                                fifo_groups.insert(q_group, fifo);
+                                let allowed = match &acl_creds {
+                                    Some((ak, dt, sig)) => broker
+                                        .authorize_grpc_acl(
+                                            ak,
+                                            dt,
+                                            sig,
+                                            None,
+                                            Some(&q_group),
+                                            false,
+                                            true,
+                                        )
+                                        .is_ok(),
+                                    None => true,
+                                };
+                                if allowed {
+                                    fifo_groups.insert(q_group, fifo);
+                                }
                             }
                             if sub_cfg.receive_batch_size.is_none() {
                                 sub_cfg.receive_batch_size = Some(32);
@@ -1053,6 +1112,7 @@ impl MessagingService for RocketMqGrpcService {
 fn register_grpc_tx_forwarder(
     broker: &Arc<RocketMqBroker>,
     key: &str,
+    acl_creds: Option<(String, String, String)>,
     outbound_tx: &mpsc::Sender<std::result::Result<TelemetryCommand, TonicStatus>>,
     registered: &mut Vec<(String, u64, tokio::task::JoinHandle<()>)>,
 ) {
@@ -1061,9 +1121,17 @@ fn register_grpc_tx_forwarder(
     }
     let (id, mut rx) = broker.register_tx_check_listener(key);
     let tx = outbound_tx.clone();
+    let broker_ref = Arc::clone(broker);
     let ns_isolated = broker.namespace_isolation();
     let handle = tokio::spawn(async move {
         while let Some(ev) = rx.recv().await {
+            if let Some((ref ak, ref dt, ref sig)) = acl_creds
+                && broker_ref
+                    .authorize_grpc_acl(ak, dt, sig, Some(&ev.message.topic), None, true, false)
+                    .is_err()
+            {
+                continue;
+            }
             let proto_msg = message_ext_to_proto(&ev.message, None, None, ns_isolated);
             let cmd = TelemetryCommand {
                 status: Some(ok_status()),

@@ -1176,6 +1176,23 @@ async fn handle_end_transaction(
     let msg_id = ext.get("msgId").cloned();
     let transaction_id = ext.get("transactionId").cloned();
 
+    // Enforce PUB ACL on the resolved target topic of the half-transaction.
+    if let Some(real_topic) = broker.resolve_half_tx_topic(
+        commit_log_offset,
+        tran_state_table_offset,
+        transaction_id.as_deref(),
+        msg_id.as_deref(),
+    ) && let Err(e) = broker.authorize_acl(
+        &cmd.ext_fields,
+        &cmd.body,
+        Some(&real_topic),
+        None,
+        true,
+        false,
+    ) {
+        return error_response(cmd, e);
+    }
+
     let req = EndTransactionRequest {
         producer_group,
         tran_state_table_offset,
@@ -1184,6 +1201,8 @@ async fn handle_end_transaction(
         from_transaction_check,
         msg_id,
         transaction_id,
+        expected_topic: None,
+        enforce_producer_group: true,
     };
 
     match broker.end_transaction(req).await {
