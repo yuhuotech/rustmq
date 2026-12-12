@@ -62,6 +62,7 @@ pub mod reason_v5 {
     pub const PACKET_IDENTIFIER_IN_USE: u8 = 0x91;
     pub const PACKET_IDENTIFIER_NOT_FOUND: u8 = 0x92;
     pub const PACKET_TOO_LARGE: u8 = 0x95;
+    pub const SHARED_SUBSCRIPTIONS_NOT_SUPPORTED: u8 = 0x9E;
 }
 
 /// SUBACK failure code shared by MQTT 3.1.1 (Failure) and MQTT 5.0 (Unspecified error).

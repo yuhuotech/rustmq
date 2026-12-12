@@ -417,6 +417,46 @@ where
         return Ok(());
     };
 
+    struct MqttConnCleanupGuard {
+        state: Arc<MqttServerState>,
+        broker: Arc<RabbitMqBroker>,
+        vhost: String,
+        client_id: String,
+        session_token: u64,
+        conn_id: Option<u64>,
+        active: bool,
+    }
+    impl MqttConnCleanupGuard {
+        fn disarm_and_cleanup(&mut self) -> bool {
+            self.active = false;
+            let still_owner = self.state.unregister_active_client(
+                &self.vhost,
+                &self.client_id,
+                self.session_token,
+            );
+            if let Some(cid) = self.conn_id.take() {
+                self.broker.close_connection(cid);
+            }
+            still_owner
+        }
+    }
+    impl Drop for MqttConnCleanupGuard {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = self.disarm_and_cleanup();
+            }
+        }
+    }
+    let mut cleanup_guard = MqttConnCleanupGuard {
+        state: Arc::clone(&state),
+        broker: Arc::clone(&broker),
+        vhost: vhost.clone(),
+        client_id: client_id.clone(),
+        session_token,
+        conn_id: None,
+        active: true,
+    };
+
     // Register connection & channel 1 inside RabbitMqBroker.
     let mut client_props = FieldTable::new();
     client_props.insert(
@@ -439,11 +479,10 @@ where
         },
         user_jwt,
     );
+    cleanup_guard.conn_id = Some(conn_id);
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     if let Err(e) = broker.open_channel(conn_id, CHANNEL_ID, event_tx) {
-        broker.close_connection(conn_id);
-        state.unregister_active_client(&vhost, &client_id, session_token);
         let code = if version.is_v5() {
             reason_v5::SERVER_UNAVAILABLE
         } else {
@@ -526,25 +565,21 @@ where
         }
     }
 
-    // 6. Send CONNACK (for MQTT 5.0, include AssignedClientIdentifier only if generated;
-    // otherwise properties are empty -> single 0x00 property-length byte!).
+    // 6. Send CONNACK (for MQTT 5.0, explicitly advertise Shared Subscription Available = 0
+    // per MQTT 5.0 §3.2.2.3.16 since $share/ is unsupported, plus AssignedClientIdentifier if generated).
     let mut connack_props = MqttProperties::default();
-    if version.is_v5()
-        && let Some(assigned) = assigned_client_id
-    {
-        connack_props.assigned_client_identifier = Some(assigned);
+    if version.is_v5() {
+        connack_props.shared_subscription_available = Some(0);
+        if let Some(assigned) = assigned_client_id {
+            connack_props.assigned_client_identifier = Some(assigned);
+        }
     }
     let ok_code = if version.is_v5() {
         reason_v5::SUCCESS
     } else {
         connack_v3::ACCEPTED
     };
-    if let Err(e) = send_connack(&mut stream, version, session_present, ok_code, connack_props).await
-    {
-        broker.close_connection(conn_id);
-        state.unregister_active_client(&vhost, &client_id, session_token);
-        return Err(e);
-    }
+    send_connack(&mut stream, version, session_present, ok_code, connack_props).await?;
 
     let mut session = MqttSession {
         version,
@@ -773,8 +808,7 @@ where
     }
 
     // 9. Clean up broker connection, session state, and transient queues.
-    let still_owner = state.unregister_active_client(&vhost, &client_id, session_token);
-    broker.close_connection(conn_id);
+    let still_owner = cleanup_guard.disarm_and_cleanup();
 
     if still_owner {
         if session.persist_session {
@@ -964,19 +998,33 @@ impl MqttSession {
 
     fn ensure_qos1_queue(&mut self) -> Result<()> {
         if !self.qos1_declared {
+            // If resuming an existing durable qos1 queue (including MQTT 5.0 clean_start=false
+            // with session_expiry_interval=0), attach passively instead of failing on durable/auto_delete mismatch.
+            let opts = if self
+                .broker
+                .get_queue_stats(&self.vhost, &self.qos1_queue)
+                .is_some()
+            {
+                QueueDeclareOptions {
+                    passive: true,
+                    ..Default::default()
+                }
+            } else {
+                QueueDeclareOptions {
+                    passive: false,
+                    durable: self.persist_session,
+                    exclusive: false,
+                    auto_delete: !self.persist_session,
+                    arguments: FieldTable::new(),
+                }
+            };
             self.broker
                 .declare_queue(
                     Some(self.conn_id),
                     Some(&self.username),
                     &self.vhost,
                     &self.qos1_queue,
-                    QueueDeclareOptions {
-                        passive: false,
-                        durable: self.persist_session,
-                        exclusive: false,
-                        auto_delete: !self.persist_session,
-                        arguments: FieldTable::new(),
-                    },
+                    opts,
                 )
                 .map_err(|e| RustMqError::Protocol(e.to_string()))?;
             self.qos1_declared = true;
@@ -1040,7 +1088,11 @@ impl MqttSession {
                 Ok(ClientAction::Continue)
             }
             MqttPacket::PubComp(comp) => {
-                if let Some(OutboundQos2State::AwaitPubComp {
+                // Only settle & remove QoS 2 tracking once PUBREC has transitioned state to AwaitPubComp.
+                if matches!(
+                    self.outbound_qos2.get(&comp.packet_id),
+                    Some(OutboundQos2State::AwaitPubComp { .. })
+                ) && let Some(OutboundQos2State::AwaitPubComp {
                     delivery_tag: Some(tag),
                 }) = self.outbound_qos2.remove(&comp.packet_id)
                 {
@@ -1231,6 +1283,10 @@ impl MqttSession {
         let mut retained_to_deliver: Vec<(RetainedMessage, QoS, Option<u32>)> = Vec::new();
 
         for filter in sub.filters {
+            if self.version.is_v5() && filter.topic_filter.starts_with("$share/") {
+                return_codes.push(reason_v5::SHARED_SUBSCRIPTIONS_NOT_SUPPORTED);
+                continue;
+            }
             if !is_valid_topic_filter(&filter.topic_filter) {
                 return_codes.push(if self.version.is_v5() {
                     reason_v5::TOPIC_FILTER_INVALID
@@ -1511,7 +1567,11 @@ impl MqttSession {
             .and_then(|h| h.get(HDR_MQTT_ORIGIN_CONN))
             .and_then(FieldValue::as_u64);
 
+        let is_self_origin = origin_conn == Some(self.conn_id);
         let mut max_sub_qos: Option<QoS> = None;
+        let mut qos0_matched = false;
+        let mut qos1_matched = false;
+        let mut qos1_blocked_by_no_local = false;
         let mut retain_as_published = false;
         let mut sub_ids: Vec<u32> = Vec::new();
 
@@ -1519,8 +1579,16 @@ impl MqttSession {
             if !mqtt_topic_matches(filter, &mqtt_topic) {
                 continue;
             }
-            if entry.no_local && origin_conn == Some(self.conn_id) {
+            if entry.no_local && is_self_origin {
+                if entry.qos >= QoS::AtLeastOnce {
+                    qos1_blocked_by_no_local = true;
+                }
                 continue;
+            }
+            if entry.qos == QoS::AtMostOnce {
+                qos0_matched = true;
+            } else {
+                qos1_matched = true;
             }
             max_sub_qos = Some(match max_sub_qos {
                 Some(prev) => prev.max(entry.qos),
@@ -1550,8 +1618,19 @@ impl MqttSession {
         };
 
         // Prevent duplicate delivery when overlapping subscriptions exist on both qos0 and qos1 queues:
-        // let the higher-QoS qos1 consumer deliver the message once.
-        if !needs_broker_ack && sub_qos > QoS::AtMostOnce {
+        // - If any QoS >= 1 subscription matched, let the qos1 consumer deliver once and suppress qos0.
+        // - If only QoS 0 matched because the overlapping QoS >= 1 subscription had no_local=true on a
+        //   self-publish, let the qos0 consumer deliver once and ack/suppress the qos1 copy.
+        if !needs_broker_ack && (!qos0_matched || qos1_matched) {
+            return Ok(());
+        }
+        if needs_broker_ack && !qos1_matched && qos1_blocked_by_no_local {
+            let _ = self.broker.basic_ack(
+                self.conn_id,
+                CHANNEL_ID,
+                delivered.delivery_tag,
+                false,
+            );
             return Ok(());
         }
 

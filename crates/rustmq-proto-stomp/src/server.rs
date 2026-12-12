@@ -7,8 +7,8 @@ use bytes::{Bytes, BytesMut};
 use rustmq_common::Result;
 use rustmq_core_rmq::{
     BasicProperties, ChannelEvent, ConnectionRegistration, ConsumeOptions, DeliveredMessage,
-    FieldTable, FieldValue, PublishRequest, QueueDeclareOptions, RabbitMqBroker, RmqResult,
-    reply_code,
+    FieldTable, FieldValue, PermissionKind, PublishRequest, QueueDeclareOptions, RabbitMqBroker,
+    RmqResult, reply_code,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::net::TcpListener;
@@ -431,7 +431,12 @@ impl StompSession {
     }
 
     fn ensure_temp_queue(&mut self, name: &str) -> RmqResult<String> {
-        if let Some(existing) = self.temp_queues.get(name) {
+        if let Some(existing) = self.temp_queues.get(name)
+            && self
+                .broker
+                .get_queue_stats(&self.vhost, &existing.actual_queue)
+                .is_some()
+        {
             return Ok(existing.actual_queue.clone());
         }
         let decl = self.broker.declare_queue(
@@ -472,7 +477,8 @@ impl StompSession {
                 .any(|s| s.logical_destination.as_deref() == Some(logical.as_str()));
 
         if !already_subscribed {
-            let sub_id = logical.clone();
+            // Generate a unique auto-subscription ID so it never collides with user-chosen `id:` headers.
+            let sub_id = format!("stomp-temp-sub-{}", Uuid::new_v4().simple());
             let ch_id = self.alloc_channel()?;
             let ctag = match self.broker.basic_consume(
                 self.conn_id,
@@ -744,8 +750,32 @@ impl StompSession {
         Ok(())
     }
 
-    fn validate_send_destination(&self, dest: &StompDestination) -> std::result::Result<(), String> {
-        match dest {
+    fn validate_send_destination(&self, prepared: &PreparedSend) -> std::result::Result<(), String> {
+        match &prepared.destination {
+            StompDestination::Queue(name) => {
+                let exists = self.broker.get_queue_stats(&self.vhost, name).is_some();
+                if !exists || prepared.queue_override.has_explicit_flags {
+                    self.broker
+                        .check_connection_permission(
+                            Some(self.conn_id),
+                            Some(&self.user),
+                            &self.vhost,
+                            name,
+                            PermissionKind::Configure,
+                            (50, 10),
+                        )
+                        .map_err(|e| e.text)?;
+                }
+                self.broker
+                    .validate_channel_publish(
+                        self.conn_id,
+                        CONTROL_CHANNEL_ID,
+                        "",
+                        name,
+                        &prepared.properties,
+                    )
+                    .map_err(|e| e.text)
+            }
             StompDestination::AmqQueue(name) => {
                 self.broker
                     .declare_queue(
@@ -758,23 +788,83 @@ impl StompSession {
                             ..Default::default()
                         },
                     )
-                    .map(|_| ())
+                    .map_err(|e| e.text)?;
+                self.broker
+                    .validate_channel_publish(
+                        self.conn_id,
+                        CONTROL_CHANNEL_ID,
+                        "",
+                        name,
+                        &prepared.properties,
+                    )
                     .map_err(|e| e.text)
             }
-            StompDestination::Exchange { exchange, .. } => {
-                if !exchange.is_empty() && self.broker.get_exchange(&self.vhost, exchange).is_none()
-                {
-                    return Err(format!(
-                        "NOT_FOUND - no exchange '{exchange}' in vhost '{}'",
-                        self.vhost
-                    ));
+            StompDestination::Topic(rk) => self
+                .broker
+                .validate_channel_publish(
+                    self.conn_id,
+                    CONTROL_CHANNEL_ID,
+                    "amq.topic",
+                    rk,
+                    &prepared.properties,
+                )
+                .map_err(|e| e.text),
+            StompDestination::Exchange {
+                exchange,
+                routing_key,
+            } => self
+                .broker
+                .validate_channel_publish(
+                    self.conn_id,
+                    CONTROL_CHANNEL_ID,
+                    exchange,
+                    routing_key,
+                    &prepared.properties,
+                )
+                .map_err(|e| e.text),
+            StompDestination::TempQueue(name) => {
+                if let Some(existing) = self.temp_queues.get(name) {
+                    self.broker
+                        .validate_channel_publish(
+                            self.conn_id,
+                            CONTROL_CHANNEL_ID,
+                            "",
+                            &existing.actual_queue,
+                            &prepared.properties,
+                        )
+                        .map_err(|e| e.text)
+                } else {
+                    self.broker
+                        .check_connection_permission(
+                            Some(self.conn_id),
+                            Some(&self.user),
+                            &self.vhost,
+                            "amq.gen-",
+                            PermissionKind::Configure,
+                            (50, 10),
+                        )
+                        .map_err(|e| e.text)?;
+                    self.broker
+                        .validate_channel_publish(
+                            self.conn_id,
+                            CONTROL_CHANNEL_ID,
+                            "",
+                            "amq.gen-",
+                            &prepared.properties,
+                        )
+                        .map_err(|e| e.text)
                 }
-                Ok(())
             }
-            StompDestination::Queue(_)
-            | StompDestination::Topic(_)
-            | StompDestination::TempQueue(_)
-            | StompDestination::ReplyQueue(_) => Ok(()),
+            StompDestination::ReplyQueue(actual) => self
+                .broker
+                .validate_channel_publish(
+                    self.conn_id,
+                    CONTROL_CHANNEL_ID,
+                    "",
+                    actual,
+                    &prepared.properties,
+                )
+                .map_err(|e| e.text),
         }
     }
 
@@ -1099,6 +1189,11 @@ impl StompSession {
             return Err(format!("no active subscription with id '{sub_id}'"));
         };
         self.subscriptions_by_channel.remove(&sub.channel_id);
+        for temp in self.temp_queues.values_mut() {
+            if temp.auto_sub_id.as_deref() == Some(sub_id.as_str()) {
+                temp.auto_sub_id = None;
+            }
+        }
 
         self.broker
             .basic_cancel(self.conn_id, sub.channel_id, &sub.consumer_tag)
@@ -1212,7 +1307,7 @@ impl StompSession {
         for action in &actions {
             match action {
                 StompTxAction::Send(prepared) => {
-                    self.validate_send_destination(&prepared.destination)?;
+                    self.validate_send_destination(prepared)?;
                 }
                 StompTxAction::Ack {
                     channel_id,
@@ -1302,6 +1397,9 @@ impl StompSession {
             return None;
         };
         let sub = self.subscriptions_by_id.get(&sub_id).cloned()?;
+        if msg.consumer_tag != sub.consumer_tag {
+            return None;
+        }
 
         let seq = self.next_msg_seq;
         self.next_msg_seq = self.next_msg_seq.wrapping_add(1);
@@ -1354,6 +1452,11 @@ impl StompSession {
             let ack_mode = sub.ack_mode;
             self.subscriptions_by_id.remove(&sub_id);
             self.subscriptions_by_channel.remove(&channel_id);
+            for temp in self.temp_queues.values_mut() {
+                if temp.auto_sub_id.as_deref() == Some(sub_id.as_str()) {
+                    temp.auto_sub_id = None;
+                }
+            }
             if self.pending_acks.has_channel(channel_id) {
                 self.cancelled_channels.insert(channel_id, ack_mode);
             } else {

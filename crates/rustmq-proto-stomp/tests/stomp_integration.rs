@@ -1252,3 +1252,206 @@ async fn heartbeats_server_emits_and_disconnects_dead_peer() {
 
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn stomp_temp_queue_sub_id_collision_unsubscribe_resubscribe_and_atomic_tx_commit() {
+    use rustmq_core_rmq::{ExchangeDeclareOptions, PermissionMeta};
+
+    let h = TestHarness::start().await;
+
+    // 1) Temp-queue auto-subscribe must not collide with user subscription id "/temp-queue/rpc",
+    //    and unsubscribing must clear auto_sub_id so subsequent SEND reply-to re-subscribes.
+    let (mut c1, _) = StompTestClient::connect_v12(h.addr).await;
+    let (mut c2, _) = StompTestClient::connect_v12(h.addr).await;
+
+    // c1 subscribes with id literally equal to "/temp-queue/rpc" on /queue/other.q.
+    c1.send_frame(
+        &StompFrame::new(StompCommand::Subscribe)
+            .with_header("id", "/temp-queue/rpc")
+            .with_header("destination", "/queue/other.q")
+            .with_header("receipt", "r-other"),
+    )
+    .await;
+    assert_eq!(c1.read_frame().await.header("receipt-id"), Some("r-other"));
+
+    c2.send_frame(
+        &StompFrame::new(StompCommand::Subscribe)
+            .with_header("id", "srv")
+            .with_header("destination", "/queue/rpc.collide")
+            .with_header("receipt", "r-srv"),
+    )
+    .await;
+    assert_eq!(c2.read_frame().await.header("receipt-id"), Some("r-srv"));
+
+    // c1 sends with reply-to:/temp-queue/rpc -> must NOT clobber c1's /queue/other.q subscription!
+    c1.send_frame(
+        &StompFrame::new(StompCommand::Send)
+            .with_header("destination", "/queue/rpc.collide")
+            .with_header("reply-to", "/temp-queue/rpc")
+            .with_body(Bytes::from_static(b"req-1")),
+    )
+    .await;
+    let req1 = c2.read_frame().await;
+    let reply_dest1 = req1.header("reply-to").unwrap().to_owned();
+    c2.send_frame(
+        &StompFrame::new(StompCommand::Send)
+            .with_header("destination", &reply_dest1)
+            .with_body(Bytes::from_static(b"resp-1")),
+    )
+    .await;
+    let resp1 = c1.read_frame().await;
+    assert_eq!(resp1.command, StompCommand::Message);
+    assert_eq!(resp1.header("destination"), Some("/temp-queue/rpc"));
+    assert_eq!(resp1.body.as_ref(), b"resp-1");
+    let auto_sub_id = resp1.header("subscription").unwrap().to_owned();
+    assert_ne!(
+        auto_sub_id, "/temp-queue/rpc",
+        "auto temp-queue subscription id must not collide with user id"
+    );
+
+    // Verify user's /queue/other.q subscription is still intact!
+    c2.send_frame(
+        &StompFrame::new(StompCommand::Send)
+            .with_header("destination", "/queue/other.q")
+            .with_body(Bytes::from_static(b"still-alive")),
+    )
+    .await;
+    let other_msg = c1.read_frame().await;
+    assert_eq!(other_msg.header("subscription"), Some("/temp-queue/rpc"));
+    assert_eq!(other_msg.body.as_ref(), b"still-alive");
+
+    // Unsubscribe the auto temp-queue subscription; next SEND reply-to:/temp-queue/rpc must re-subscribe!
+    c1.send_frame(
+        &StompFrame::new(StompCommand::Unsubscribe)
+            .with_header("id", &auto_sub_id)
+            .with_header("receipt", "r-unsub"),
+    )
+    .await;
+    assert_eq!(c1.read_frame().await.header("receipt-id"), Some("r-unsub"));
+
+    c1.send_frame(
+        &StompFrame::new(StompCommand::Send)
+            .with_header("destination", "/queue/rpc.collide")
+            .with_header("reply-to", "/temp-queue/rpc")
+            .with_body(Bytes::from_static(b"req-2")),
+    )
+    .await;
+    let req2 = c2.read_frame().await;
+    let reply_dest2 = req2.header("reply-to").unwrap().to_owned();
+    c2.send_frame(
+        &StompFrame::new(StompCommand::Send)
+            .with_header("destination", &reply_dest2)
+            .with_body(Bytes::from_static(b"resp-2")),
+    )
+    .await;
+    let resp2 = tokio::time::timeout(Duration::from_secs(2), c1.read_frame())
+        .await
+        .expect("subsequent reply-to after UNSUBSCRIBE must auto-resubscribe temp-queue");
+    assert_eq!(resp2.body.as_ref(), b"resp-2");
+
+    // 2) Atomic COMMIT pre-validation: internal exchange & write permission failures must NOT commit earlier SENDs.
+    h.broker
+        .declare_exchange(
+            Some("guest"),
+            "/",
+            "internal.ex",
+            ExchangeDeclareOptions {
+                exchange_type: "direct".into(),
+                internal: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    h.broker
+        .declare_queue(None, Some("guest"), "/", "tx.ok.q", QueueDeclareOptions::default())
+        .unwrap();
+    h.broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "tx.forbidden.q",
+            QueueDeclareOptions::default(),
+        )
+        .unwrap();
+
+    // 2a) Internal exchange in second SEND of a TX -> entire TX must fail without publishing SEND #1.
+    let (mut tx_c, _) = StompTestClient::connect_v12(h.addr).await;
+    tx_c.send_frame(&StompFrame::new(StompCommand::Begin).with_header("transaction", "tx-int"))
+        .await;
+    tx_c.send_frame(
+        &StompFrame::new(StompCommand::Send)
+            .with_header("destination", "/queue/tx.ok.q")
+            .with_header("transaction", "tx-int")
+            .with_body(Bytes::from_static(b"must-not-publish-1")),
+    )
+    .await;
+    tx_c.send_frame(
+        &StompFrame::new(StompCommand::Send)
+            .with_header("destination", "/exchange/internal.ex/k")
+            .with_header("transaction", "tx-int")
+            .with_body(Bytes::from_static(b"internal-bad")),
+    )
+    .await;
+    tx_c.send_frame(&StompFrame::new(StompCommand::Commit).with_header("transaction", "tx-int"))
+        .await;
+    let err1 = tx_c.read_frame().await;
+    assert_eq!(err1.command, StompCommand::Error);
+    assert_eq!(
+        h.broker.get_queue_stats("/", "tx.ok.q").unwrap().messages_ready,
+        0,
+        "COMMIT failure on internal exchange must not leave earlier TX SEND published"
+    );
+
+    // 2b) Write-denied queue in second SEND of a TX -> entire TX must fail without publishing SEND #1.
+    h.broker
+        .put_user("txuser", Some("txpass"), None, vec![])
+        .unwrap();
+    h.broker
+        .set_permission(PermissionMeta {
+            user: "txuser".into(),
+            vhost: "/".into(),
+            configure: "^$".into(),
+            write: "^tx\\.ok\\.q$".into(),
+            read: ".*".into(),
+        })
+        .unwrap();
+    let mut tx_u = StompTestClient::connect_raw(h.addr).await;
+    tx_u.send_frame(
+        &StompFrame::new(StompCommand::Connect)
+            .with_header("accept-version", "1.2")
+            .with_header("host", "/")
+            .with_header("login", "txuser")
+            .with_header("passcode", "txpass")
+            .with_header("heart-beat", "0,0"),
+    )
+    .await;
+    assert_eq!(tx_u.read_frame().await.command, StompCommand::Connected);
+    tx_u.send_frame(&StompFrame::new(StompCommand::Begin).with_header("transaction", "tx-perm"))
+        .await;
+    tx_u.send_frame(
+        &StompFrame::new(StompCommand::Send)
+            .with_header("destination", "/amq/queue/tx.ok.q")
+            .with_header("transaction", "tx-perm")
+            .with_body(Bytes::from_static(b"must-not-publish-2")),
+    )
+    .await;
+    tx_u.send_frame(
+        &StompFrame::new(StompCommand::Send)
+            .with_header("destination", "/amq/queue/tx.forbidden.q")
+            .with_header("transaction", "tx-perm")
+            .with_body(Bytes::from_static(b"forbidden-bad")),
+    )
+    .await;
+    tx_u.send_frame(&StompFrame::new(StompCommand::Commit).with_header("transaction", "tx-perm"))
+        .await;
+    let err2 = tx_u.read_frame().await;
+    assert_eq!(err2.command, StompCommand::Error);
+    assert_eq!(
+        h.broker.get_queue_stats("/", "tx.ok.q").unwrap().messages_ready,
+        0,
+        "COMMIT failure on permission-denied queue must not leave earlier TX SEND published"
+    );
+
+    h.shutdown().await;
+}

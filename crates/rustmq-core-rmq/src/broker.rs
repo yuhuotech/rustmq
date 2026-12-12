@@ -1360,6 +1360,69 @@ impl RabbitMqBroker {
         state.check_user_meta_permission(user, vhost, resource, kind, class_id, method_id)
     }
 
+    /// Check permission for an active connection (honoring per-session JWT grants when present).
+    pub fn check_connection_permission(
+        &self,
+        conn_id: Option<u64>,
+        user: Option<&str>,
+        vhost: &str,
+        resource: &str,
+        kind: PermissionKind,
+        class_method: (u16, u16),
+    ) -> RmqResult<()> {
+        let state = self.state.lock();
+        state.check_conn_permission(conn_id, user, vhost, resource, kind, class_method)
+    }
+
+    /// Pre-validate that publishing on `(conn_id, channel_id)` to `(exchange, routing_key)`
+    /// satisfies exchange existence, non-internal, write permission, and `user_id` rules
+    /// without mutating broker state.
+    pub fn validate_channel_publish(
+        &self,
+        conn_id: u64,
+        channel_id: u16,
+        exchange: &str,
+        routing_key: &str,
+        properties: &BasicProperties,
+    ) -> RmqResult<()> {
+        let state = self.state.lock();
+        let Some(ch) = state.channels.get(&(conn_id, channel_id)) else {
+            return Err(AmqpError::channel_error(60, 40, "channel not open"));
+        };
+        let vhost = ch.vhost.as_str();
+        let user = ch.user.as_str();
+        let ex_key = (vhost.to_owned(), exchange.to_owned());
+        let Some(ex) = state.exchanges.get(&ex_key) else {
+            return Err(AmqpError::not_found(
+                60,
+                40,
+                format!("NOT_FOUND - no exchange '{exchange}' in vhost '{vhost}'"),
+            ));
+        };
+        if ex.meta.internal {
+            return Err(AmqpError::access_refused(
+                60,
+                40,
+                format!("ACCESS_REFUSED - cannot publish to internal exchange '{exchange}'"),
+            ));
+        }
+        let target = if !exchange.is_empty() {
+            exchange
+        } else {
+            routing_key
+        };
+        state.check_conn_permission(
+            Some(conn_id),
+            Some(user),
+            vhost,
+            target,
+            PermissionKind::Write,
+            (60, 40),
+        )?;
+        validate_published_user_id(&state, Some(conn_id), None, user, properties)?;
+        Ok(())
+    }
+
     pub fn check_user_any_permission(
         &self,
         user: &UserMeta,

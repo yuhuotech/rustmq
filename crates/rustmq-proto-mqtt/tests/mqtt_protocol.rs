@@ -375,7 +375,7 @@ async fn mqtt_50_live_tcp_handshake_properties_and_pubsub_roundtrip() {
     let env = TestMqttEnv::start().await;
     let v = ProtocolVersion::V5;
 
-    // Verify raw wire bytes of MQTT 5.0 CONNACK include properties length byte 0x00!
+    // Verify raw wire bytes of MQTT 5.0 CONNACK include Shared Subscription Available = 0 (0x2A, 0x00).
     let mut raw_stream = TcpStream::connect(env.addr).await.unwrap();
     let mut conn_pkt = connect_pkt(v, "v5-sub", true);
     conn_pkt.properties.receive_maximum = Some(64);
@@ -387,12 +387,12 @@ async fn mqtt_50_live_tcp_handshake_properties_and_pubsub_roundtrip() {
     raw_stream.write_all(&conn_bytes).await.unwrap();
     raw_stream.flush().await.unwrap();
 
-    let mut connack_raw = [0u8; 5];
+    let mut connack_raw = [0u8; 7];
     timeout(IO_TIMEOUT, raw_stream.read_exact(&mut connack_raw))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(connack_raw, [0x20, 0x03, 0x00, 0x00, 0x00]);
+    assert_eq!(connack_raw, [0x20, 0x05, 0x00, 0x00, 0x02, 0x2A, 0x00]);
 
     let mut sub_client = MqttTestClient {
         stream: raw_stream,
@@ -1219,5 +1219,268 @@ async fn mqtt_unauthorized_retained_publish_and_cross_user_takeover_rejected() {
     alice.send(&MqttPacket::PingReq).await;
     assert_eq!(alice.recv().await, MqttPacket::PingResp);
 
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn mqtt_qos2_premature_pubcomp_v5_zero_expiry_resume_shared_sub_and_overlapping_no_local() {
+    let env = TestMqttEnv::start().await;
+    let v = ProtocolVersion::V5;
+
+    // 1) MQTT 5.0 CONNACK must advertise shared_subscription_available = Some(0),
+    //    and subscribing to $share/... must be rejected with 0x9E.
+    let (mut c, ack) = MqttTestClient::connect(env.addr, connect_pkt(v, "v5-check", true)).await;
+    assert_eq!(ack.code, reason_v5::SUCCESS);
+    assert_eq!(
+        ack.properties.shared_subscription_available,
+        Some(0),
+        "MQTT 5.0 CONNACK must explicitly advertise shared_subscription_available=0"
+    );
+    c.send(&MqttPacket::Subscribe(SubscribePacket {
+        packet_id: 1,
+        properties: MqttProperties::default(),
+        filters: vec![SubscribeFilter {
+            topic_filter: "$share/grp/a/b".into(),
+            qos: QoS::AtLeastOnce,
+            no_local: false,
+            retain_as_published: false,
+            retain_handling: 0,
+        }],
+    }))
+    .await;
+    match c.recv().await {
+        MqttPacket::SubAck(sa) => {
+            assert_eq!(sa.return_codes, vec![0x9E]);
+        }
+        other => panic!("expected SubAck, got {other:?}"),
+    }
+
+    // 2) Premature PUBCOMP while in AwaitPubRec must NOT drop QoS 2 delivery tracking.
+    c.send(&MqttPacket::Subscribe(SubscribePacket {
+        packet_id: 2,
+        properties: MqttProperties::default(),
+        filters: vec![SubscribeFilter {
+            topic_filter: "q2/premature".into(),
+            qos: QoS::ExactlyOnce,
+            no_local: false,
+            retain_as_published: false,
+            retain_handling: 0,
+        }],
+    }))
+    .await;
+    assert!(matches!(c.recv().await, MqttPacket::SubAck(_)));
+
+    let (mut pub_c, _) = MqttTestClient::connect(env.addr, connect_pkt(v, "v5-pub", true)).await;
+    pub_c
+        .send(&MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            topic: "q2/premature".into(),
+            packet_id: Some(10),
+            properties: MqttProperties::default(),
+            payload: Bytes::from_static(b"q2-data"),
+        }))
+        .await;
+    assert!(matches!(pub_c.recv().await, MqttPacket::PubAck(_)));
+
+    // Wait for QoS 1/2 publish to reach subscriber; publish QoS 2 for exact QoS 2 outbound flow.
+    // Consume the QoS 1 above first.
+    match c.recv().await {
+        MqttPacket::Publish(p) => {
+            c.send(&MqttPacket::PubAck(PubAckLike::success(
+                p.packet_id.unwrap(),
+            )))
+            .await;
+        }
+        other => panic!("expected Publish, got {other:?}"),
+    }
+
+    // Now publish QoS 2 -> subscriber receives QoS 2 PUBLISH.
+    pub_c
+        .send(&MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::ExactlyOnce,
+            retain: false,
+            topic: "q2/premature".into(),
+            packet_id: Some(11),
+            properties: MqttProperties::default(),
+            payload: Bytes::from_static(b"q2-exact"),
+        }))
+        .await;
+    assert!(matches!(pub_c.recv().await, MqttPacket::PubRec(_)));
+    pub_c
+        .send(&MqttPacket::PubRel(PubAckLike::success(11)))
+        .await;
+    assert!(matches!(pub_c.recv().await, MqttPacket::PubComp(_)));
+
+    let out_pid = match c.recv().await {
+        MqttPacket::Publish(p) => {
+            assert_eq!(p.qos, QoS::ExactlyOnce);
+            p.packet_id.unwrap()
+        }
+        other => panic!("expected QoS 2 Publish, got {other:?}"),
+    };
+
+    // Send premature PUBCOMP before PUBREC -> must be ignored!
+    c.send(&MqttPacket::PubComp(PubAckLike::success(out_pid)))
+        .await;
+    // Now send legitimate PUBREC -> server MUST reply PUBREL(SUCCESS), not PACKET_IDENTIFIER_NOT_FOUND!
+    c.send(&MqttPacket::PubRec(PubAckLike::success(out_pid)))
+        .await;
+    match c.recv().await {
+        MqttPacket::PubRel(rel) => {
+            assert_eq!(rel.packet_id, out_pid);
+            assert_eq!(
+                rel.reason_code,
+                reason_v5::SUCCESS,
+                "premature PUBCOMP must not delete AwaitPubRec entry"
+            );
+        }
+        other => panic!("expected PubRel, got {other:?}"),
+    }
+    // Complete properly with PUBCOMP.
+    c.send(&MqttPacket::PubComp(PubAckLike::success(out_pid)))
+        .await;
+    c.send(&MqttPacket::PingReq).await;
+    assert_eq!(c.recv().await, MqttPacket::PingResp);
+    assert_eq!(
+        env.broker
+            .get_queue_stats("/", &mqtt_queue_name("v5-check", 1))
+            .unwrap()
+            .messages_unacknowledged,
+        0
+    );
+
+    // 3) Overlapping QoS 0 (no_local=false) + QoS 1 (no_local=true): self-publish delivers ONCE.
+    c.send(&MqttPacket::Subscribe(SubscribePacket {
+        packet_id: 3,
+        properties: MqttProperties::default(),
+        filters: vec![
+            SubscribeFilter {
+                topic_filter: "overlap/#".into(),
+                qos: QoS::AtMostOnce,
+                no_local: false,
+                retain_as_published: false,
+                retain_handling: 0,
+            },
+            SubscribeFilter {
+                topic_filter: "overlap/self".into(),
+                qos: QoS::AtLeastOnce,
+                no_local: true,
+                retain_as_published: false,
+                retain_handling: 0,
+            },
+        ],
+    }))
+    .await;
+    assert!(matches!(c.recv().await, MqttPacket::SubAck(_)));
+
+    c.send(&MqttPacket::Publish(PublishPacket {
+        dup: false,
+        qos: QoS::AtLeastOnce,
+        retain: false,
+        topic: "overlap/self".into(),
+        packet_id: Some(20),
+        properties: MqttProperties::default(),
+        payload: Bytes::from_static(b"once-only"),
+    }))
+    .await;
+    let mut got_puback = false;
+    let mut got_publishes = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match c.try_recv_within(rem).await {
+            Some(MqttPacket::PubAck(a)) if a.packet_id == 20 => got_puback = true,
+            Some(MqttPacket::Publish(p)) if p.topic == "overlap/self" => {
+                got_publishes += 1;
+                if let Some(pid) = p.packet_id {
+                    c.send(&MqttPacket::PubAck(PubAckLike::success(pid))).await;
+                }
+            }
+            Some(_) => {}
+            None => break,
+        }
+    }
+    assert!(got_puback);
+    assert_eq!(
+        got_publishes, 1,
+        "overlapping QoS 0 (no_local=false) + QoS 1 (no_local=true) must deliver self-publish exactly once"
+    );
+
+    // 4) MQTT 5.0 clean_start=false with session_expiry_interval=Some(0) reuses durable qos1 queue
+    //    and deletes it on disconnect.
+    let mut c1_pkt = connect_pkt(v, "v5-zero-exp", true);
+    c1_pkt.properties.session_expiry_interval = Some(60);
+    let (mut z1, z1_ack) = MqttTestClient::connect(env.addr, c1_pkt).await;
+    assert_eq!(z1_ack.code, reason_v5::SUCCESS);
+    z1.send(&MqttPacket::Subscribe(SubscribePacket {
+        packet_id: 1,
+        properties: MqttProperties::default(),
+        filters: vec![SubscribeFilter {
+            topic_filter: "offline/zero".into(),
+            qos: QoS::AtLeastOnce,
+            no_local: false,
+            retain_as_published: false,
+            retain_handling: 0,
+        }],
+    }))
+    .await;
+    assert!(matches!(z1.recv().await, MqttPacket::SubAck(_)));
+    z1.send(&MqttPacket::Disconnect(DisconnectPacket {
+        reason_code: reason_v5::SUCCESS,
+        properties: MqttProperties::default(),
+    }))
+    .await;
+    drop(z1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Publish while v5-zero-exp is offline.
+    pub_c
+        .send(&MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            topic: "offline/zero".into(),
+            packet_id: Some(30),
+            properties: MqttProperties::default(),
+            payload: Bytes::from_static(b"offline-msg"),
+        }))
+        .await;
+    assert!(matches!(pub_c.recv().await, MqttPacket::PubAck(_)));
+
+    // Reconnect with clean_start=false and session_expiry_interval=Some(0).
+    let mut c2_pkt = connect_pkt(v, "v5-zero-exp", false);
+    c2_pkt.properties.session_expiry_interval = Some(0);
+    let (mut z2, z2_ack) = MqttTestClient::connect(env.addr, c2_pkt).await;
+    assert_eq!(z2_ack.code, reason_v5::SUCCESS);
+    assert!(z2_ack.session_present, "existing persistent session must be resumed");
+    match z2.recv().await {
+        MqttPacket::Publish(p) => {
+            assert_eq!(p.topic, "offline/zero");
+            assert_eq!(p.payload.as_ref(), b"offline-msg");
+            if let Some(pid) = p.packet_id {
+                z2.send(&MqttPacket::PubAck(PubAckLike::success(pid))).await;
+            }
+        }
+        other => panic!("expected queued offline Publish, got {other:?}"),
+    }
+    z2.send(&MqttPacket::Disconnect(DisconnectPacket {
+        reason_code: reason_v5::SUCCESS,
+        properties: MqttProperties::default(),
+    }))
+    .await;
+    drop(z2);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        env.broker
+            .get_queue_stats("/", &mqtt_queue_name("v5-zero-exp", 1))
+            .is_none(),
+        "session_expiry_interval=0 must delete durable qos1 queue on disconnect"
+    );
+
+    drop(c);
+    drop(pub_c);
     env.shutdown().await;
 }
