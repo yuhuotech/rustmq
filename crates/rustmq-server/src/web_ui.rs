@@ -100,7 +100,13 @@ pub const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
   </div>
 </main>
 <script>
-const kv = (k, v) => `<div class="kv"><span>${k}</span><span class="mono">${v}</span></div>`;
+const escHtml = (s) => String(s ?? '')
+  .replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;')
+  .replace(/'/g, '&#39;');
+const kv = (k, v) => `<div class="kv"><span>${escHtml(k)}</span><span class="mono">${escHtml(v)}</span></div>`;
 const fmtBytes = (b) => b == null ? 'n/a' : b >= 1048576 ? (b/1048576).toFixed(1)+' MiB' : (b/1024).toFixed(1)+' KiB';
 const setMsg = (t, err=false) => { const el=document.getElementById('msg'); el.style.color=err?'#ef4444':'#22c55e'; el.textContent=t; };
 
@@ -142,21 +148,24 @@ async function refreshAll() {
       .map(([k,v]) => kv(k, v)).join('');
 
     const ptb = document.querySelector('#peers-table tbody');
-    ptb.innerHTML = info.cluster.peers.map(p => `<tr>
-      <td class="mono">${p.id}</td><td class="mono">${p.addr}</td><td>${p.reachable ? 'yes' : 'no'}</td>
-      <td>${info.mode === 'cluster' ? `<button class="danger" onclick="removeNode(${p.id})">Remove</button>` : '-'}</td>
-    </tr>`).join('');
+    ptb.innerHTML = info.cluster.peers.map(p => {
+      const pid = Number(p.id);
+      return `<tr>
+      <td class="mono">${escHtml(p.id)}</td><td class="mono">${escHtml(p.addr)}</td><td>${p.connected ? 'yes' : 'no'}</td>
+      <td>${info.mode === 'cluster' ? `<button class="danger" onclick="removeNode(${Number.isFinite(pid) ? pid : 0})">Remove</button>` : '-'}</td>
+    </tr>`;
+    }).join('');
 
     if (info.rabbitmq_enabled) {
       const qs = await (await fetch('/api/v1/rabbitmq/queues')).json();
       document.querySelector('#rmq-queues tbody').innerHTML = qs.slice(0, 25).map(q =>
-        `<tr><td>${q.meta.vhost}</td><td class="mono">${q.meta.name}</td><td>${q.meta.queue_type}</td><td>${q.messages_ready}</td><td>${q.messages_unacknowledged}</td></tr>`
+        `<tr><td>${escHtml(q.meta.vhost)}</td><td class="mono">${escHtml(q.meta.name)}</td><td>${escHtml(q.meta.queue_type)}</td><td>${escHtml(q.messages_ready)}</td><td>${escHtml(q.messages_unacknowledged)}</td></tr>`
       ).join('') || '<tr><td colspan="5">No queues</td></tr>';
     }
     if (info.rocketmq_enabled) {
       const ts = await (await fetch('/api/v1/rocketmq/topics')).json();
       document.querySelector('#rocket-topics tbody').innerHTML = ts.slice(0, 25).map(t =>
-        `<tr><td class="mono">${t.topicName}</td><td>${t.readQueueNums}</td><td>${t.writeQueueNums}</td><td>${t.perm}</td></tr>`
+        `<tr><td class="mono">${escHtml(t.topicName)}</td><td>${escHtml(t.readQueueNums)}</td><td>${escHtml(t.writeQueueNums)}</td><td>${escHtml(t.perm)}</td></tr>`
       ).join('') || '<tr><td colspan="4">No topics</td></tr>';
     }
   } catch (e) { setMsg('Refresh failed: ' + e, true); }
@@ -187,3 +196,26 @@ setInterval(refreshAll, 5000);
 </body>
 </html>
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::DASHBOARD_HTML;
+
+    #[test]
+    fn dashboard_escapes_dynamic_html_and_reads_peer_connected() {
+        assert!(
+            DASHBOARD_HTML.contains("function escHtml") || DASHBOARD_HTML.contains("const escHtml"),
+            "dashboard must define an HTML escaping helper"
+        );
+        assert!(
+            DASHBOARD_HTML.contains("p.connected") && !DASHBOARD_HTML.contains("p.reachable"),
+            "dashboard must read PeerStatus.connected instead of nonexistent p.reachable"
+        );
+        assert!(
+            DASHBOARD_HTML.contains("escHtml(q.meta.name)")
+                && DASHBOARD_HTML.contains("escHtml(t.topicName)")
+                && DASHBOARD_HTML.contains("escHtml(p.addr)"),
+            "dashboard must HTML-escape queue, topic, and peer fields"
+        );
+    }
+}

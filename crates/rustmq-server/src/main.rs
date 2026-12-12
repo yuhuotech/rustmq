@@ -57,28 +57,28 @@ enum Command {
 enum AdminCommand {
     /// Query live cluster Raft status from a running RustMQ node's Admin HTTP port
     ClusterStatus {
-        #[arg(long, default_value = "127.0.0.1:9090")]
+        #[arg(long, alias = "admin-addr", default_value = "127.0.0.1:9090")]
         endpoint: String,
     },
     /// Query full node overview (storage, cluster, RabbitMQ, RocketMQ, resources)
     NodeInfo {
-        #[arg(long, default_value = "127.0.0.1:9090")]
+        #[arg(long, alias = "admin-addr", default_value = "127.0.0.1:9090")]
         endpoint: String,
     },
     /// Dynamically add a peer node to a live Multi-Raft cluster
     AddNode {
-        #[arg(long, default_value = "127.0.0.1:9090")]
+        #[arg(long, alias = "admin-addr", default_value = "127.0.0.1:9090")]
         endpoint: String,
-        #[arg(long)]
+        #[arg(long, alias = "node-id")]
         id: u64,
         #[arg(long)]
         addr: String,
     },
     /// Dynamically remove a peer node from a live Multi-Raft cluster
     RemoveNode {
-        #[arg(long, default_value = "127.0.0.1:9090")]
+        #[arg(long, alias = "admin-addr", default_value = "127.0.0.1:9090")]
         endpoint: String,
-        #[arg(long)]
+        #[arg(long, alias = "node-id")]
         id: u64,
     },
 }
@@ -224,10 +224,16 @@ async fn cmd_admin_http(
     path: &str,
     body: Option<&str>,
 ) -> Result<()> {
-    let host_port = endpoint
-        .trim()
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
+    let trimmed = endpoint.trim();
+    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        return Err(RustMqError::Config(
+            "admin CLI does not support https:// endpoints directly; use http:// or a local TLS tunnel".into(),
+        ));
+    }
+    let host_port = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+        .unwrap_or(trimmed)
         .trim_end_matches('/');
     let mut stream = TcpStream::connect(host_port).await?;
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
@@ -305,5 +311,40 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_accepts_readme_admin_addr_and_node_id_aliases() {
+        let parsed = Cli::try_parse_from([
+            "rustmq",
+            "admin",
+            "add-node",
+            "--admin-addr",
+            "http://127.0.0.1:9090",
+            "--node-id",
+            "4",
+            "--addr",
+            "10.0.0.4:19000",
+        ]);
+        assert!(
+            parsed.is_ok(),
+            "README documented --admin-addr and --node-id aliases must parse: {parsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_http_rejects_https_instead_of_plaintext_downgrade() {
+        let err = cmd_admin_http("https://127.0.0.1:9090", "GET", "/healthz", None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("https"),
+            "https endpoint must be explicitly rejected, got: {err}"
+        );
     }
 }

@@ -48,40 +48,54 @@ pub enum AmqpEndpoint {
     },
 }
 
-/// Parse an AMQP URI (`local`, `amqp://local[/vhost]`, or `amqp://[user[:pass]@]host[:port][/vhost]`).
+/// Strip embedded `user[:pass]@` credentials from an AMQP URI for safe headers, logs, and errors.
+pub fn redact_amqp_uri(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(scheme_end) = trimmed.find("://") else {
+        return trimmed.to_owned();
+    };
+    let scheme = &trimmed[..scheme_end + 3];
+    let after_scheme = &trimmed[scheme_end + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let tail = &after_scheme[authority_end..];
+    match authority.rsplit_once('@') {
+        Some((_, hostport)) => format!("{scheme}{hostport}{tail}"),
+        None => trimmed.to_owned(),
+    }
+}
+
+/// Parse an AMQP URI (`local`, `amqp://local[/vhost]`, or `amqp://[user[:pass]@]host[:port][/vhost][?query]`).
 pub fn parse_amqp_uri(raw: &str) -> Result<AmqpEndpoint> {
     let trimmed = raw.trim();
+    let safe_uri = redact_amqp_uri(trimmed);
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
         return Ok(AmqpEndpoint::Local { vhost: None });
     }
-    if trimmed.eq_ignore_ascii_case("amqp://local") {
-        return Ok(AmqpEndpoint::Local { vhost: None });
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("amqp://local/")
-        .or_else(|| trimmed.strip_prefix("AMQP://local/"))
-    {
-        let vh = if rest.is_empty() {
-            Some("/".into())
-        } else {
-            Some(percent_decode(rest))
-        };
-        return Ok(AmqpEndpoint::Local { vhost: vh });
-    }
 
-    let rest = trimmed
-        .strip_prefix("amqp://")
-        .or_else(|| trimmed.strip_prefix("AMQP://"))
-        .ok_or_else(|| {
-            RustMqError::Config(format!(
-                "unsupported AMQP URI '{raw}' (expected 'local' or 'amqp://...')"
-            ))
-        })?;
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    if without_query.len() < 7 || !without_query[..7].eq_ignore_ascii_case("amqp://") {
+        return Err(RustMqError::Config(format!(
+            "unsupported AMQP URI '{safe_uri}' (expected 'local' or 'amqp://...')"
+        )));
+    }
+    let rest = &without_query[7..];
 
     let (authority, path_part) = match rest.find('/') {
         Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
         None => (rest, None),
     };
+
+    if authority.eq_ignore_ascii_case("local") {
+        let vh = match path_part {
+            None => None,
+            Some("") => Some("/".into()),
+            Some(p) => Some(percent_decode(p)),
+        };
+        return Ok(AmqpEndpoint::Local { vhost: vh });
+    }
 
     let (userinfo, hostport) = match authority.rsplit_once('@') {
         Some((u, h)) => (Some(u), h),
@@ -98,13 +112,13 @@ pub fn parse_amqp_uri(raw: &str) -> Result<AmqpEndpoint> {
 
     let (host, port) = if let Some(after_open) = hostport.strip_prefix('[') {
         let close = after_open.find(']').ok_or_else(|| {
-            RustMqError::Config(format!("invalid IPv6 host in AMQP URI '{raw}'"))
+            RustMqError::Config(format!("invalid IPv6 host in AMQP URI '{safe_uri}'"))
         })?;
         let h = &after_open[..close];
         let tail = &after_open[close + 1..];
         let p = if let Some(port_str) = tail.strip_prefix(':') {
             port_str.parse::<u16>().map_err(|e| {
-                RustMqError::Config(format!("invalid port in AMQP URI '{raw}': {e}"))
+                RustMqError::Config(format!("invalid port in AMQP URI '{safe_uri}': {e}"))
             })?
         } else {
             5672
@@ -112,7 +126,7 @@ pub fn parse_amqp_uri(raw: &str) -> Result<AmqpEndpoint> {
         (h.to_owned(), p)
     } else if let Some((h, port_str)) = hostport.rsplit_once(':') {
         let p = port_str.parse::<u16>().map_err(|e| {
-            RustMqError::Config(format!("invalid port in AMQP URI '{raw}': {e}"))
+            RustMqError::Config(format!("invalid port in AMQP URI '{safe_uri}': {e}"))
         })?;
         (h.to_owned(), p)
     } else {
@@ -121,7 +135,7 @@ pub fn parse_amqp_uri(raw: &str) -> Result<AmqpEndpoint> {
 
     if host.is_empty() {
         return Err(RustMqError::Config(format!(
-            "empty host in AMQP URI '{raw}'"
+            "empty host in AMQP URI '{safe_uri}'"
         )));
     }
 
@@ -910,7 +924,7 @@ async fn run_shovel_session(
             let mut client = AmqpClient::connect(&host, port, &user, &pass, &vhost).await?;
             client.basic_qos(64).await?;
             let _ = client.basic_consume(&spec.src_queue, false).await?;
-            info!(shovel = %spec.name, src = %spec.src_uri, "remote->local shovel active");
+            info!(shovel = %spec.name, src = %redact_amqp_uri(&spec.src_uri), "remote->local shovel active");
             loop {
                 tokio::select! {
                     res = client.next_delivery() => {
@@ -959,7 +973,7 @@ async fn run_shovel_session(
                 broker: Arc::clone(broker),
                 conn_id,
             };
-            info!(shovel = %spec.name, dest = %spec.dest_uri, "local->remote shovel active");
+            info!(shovel = %spec.name, dest = %redact_amqp_uri(&spec.dest_uri), "local->remote shovel active");
             loop {
                 tokio::select! {
                     maybe_ev = rx.recv() => {
@@ -1270,7 +1284,7 @@ async fn run_federation_session(
             let _ = client.basic_consume(&upstream_queue, false).await?;
             info!(
                 federation = %spec.name,
-                uri = %spec.uri,
+                uri = %redact_amqp_uri(&spec.uri),
                 exchange = %spec.exchange,
                 queue = %spec.queue,
                 "remote federation link active"
@@ -1466,7 +1480,10 @@ pub fn stamp_and_check_federation_headers(
     }
 
     let mut hop = FieldTable::new();
-    hop.insert("uri".into(), FieldValue::LongString(upstream_uri.to_owned()));
+    hop.insert(
+        "uri".into(),
+        FieldValue::LongString(redact_amqp_uri(upstream_uri)),
+    );
     hop.insert(
         "exchange".into(),
         FieldValue::LongString(exchange.to_owned()),

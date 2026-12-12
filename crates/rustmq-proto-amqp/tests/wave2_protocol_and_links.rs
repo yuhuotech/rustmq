@@ -1043,3 +1043,74 @@ async fn management_definitions_roundtrip_parameters_delete_bindings_and_close_c
     storage1.shutdown().await.unwrap();
     storage2.shutdown().await.unwrap();
 }
+
+#[test]
+fn federation_redacts_uri_credentials_and_parses_query_params() {
+    use rustmq_proto_amqp::shovel_federation::{
+        AmqpEndpoint, parse_amqp_uri, stamp_and_check_federation_headers,
+    };
+
+    // 1) x-received-from must redact credentials from upstream URI.
+    let mut props = BasicProperties::default();
+    assert!(stamp_and_check_federation_headers(
+        &mut props,
+        "amqp://admin:supersecret@10.0.0.1:5672/prod?heartbeat=30",
+        "events",
+        "cluster-a",
+        false,
+        2,
+    ));
+    let hist = props
+        .headers
+        .as_ref()
+        .and_then(|h| h.get("x-received-from"))
+        .and_then(|v| match v {
+            FieldValue::FieldArray(a) => Some(a),
+            _ => None,
+        })
+        .unwrap();
+    let hop_uri = match &hist[0] {
+        FieldValue::FieldTable(t) => t.get("uri").and_then(FieldValue::as_str).unwrap(),
+        _ => panic!("expected hop table"),
+    };
+    assert!(
+        !hop_uri.contains("supersecret") && !hop_uri.contains("admin:"),
+        "x-received-from uri must not leak credentials: {hop_uri}"
+    );
+    assert_eq!(hop_uri, "amqp://10.0.0.1:5672/prod?heartbeat=30");
+
+    // 2) parse_amqp_uri strips ?query params and supports case-insensitive scheme/local host.
+    assert_eq!(
+        parse_amqp_uri("amqp://u:p@127.0.0.1:5672/tenant?heartbeat=30").unwrap(),
+        AmqpEndpoint::Remote {
+            host: "127.0.0.1".into(),
+            port: 5672,
+            user: "u".into(),
+            pass: "p".into(),
+            vhost: "tenant".into(),
+        }
+    );
+    assert_eq!(
+        parse_amqp_uri("amqp://u:p@127.0.0.1:5672?heartbeat=30").unwrap(),
+        AmqpEndpoint::Remote {
+            host: "127.0.0.1".into(),
+            port: 5672,
+            user: "u".into(),
+            pass: "p".into(),
+            vhost: "/".into(),
+        }
+    );
+    assert_eq!(
+        parse_amqp_uri("AmQp://LOCAL/myvh?x=1").unwrap(),
+        AmqpEndpoint::Local {
+            vhost: Some("myvh".into())
+        }
+    );
+
+    // 3) parse_amqp_uri error messages must never echo plaintext password.
+    let err = parse_amqp_uri("amqp://alice:topsecret@127.0.0.1:badport/").unwrap_err();
+    assert!(
+        !err.to_string().contains("topsecret"),
+        "error message leaked password: {err}"
+    );
+}
