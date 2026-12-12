@@ -1431,6 +1431,75 @@ impl RabbitMqBroker {
         Ok(())
     }
 
+    /// Pre-validate `declare_queue` rules (vhost existence, exclusive lock, Configure permission,
+    /// and property equivalence) without mutating broker state.
+    pub fn validate_queue_declare(
+        &self,
+        conn_id: Option<u64>,
+        user: Option<&str>,
+        vhost: &str,
+        name: &str,
+        opts: &QueueDeclareOptions,
+    ) -> RmqResult<()> {
+        let state = self.state.lock();
+        if !state.vhosts.contains_key(vhost) {
+            return Err(AmqpError::not_found(
+                50,
+                10,
+                format!("NOT_FOUND - vhost '{vhost}' not found"),
+            ));
+        }
+        if let Some(existing) = state.queues.get(&(vhost.to_owned(), name.to_owned())) {
+            if existing.meta.exclusive && existing.meta.owner_connection_id != conn_id {
+                return Err(AmqpError::resource_locked(
+                    50,
+                    10,
+                    format!("RESOURCE_LOCKED - cannot obtain exclusive access to locked queue '{name}' in vhost '{vhost}'"),
+                ));
+            }
+            if opts.passive {
+                return Ok(());
+            }
+            state.check_conn_permission(
+                conn_id,
+                user,
+                vhost,
+                name,
+                PermissionKind::Configure,
+                (50, 10),
+            )?;
+            if existing.meta.durable != opts.durable
+                || existing.meta.exclusive != opts.exclusive
+                || existing.meta.auto_delete != opts.auto_delete
+            {
+                return Err(AmqpError::precondition_failed(
+                    50,
+                    10,
+                    format!(
+                        "PRECONDITION_FAILED - inequivalent arg for queue '{name}' in vhost '{vhost}'"
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+        if opts.passive {
+            return Err(AmqpError::not_found(
+                50,
+                10,
+                format!("NOT_FOUND - no queue '{name}' in vhost '{vhost}'"),
+            ));
+        }
+        state.check_conn_permission(
+            conn_id,
+            user,
+            vhost,
+            name,
+            PermissionKind::Configure,
+            (50, 10),
+        )?;
+        Ok(())
+    }
+
     pub fn check_user_any_permission(
         &self,
         user: &UserMeta,
@@ -1629,18 +1698,23 @@ impl RabbitMqBroker {
                         });
                     }
                     if q.meta.queue_type == QueueType::Stream {
-                        let soff_prefix = key_stream_offset_prefix(&v, &qname);
-                        for (k, _) in self
-                            .kv
-                            .scan_prefix(KvNamespace::RabbitMqQueueState, &soff_prefix)?
-                        {
-                            kv_ops.push(KvBatchOp::Delete {
-                                namespace: KvNamespace::RabbitMqQueueState,
-                                key: k,
-                            });
+                        for sprefix in [
+                            key_stream_offset_prefix(&v, &qname),
+                            key_stream_pub_seq_prefix(&v, &qname),
+                        ] {
+                            for (k, _) in self
+                                .kv
+                                .scan_prefix(KvNamespace::RabbitMqQueueState, &sprefix)?
+                            {
+                                kv_ops.push(KvBatchOp::Delete {
+                                    namespace: KvNamespace::RabbitMqQueueState,
+                                    key: k,
+                                });
+                            }
                         }
                         if let Some(slog) = self.streams.write().remove(&(v.clone(), qname.clone()))
                         {
+                            slog.notify_handle().notify_waiters();
                             let dir = slog.dir().to_path_buf();
                             drop(slog);
                             let _ = fs::remove_dir_all(dir);
@@ -4998,14 +5072,13 @@ impl RabbitMqBroker {
                                 .max_length_bytes
                                 .is_some_and(|mb| q.store.total_bytes() + req.body.len() > mb);
 
-                            if (quorum_pre_rejected.contains(qname)
-                                || will_exceed_len
-                                || will_exceed_bytes)
-                                && matches!(
-                                    limits.overflow,
-                                    OverflowBehavior::RejectPublish
-                                        | OverflowBehavior::RejectPublishDlx
-                                )
+                            if quorum_pre_rejected.contains(qname)
+                                || ((will_exceed_len || will_exceed_bytes)
+                                    && matches!(
+                                        limits.overflow,
+                                        OverflowBehavior::RejectPublish
+                                            | OverflowBehavior::RejectPublishDlx
+                                    ))
                             {
                                 rejected_any = true;
                                 if limits.overflow == OverflowBehavior::RejectPublishDlx

@@ -1453,5 +1453,51 @@ async fn stomp_temp_queue_sub_id_collision_unsubscribe_resubscribe_and_atomic_tx
         "COMMIT failure on permission-denied queue must not leave earlier TX SEND published"
     );
 
+    // 2c) Queue property mismatch (durable:true on existing non-durable queue) in second SEND of TX
+    //     must fail pre-validation atomically without publishing SEND #1!
+    h.broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "tx.transient.q",
+            QueueDeclareOptions {
+                durable: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (mut tx_eq, _) = StompTestClient::connect_v12(h.addr).await;
+    tx_eq
+        .send_frame(&StompFrame::new(StompCommand::Begin).with_header("transaction", "tx-flag"))
+        .await;
+    tx_eq
+        .send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/queue/tx.ok.q")
+                .with_header("transaction", "tx-flag")
+                .with_body(Bytes::from_static(b"must-not-publish-3")),
+        )
+        .await;
+    tx_eq
+        .send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/queue/tx.transient.q")
+                .with_header("durable", "true")
+                .with_header("transaction", "tx-flag")
+                .with_body(Bytes::from_static(b"mismatch-flags")),
+        )
+        .await;
+    tx_eq
+        .send_frame(&StompFrame::new(StompCommand::Commit).with_header("transaction", "tx-flag"))
+        .await;
+    let err3 = tx_eq.read_frame().await;
+    assert_eq!(err3.command, StompCommand::Error);
+    assert_eq!(
+        h.broker.get_queue_stats("/", "tx.ok.q").unwrap().messages_ready,
+        0,
+        "COMMIT failure on queue property mismatch must not leave earlier TX SEND published"
+    );
+
     h.shutdown().await;
 }

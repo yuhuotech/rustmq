@@ -1986,6 +1986,85 @@ async fn rmq_core_exclusive_cleanup_stream_guards_policy_types_quorum_overflow_n
     st_gc.shutdown().await.unwrap();
 
     let _ = ch1;
+
+    // 7) delete_vhost must clear stream publisher-seq KV keys and wake idle stream waiters.
+    broker
+        .put_vhost(VHostMeta {
+            name: "vh-stream-del".into(),
+            description: String::new(),
+            tags: Vec::new(),
+            default_queue_type: "classic".into(),
+            tracing: false,
+        })
+        .unwrap();
+    let mut s_args = FieldTable::new();
+    s_args.insert("x-queue-type".into(), FieldValue::LongString("stream".into()));
+    broker
+        .declare_queue(
+            None,
+            None,
+            "vh-stream-del",
+            "events.s",
+            QueueDeclareOptions {
+                durable: true,
+                arguments: s_args.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker
+        .stream_store_publisher_seq("vh-stream-del", "events.s", "pub-ref-1", 42)
+        .unwrap();
+    assert_eq!(
+        broker
+            .stream_query_publisher_seq("vh-stream-del", "events.s", "pub-ref-1")
+            .unwrap(),
+        Some(42)
+    );
+    let waiter_notify = broker
+        .stream_subscribe_notify("vh-stream-del", "events.s")
+        .unwrap();
+    let waiter = tokio::spawn(async move {
+        waiter_notify.notified().await;
+    });
+    tokio::task::yield_now().await;
+    broker.delete_vhost("vh-stream-del").unwrap();
+    tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("delete_vhost must wake idle stream subscribers")
+        .unwrap();
+
+    // Recreate vhost + stream: stale publisher sequence 42 must be gone!
+    broker
+        .put_vhost(VHostMeta {
+            name: "vh-stream-del".into(),
+            description: String::new(),
+            tags: Vec::new(),
+            default_queue_type: "classic".into(),
+            tracing: false,
+        })
+        .unwrap();
+    broker
+        .declare_queue(
+            None,
+            None,
+            "vh-stream-del",
+            "events.s",
+            QueueDeclareOptions {
+                durable: true,
+                arguments: s_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        broker
+            .stream_query_publisher_seq("vh-stream-del", "events.s", "pub-ref-1")
+            .unwrap(),
+        None,
+        "delete_vhost must clean up stream publisher sequence KV keys"
+    );
+
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }

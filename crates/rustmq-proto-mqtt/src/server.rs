@@ -828,27 +828,13 @@ where
             );
         } else {
             state.sessions.remove(&(vhost.clone(), client_id.clone()));
+            // Internal session-owned queue cleanup after `still_owner` verification (passes
+            // `user = None` because `close_connection` already removed per-session JWT grants).
             if session.qos0_declared {
-                let _ = broker.delete_queue(
-                    None,
-                    Some(&username),
-                    &vhost,
-                    &qos0_queue,
-                    false,
-                    false,
-                    false,
-                );
+                let _ = broker.delete_queue(None, None, &vhost, &qos0_queue, false, false, false);
             }
             if session.qos1_declared {
-                let _ = broker.delete_queue(
-                    None,
-                    Some(&username),
-                    &vhost,
-                    &qos1_queue,
-                    false,
-                    false,
-                    false,
-                );
+                let _ = broker.delete_queue(None, None, &vhost, &qos1_queue, false, false, false);
             }
         }
     }

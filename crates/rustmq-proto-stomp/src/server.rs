@@ -137,6 +137,8 @@ struct SubscriptionEntry {
     channel_id: u16,
     consumer_tag: String,
     ack_mode: AckMode,
+    /// Underlying broker queue name for this subscription.
+    actual_queue: String,
     /// When set (e.g. `/temp-queue/{name}`), used as the `destination` header on delivered frames.
     logical_destination: Option<String>,
     /// Original `destination` header value (used by STOMP 1.0 `UNSUBSCRIBE` without `id`).
@@ -439,6 +441,27 @@ impl StompSession {
         {
             return Ok(existing.actual_queue.clone());
         }
+        // If a previous temp queue was externally deleted before ConsumerCancelled drained,
+        // clean up stale subscriptions pointing at that dead queue name before recreating.
+        if let Some(stale) = self.temp_queues.remove(name) {
+            let dead_subs: Vec<String> = self
+                .subscriptions_by_id
+                .iter()
+                .filter(|(_, s)| s.actual_queue == stale.actual_queue)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for dead_id in dead_subs {
+                if let Some(old_sub) = self.subscriptions_by_id.remove(&dead_id) {
+                    self.subscriptions_by_channel.remove(&old_sub.channel_id);
+                    if self.pending_acks.has_channel(old_sub.channel_id) {
+                        self.cancelled_channels
+                            .insert(old_sub.channel_id, old_sub.ack_mode);
+                    } else {
+                        self.release_channel(old_sub.channel_id);
+                    }
+                }
+            }
+        }
         let decl = self.broker.declare_queue(
             Some(self.conn_id),
             Some(&self.user),
@@ -465,7 +488,7 @@ impl StompSession {
     fn ensure_temp_queue_auto_subscribed(&mut self, name: &str) -> std::result::Result<String, String> {
         let actual_queue = self.ensure_temp_queue(name).map_err(|e| e.text)?;
 
-        // Skip auto-subscribe if the client already subscribed explicitly or auto-subscribed.
+        // Skip auto-subscribe only if an active subscription already consumes `actual_queue`.
         let logical = format!("/temp-queue/{name}");
         let already_subscribed = self
             .temp_queues
@@ -474,7 +497,7 @@ impl StompSession {
             || self
                 .subscriptions_by_id
                 .values()
-                .any(|s| s.logical_destination.as_deref() == Some(logical.as_str()));
+                .any(|s| s.actual_queue == actual_queue);
 
         if !already_subscribed {
             // Generate a unique auto-subscription ID so it never collides with user-chosen `id:` headers.
@@ -506,6 +529,7 @@ impl StompSession {
                     channel_id: ch_id,
                     consumer_tag: ctag,
                     ack_mode: AckMode::Auto,
+                    actual_queue: actual_queue.clone(),
                     logical_destination: Some(logical.clone()),
                     raw_destination: logical,
                 },
@@ -754,18 +778,37 @@ impl StompSession {
         match &prepared.destination {
             StompDestination::Queue(name) => {
                 let exists = self.broker.get_queue_stats(&self.vhost, name).is_some();
-                if !exists || prepared.queue_override.has_explicit_flags {
-                    self.broker
-                        .check_connection_permission(
-                            Some(self.conn_id),
-                            Some(&self.user),
-                            &self.vhost,
-                            name,
-                            PermissionKind::Configure,
-                            (50, 10),
-                        )
-                        .map_err(|e| e.text)?;
-                }
+                let decl_opts = if prepared.queue_override.has_explicit_flags {
+                    QueueDeclareOptions {
+                        passive: false,
+                        durable: prepared.queue_override.durable,
+                        exclusive: prepared.queue_override.exclusive,
+                        auto_delete: prepared.queue_override.auto_delete,
+                        arguments: FieldTable::new(),
+                    }
+                } else if exists {
+                    QueueDeclareOptions {
+                        passive: true,
+                        ..Default::default()
+                    }
+                } else {
+                    QueueDeclareOptions {
+                        passive: false,
+                        durable: true,
+                        exclusive: false,
+                        auto_delete: false,
+                        arguments: FieldTable::new(),
+                    }
+                };
+                self.broker
+                    .validate_queue_declare(
+                        Some(self.conn_id),
+                        Some(&self.user),
+                        &self.vhost,
+                        name,
+                        &decl_opts,
+                    )
+                    .map_err(|e| e.text)?;
                 self.broker
                     .validate_channel_publish(
                         self.conn_id,
@@ -823,7 +866,12 @@ impl StompSession {
                 )
                 .map_err(|e| e.text),
             StompDestination::TempQueue(name) => {
-                if let Some(existing) = self.temp_queues.get(name) {
+                if let Some(existing) = self.temp_queues.get(name)
+                    && self
+                        .broker
+                        .get_queue_stats(&self.vhost, &existing.actual_queue)
+                        .is_some()
+                {
                     self.broker
                         .validate_channel_publish(
                             self.conn_id,
@@ -1072,7 +1120,7 @@ impl StompSession {
             self.conn_id,
             ch_id,
             ConsumeOptions {
-                queue: target_queue,
+                queue: target_queue.clone(),
                 consumer_tag,
                 no_local: false,
                 no_ack: matches!(ack_mode, AckMode::Auto),
@@ -1094,6 +1142,7 @@ impl StompSession {
                 channel_id: ch_id,
                 consumer_tag: registered_tag,
                 ack_mode,
+                actual_queue: target_queue,
                 logical_destination,
                 raw_destination: raw_dest.to_owned(),
             },
