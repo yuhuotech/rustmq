@@ -1481,3 +1481,153 @@ async fn grpc_tx_cross_replica_recovery_topic_spoof_rejection_and_go_credential_
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn grpc_telemetry_enforces_acl_when_dynamically_enabled() {
+    use std::collections::BTreeMap;
+
+    use rustmq_core_rocket::constants::{
+        PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS, SYS_FLAG_TRANSACTION_PREPARED_TYPE,
+    };
+    use rustmq_core_rocket::{AclCredential, PutMessageRequest};
+
+    let dir = tempdir().unwrap();
+    let mut cfg = make_cfg(dir.path());
+    cfg.rocketmq.acl_enabled = false;
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+    broker.set_transaction_timing(Duration::from_millis(80), Duration::from_millis(30));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let b_ref = Arc::clone(&broker);
+    let server_task = tokio::spawn(async move {
+        start_grpc_proxy(listener, b_ref, shutdown_rx)
+            .await
+            .unwrap();
+    });
+
+    let mut client = MessagingServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    // Open unauthenticated Telemetry stream while aclEnable=false.
+    let (tele_tx, tele_rx) = tokio::sync::mpsc::channel::<TelemetryCommand>(8);
+    let mut tele_stream = client
+        .telemetry(with_client_id(
+            tokio_stream::wrappers::ReceiverStream::new(tele_rx),
+            "unauth-pre-acl",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+
+    // Register a topic before ACL is enabled and wait for Settings echo.
+    tele_tx
+        .send(TelemetryCommand {
+            status: None,
+            command: Some(telemetry_command::Command::Settings(Settings {
+                client_type: Some(ClientType::Producer as i32),
+                pub_sub: Some(settings::PubSub::Publishing(Publishing {
+                    topics: vec![Resource {
+                        resource_namespace: String::new(),
+                        name: "pre-acl-topic".into(),
+                    }],
+                    max_body_size: 4 * 1024 * 1024,
+                    validate_message_type: false,
+                })),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let first_reply = tokio::time::timeout(Duration::from_secs(2), tele_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        first_reply.command,
+        Some(telemetry_command::Command::Settings(_))
+    ));
+
+    // Dynamically enable ACL at runtime!
+    broker
+        .upsert_acl_account(AclCredential {
+            access_key: "admin-ak".into(),
+            secret_key: "admin-sk".into(),
+            admin: true,
+            default_topic_perm: "PUB|SUB".into(),
+            default_group_perm: "PUB|SUB".into(),
+            topic_perms: BTreeMap::new(),
+            group_perms: BTreeMap::new(),
+        })
+        .unwrap();
+    broker.update_broker_config(BTreeMap::from([("aclEnable".into(), "true".into())]));
+    assert!(broker.acl_enabled());
+
+    // Pre-existing unauthenticated stream tries to register another topic via Settings after aclEnable=true.
+    tele_tx
+        .send(TelemetryCommand {
+            status: None,
+            command: Some(telemetry_command::Command::Settings(Settings {
+                client_type: Some(ClientType::Producer as i32),
+                pub_sub: Some(settings::PubSub::Publishing(Publishing {
+                    topics: vec![Resource {
+                        resource_namespace: String::new(),
+                        name: "post-acl-topic".into(),
+                    }],
+                    max_body_size: 4 * 1024 * 1024,
+                    validate_message_type: false,
+                })),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let second_reply = tokio::time::timeout(Duration::from_secs(2), tele_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        second_reply.command,
+        Some(telemetry_command::Command::Settings(_))
+    ));
+
+    // Create orphaned half transactions on BOTH topics; neither may be leaked to the unauthenticated stream!
+    for topic in ["pre-acl-topic", "post-acl-topic"] {
+        let mut props = BTreeMap::new();
+        props.insert(PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS.into(), "0".into());
+        broker
+            .put_message(PutMessageRequest {
+                producer_group: "unauth-pre-acl".into(),
+                topic: topic.into(),
+                default_topic: None,
+                default_topic_queue_nums: None,
+                queue_id: Some(0),
+                sys_flag: SYS_FLAG_TRANSACTION_PREPARED_TYPE,
+                flag: 0,
+                born_timestamp: rustmq_common::now_millis() as i64,
+                born_host: "127.0.0.1:10000".parse().unwrap(),
+                reconsume_times: 0,
+                body: bytes::Bytes::from_static(b"secret-orphan-tx"),
+                properties: props,
+            })
+            .await
+            .unwrap();
+    }
+
+    let leaked = tokio::time::timeout(Duration::from_millis(350), tele_stream.next()).await;
+    assert!(
+        leaked.is_err(),
+        "unauthenticated pre-existing Telemetry stream must NOT receive orphaned tx checks once aclEnable=true, got {leaked:?}"
+    );
+
+    drop(tele_tx);
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

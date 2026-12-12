@@ -1687,3 +1687,143 @@ async fn rocket_core_tx_id_lookup_multi_topic_pop_retry_client_registry_reset_an
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn delete_retry_topic_releases_fifo_locks_and_clears_retry_pop_offsets() {
+    use rustmq_core_rocket::constants::{PROPERTY_RETRY_TOPIC, PROPERTY_SHARDING_KEY, retry_topic};
+
+    let dir = tempdir().unwrap();
+    let cfg = make_test_config(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    let group = "cg-fifo-retry-del";
+    let topic = "orders-fifo-del";
+    let retry_t = retry_topic(group);
+
+    let mut main_props = BTreeMap::new();
+    main_props.insert(PROPERTY_SHARDING_KEY.into(), "mg-1".into());
+    broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-fifo".into(),
+            topic: topic.into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"main-after-retry"),
+            properties: main_props,
+        })
+        .await
+        .unwrap();
+
+    // Put a revived FIFO retry message directly into %RETRY%{group} (queue 0, offset 0).
+    let mut retry_props = BTreeMap::new();
+    retry_props.insert(PROPERTY_SHARDING_KEY.into(), "mg-1".into());
+    retry_props.insert(PROPERTY_RETRY_TOPIC.into(), topic.into());
+    broker
+        .put_message(PutMessageRequest {
+            producer_group: group.into(),
+            topic: retry_t.clone(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 1,
+            body: Bytes::from_static(b"retry-1"),
+            properties: retry_props.clone(),
+        })
+        .await
+        .unwrap();
+
+    // Pop in FIFO mode: prioritizes %RETRY%{group}, acquires pop_fifo_locks[(group, topic, "mg-1")]
+    // and advances pop_offsets[(group, "%RETRY%...#orders-fifo-del", 0)] to 1.
+    let popped_retry = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: group.into(),
+            topic: topic.into(),
+            queue_id: 0,
+            max_msg_nums: 1,
+            invisible_time_ms: 60_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(popped_retry.items.len(), 1);
+    assert_eq!(popped_retry.items[0].message.body.as_ref(), b"retry-1");
+
+    // Delete %RETRY%{group} while the FIFO retry checkpoint & lock are active!
+    broker.delete_topic(&retry_t).unwrap();
+
+    // Put retry-2 into the recreated %RETRY%{group} at fresh CQ offset 0.
+    broker
+        .put_message(PutMessageRequest {
+            producer_group: group.into(),
+            topic: retry_t.clone(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 1,
+            body: Bytes::from_static(b"retry-2"),
+            properties: retry_props,
+        })
+        .await
+        .unwrap();
+
+    // Must NOT deadlock on stale pop_fifo_locks AND must NOT skip offset 0 via stale pop_offsets!
+    let popped_after = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: group.into(),
+            topic: topic.into(),
+            queue_id: 0,
+            max_msg_nums: 1,
+            invisible_time_ms: 5_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        popped_after.items.len(),
+        1,
+        "deleting %RETRY% topic must release FIFO locks and clear retry pop_offsets"
+    );
+    assert_eq!(popped_after.items[0].message.body.as_ref(), b"retry-2");
+    broker
+        .ack_message(group, topic, &popped_after.items[0].receipt_handle)
+        .unwrap();
+
+    // After acking retry-2, the primary queue FIFO message for "mg-1" must also proceed cleanly.
+    let popped_main = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: group.into(),
+            topic: topic.into(),
+            queue_id: 0,
+            max_msg_nums: 1,
+            invisible_time_ms: 5_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(popped_main.items.len(), 1);
+    assert_eq!(popped_main.items[0].message.body.as_ref(), b"main-after-retry");
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

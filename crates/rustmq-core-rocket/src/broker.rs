@@ -41,8 +41,8 @@ use crate::constants::{
     PROPERTY_TIMER_DELIVER_MS, PROPERTY_TIMER_DEQUEUE_MS, PROPERTY_TIMER_ENQUEUE_MS,
     PROPERTY_TRANSACTION_ID, PROPERTY_TRANSACTION_PREPARED,
     PROPERTY_TRANSACTION_PREPARED_QUEUE_OFFSET, PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX,
-    PULL_SYS_FLAG_COMMIT_OFFSET, PULL_SYS_FLAG_SUSPEND, RMQ_SYS_TIMER_TOPIC,
-    RMQ_SYS_TRANS_HALF_TOPIC, RMQ_SYS_TRANS_OP_HALF_TOPIC, SCHEDULE_TOPIC,
+    PULL_SYS_FLAG_COMMIT_OFFSET, PULL_SYS_FLAG_SUSPEND, RETRY_GROUP_TOPIC_PREFIX,
+    RMQ_SYS_TIMER_TOPIC, RMQ_SYS_TRANS_HALF_TOPIC, RMQ_SYS_TRANS_OP_HALF_TOPIC, SCHEDULE_TOPIC,
     SYS_FLAG_TRANSACTION_COMMIT_TYPE, SYS_FLAG_TRANSACTION_PREPARED_TYPE,
     SYS_FLAG_TRANSACTION_TYPE_MASK, dlq_topic, is_lmq, is_system_topic, qualify_with_namespace,
     retry_topic,
@@ -187,7 +187,7 @@ impl PopCheckpointStore {
         expired
     }
 
-    fn remove_for_topic(&self, topic: &str) -> Vec<String> {
+    fn remove_for_topic(&self, topic: &str) -> Vec<PopCheckPoint> {
         let mut inner = self.inner.lock();
         let handles: Vec<String> = inner
             .by_handle
@@ -195,12 +195,14 @@ impl PopCheckpointStore {
             .filter(|(_, ck)| ck.topic == topic || ck.source_topic == topic)
             .map(|(h, _)| h.clone())
             .collect();
+        let mut removed = Vec::with_capacity(handles.len());
         for h in &handles {
             if let Some(ck) = inner.by_handle.remove(h) {
                 Self::remove_indices(&mut inner, &ck);
+                removed.push(ck);
             }
         }
-        handles
+        removed
     }
 
     fn remove_indices(inner: &mut PopCheckpointInner, ck: &PopCheckPoint) {
@@ -993,11 +995,17 @@ impl RocketMqBroker {
             });
         }
 
+        let retry_prefix = format!("{topic}#");
         let retry_suffix = format!("#{topic}");
         let pop_off_keys: Vec<(String, String, i32)> = self
             .pop_offsets
             .iter()
-            .filter(|e| e.key().1 == topic || e.key().1.ends_with(&retry_suffix))
+            .filter(|e| {
+                let t = e.key().1.as_str();
+                t == topic
+                    || t.starts_with(&retry_prefix)
+                    || (t.starts_with(RETRY_GROUP_TOPIC_PREFIX) && t.ends_with(&retry_suffix))
+            })
             .map(|e| e.key().clone())
             .collect();
         for (g, t, q) in pop_off_keys {
@@ -1008,10 +1016,11 @@ impl RocketMqBroker {
             });
         }
 
-        for handle in self.pop_checkpoints.remove_for_topic(topic) {
+        for ck in self.pop_checkpoints.remove_for_topic(topic) {
+            self.release_fifo_lock(&ck);
             meta_deletes.push(KvBatchOp::Delete {
                 namespace: KvNamespace::RocketMqMeta,
-                key: format!("{KV_PREFIX_POP_CK}{handle}").into_bytes(),
+                key: format!("{KV_PREFIX_POP_CK}{}", ck.receipt_handle).into_bytes(),
             });
         }
 

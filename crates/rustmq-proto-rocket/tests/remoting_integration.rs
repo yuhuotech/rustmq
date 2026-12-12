@@ -1717,6 +1717,67 @@ async fn acl_blocks_non_admin_broker_and_namesrv_mutations_and_cross_topic_reads
         response_code::NO_PERMISSION
     );
 
+    // 4) Remoting END_TRANSACTION enforces PUB ACL on resolved half-tx topic and rejects missing half-tx up front.
+    let send_half = sign_as(
+        "admin-ak",
+        "admin-sk",
+        RemotingCommand::new_request(request_code::SEND_MESSAGE_V2, 11, SerializeType::Json)
+            .with_ext("a", "pg-admin")
+            .with_ext("b", "secret-topic")
+            .with_ext("c", AUTO_CREATE_TOPIC_KEY_TOPIC)
+            .with_ext("d", "4")
+            .with_ext("e", "0")
+            .with_ext(
+                "f",
+                rustmq_core_rocket::constants::SYS_FLAG_TRANSACTION_PREPARED_TYPE.to_string(),
+            )
+            .with_ext("g", now_millis().to_string())
+            .with_ext("h", "0")
+            .with_ext("i", "TRAN_MSG\x01true\x02")
+            .with_body(Bytes::from_static(b"secret-half")),
+    );
+    let half_resp = rpc(&mut br, &send_half).await;
+    assert_eq!(half_resp.code, response_code::SUCCESS);
+    let half_qoff = half_resp.ext_fields.get("queueOffset").unwrap().clone();
+    let half_tx_id = half_resp.ext_fields.get("transactionId").cloned().unwrap_or_default();
+
+    let low_commit = sign_as(
+        "low-ak",
+        "low-sk",
+        RemotingCommand::new_request(request_code::END_TRANSACTION, 12, SerializeType::Json)
+            .with_ext("producerGroup", "pg-admin")
+            .with_ext("tranStateTableOffset", half_qoff.clone())
+            .with_ext("commitLogOffset", "-1")
+            .with_ext(
+                "commitOrRollback",
+                rustmq_core_rocket::constants::SYS_FLAG_TRANSACTION_COMMIT_TYPE.to_string(),
+            )
+            .with_ext("transactionId", half_tx_id.clone()),
+    );
+    assert_eq!(
+        rpc(&mut br, &low_commit).await.code,
+        response_code::NO_PERMISSION,
+        "non-PUB user must be denied Remoting END_TRANSACTION on secret-topic"
+    );
+
+    // Non-existent predicted offset must fail immediately with QUERY_NOT_FOUND when ACL is enabled.
+    let missing_commit = sign_as(
+        "low-ak",
+        "low-sk",
+        RemotingCommand::new_request(request_code::END_TRANSACTION, 13, SerializeType::Json)
+            .with_ext("producerGroup", "pg-admin")
+            .with_ext("tranStateTableOffset", "999999")
+            .with_ext("commitLogOffset", "-1")
+            .with_ext(
+                "commitOrRollback",
+                rustmq_core_rocket::constants::SYS_FLAG_TRANSACTION_COMMIT_TYPE.to_string(),
+            ),
+    );
+    assert_eq!(
+        rpc(&mut br, &missing_commit).await.code,
+        response_code::QUERY_NOT_FOUND
+    );
+
     let _ = shutdown_tx.send(true);
     let _ = ns_task.await;
     let _ = br_task.await;

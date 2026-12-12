@@ -1006,7 +1006,7 @@ impl MessagingService for RocketMqGrpcService {
                                                 false,
                                             )
                                             .is_ok(),
-                                        None => true,
+                                        None => !broker.acl_enabled(),
                                     };
                                     if allowed {
                                         register_grpc_tx_forwarder(
@@ -1040,7 +1040,7 @@ impl MessagingService for RocketMqGrpcService {
                                             true,
                                         )
                                         .is_ok(),
-                                    None => true,
+                                    None => !broker.acl_enabled(),
                                 };
                                 if allowed {
                                     fifo_groups.insert(q_group, fifo);
@@ -1125,12 +1125,20 @@ fn register_grpc_tx_forwarder(
     let ns_isolated = broker.namespace_isolation();
     let handle = tokio::spawn(async move {
         while let Some(ev) = rx.recv().await {
-            if let Some((ref ak, ref dt, ref sig)) = acl_creds
-                && broker_ref
-                    .authorize_grpc_acl(ak, dt, sig, Some(&ev.message.topic), None, true, false)
-                    .is_err()
-            {
-                continue;
+            match &acl_creds {
+                Some((ak, dt, sig)) => {
+                    if broker_ref
+                        .authorize_grpc_acl(ak, dt, sig, Some(&ev.message.topic), None, true, false)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                }
+                None => {
+                    if broker_ref.acl_enabled() {
+                        continue;
+                    }
+                }
             }
             let proto_msg = message_ext_to_proto(&ev.message, None, None, ns_isolated);
             let cmd = TelemetryCommand {
