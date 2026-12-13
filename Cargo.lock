@@ -1438,7 +1438,7 @@ dependencies = [
 
 [[package]]
 name = "rustmq-common"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crc32fast",
  "rcgen",
@@ -1453,7 +1453,7 @@ dependencies = [
 
 [[package]]
 name = "rustmq-config"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rustmq-common",
  "serde",
@@ -1462,7 +1462,7 @@ dependencies = [
 
 [[package]]
 name = "rustmq-core-rmq"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1483,7 +1483,7 @@ dependencies = [
 
 [[package]]
 name = "rustmq-core-rocket"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1507,7 +1507,7 @@ dependencies = [
 
 [[package]]
 name = "rustmq-proto-amqp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1530,7 +1530,7 @@ dependencies = [
 
 [[package]]
 name = "rustmq-proto-amqp10"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "rustmq-common",
@@ -1545,7 +1545,7 @@ dependencies = [
 
 [[package]]
 name = "rustmq-proto-mqtt"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "dashmap",
@@ -1562,7 +1562,7 @@ dependencies = [
 
 [[package]]
 name = "rustmq-proto-rocket"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "dashmap",
@@ -1589,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "rustmq-proto-stomp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "rustmq-common",
@@ -1604,7 +1604,7 @@ dependencies = [
 
 [[package]]
 name = "rustmq-proto-stream"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -1621,7 +1621,7 @@ dependencies = [
 
 [[package]]
 name = "rustmq-raft"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "dashmap",
@@ -1641,7 +1641,7 @@ dependencies = [
 
 [[package]]
 name = "rustmq-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1676,7 +1676,7 @@ dependencies = [
 
 [[package]]
 name = "rustmq-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "bytes",
