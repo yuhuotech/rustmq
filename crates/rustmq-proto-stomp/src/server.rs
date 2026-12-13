@@ -1668,8 +1668,8 @@ impl StompSession {
             });
         }
 
-        append_amqp_properties(&mut frame, &msg.properties);
         frame.push_header("content-length", msg.body.len().to_string());
+        append_amqp_properties(&mut frame, &msg.properties, self.version);
         frame.body = msg.body;
 
         Some(frame)
@@ -2329,7 +2329,7 @@ fn extract_subscribe_arguments(
     Ok((queue_args, consumer_args))
 }
 
-fn append_amqp_properties(frame: &mut StompFrame, props: &BasicProperties) {
+fn append_amqp_properties(frame: &mut StompFrame, props: &BasicProperties, version: StompVersion) {
     if let Some(ct) = &props.content_type {
         frame.push_header("content-type", ct.clone());
     }
@@ -2378,10 +2378,18 @@ fn append_amqp_properties(frame: &mut StompFrame, props: &BasicProperties) {
 
     if let Some(headers) = &props.headers {
         for (k, v) in headers {
-            if matches!(
-                k.as_str(),
-                "subscription" | "message-id" | "ack" | "destination" | "content-length"
-            ) {
+            let wire_key = crate::frame::wire_header_key(k, StompCommand::Message, version);
+            if wire_key.is_empty()
+                || matches!(
+                    wire_key.as_str(),
+                    "subscription"
+                        | "message-id"
+                        | "ack"
+                        | "destination"
+                        | "content-length"
+                        | "redelivered"
+                )
+            {
                 continue;
             }
             frame.push_header(k.clone(), field_value_to_stomp_string(v));

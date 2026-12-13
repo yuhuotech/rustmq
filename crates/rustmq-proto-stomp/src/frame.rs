@@ -398,6 +398,16 @@ impl StompFrameDecoder {
                 if line.is_empty() {
                     break pos;
                 }
+                if line.contains(&b'\0') {
+                    return Err(StompParseError::InvalidHeader(
+                        "header line must not contain NUL byte".to_owned(),
+                    ));
+                }
+                if line.contains(&b'\r') {
+                    return Err(StompParseError::InvalidHeader(
+                        "header line must not contain bare CR byte".to_owned(),
+                    ));
+                }
                 if headers.len() >= MAX_HEADERS {
                     return Err(StompParseError::TooManyHeaders);
                 }
@@ -527,6 +537,15 @@ pub fn parse_frame_with_version(
     StompFrameDecoder::default().decode(buf, version)
 }
 
+/// Returns the wire-encoded/sanitized header key for `command` and `version`.
+pub fn wire_header_key(key: &str, command: StompCommand, version: StompVersion) -> String {
+    if command.uses_header_escaping(version) {
+        encode_header_value(key, version)
+    } else {
+        sanitize_raw_header(key, true)
+    }
+}
+
 /// Serialize a STOMP frame into wire bytes with proper version-specific header escaping and
 /// `content-length` emission.
 pub fn serialize_frame(frame: &StompFrame, version: StompVersion) -> Bytes {
@@ -542,9 +561,17 @@ pub fn serialize_frame(frame: &StompFrame, version: StompVersion) -> Bytes {
     out.put_slice(frame.command.as_str().as_bytes());
     out.put_u8(b'\n');
 
+    if emit_content_length {
+        let len_line = format!("content-length:{}\n", frame.body.len());
+        out.put_slice(len_line.as_bytes());
+    }
+
     for (key, value) in &frame.headers {
         if escape {
             let ek = encode_header_value(key, version);
+            if ek.is_empty() {
+                continue;
+            }
             let ev = encode_header_value(value, version);
             out.put_slice(ek.as_bytes());
             out.put_u8(b':');
@@ -552,17 +579,15 @@ pub fn serialize_frame(frame: &StompFrame, version: StompVersion) -> Bytes {
             out.put_u8(b'\n');
         } else {
             let sk = sanitize_raw_header(key, true);
+            if sk.is_empty() {
+                continue;
+            }
             let sv = sanitize_raw_header(value, false);
             out.put_slice(sk.as_bytes());
             out.put_u8(b':');
             out.put_slice(sv.as_bytes());
             out.put_u8(b'\n');
         }
-    }
-
-    if emit_content_length {
-        let len_line = format!("content-length:{}\n", frame.body.len());
-        out.put_slice(len_line.as_bytes());
     }
 
     out.put_u8(b'\n');
@@ -788,5 +813,63 @@ mod tests {
         };
         assert!(buf_conn.is_empty());
         assert_eq!(dec_conn.header("forged"), None);
+    }
+
+    #[test]
+    fn decoder_rejects_nul_and_bare_cr_in_command_or_headers() {
+        // Raw NUL inside a STOMP 1.2 header key must be rejected instead of accepted as UTF-8.
+        let mut raw_nul_key =
+            BytesMut::from(&b"SEND\ndestination:/queue/a\ncontent-length\x00:0\n\nhi\x00"[..]);
+        assert!(
+            matches!(
+                parse_frame_with_version(&mut raw_nul_key, StompVersion::V1_2),
+                Err(StompParseError::InvalidHeader(_))
+            ),
+            "NUL byte inside header key must be rejected"
+        );
+
+        // Raw NUL inside a header value must also be rejected.
+        let mut raw_nul_val =
+            BytesMut::from(&b"SEND\ndestination:/queue/a\nx-foo:a\x00b\n\nhi\x00"[..]);
+        assert!(
+            matches!(
+                parse_frame_with_version(&mut raw_nul_val, StompVersion::V1_2),
+                Err(StompParseError::InvalidHeader(_))
+            ),
+            "NUL byte inside header value must be rejected"
+        );
+
+        // Bare CR inside a header line (not immediately before LF) must be rejected.
+        let mut raw_bare_cr =
+            BytesMut::from(&b"SEND\ndestination:/queue/a\ncontent-length\r:0\n\nhi\x00"[..]);
+        assert!(
+            matches!(
+                parse_frame_with_version(&mut raw_bare_cr, StompVersion::V1_2),
+                Err(StompParseError::InvalidHeader(_))
+            ),
+            "bare CR inside header line must be rejected"
+        );
+    }
+
+    #[test]
+    fn serialize_frame_drops_empty_sanitized_header_keys() {
+        for (version, bad_key) in [
+            (StompVersion::V1_2, "\0"),
+            (StompVersion::V1_1, "\r"),
+            (StompVersion::V1_0, ":"),
+        ] {
+            let frame = StompFrame::new(StompCommand::Message)
+                .with_header("subscription", "s1")
+                .with_header("message-id", "m1")
+                .with_header("destination", "/queue/q")
+                .with_header(bad_key, "poison")
+                .with_body(Bytes::from_static(b"ok"));
+            let wire = serialize_frame(&frame, version);
+            let mut buf = BytesMut::from(wire.as_ref());
+            let decoded = parse_frame_with_version(&mut buf, version)
+                .expect("serialized frame with bad custom key must still be valid STOMP");
+            assert!(matches!(decoded, Some(StompPacket::Frame(_))));
+            assert!(buf.is_empty());
+        }
     }
 }

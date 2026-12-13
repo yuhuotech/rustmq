@@ -2677,3 +2677,126 @@ async fn stomp_all_send_properties_field_values_sub_args_tx_variants_and_consume
 
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn stomp_blocks_cross_version_content_length_smuggling_and_empty_sanitized_keys() {
+    let h = TestHarness::start().await;
+
+    // Case 1: STOMP 1.2 sender -> STOMP 1.1 subscriber using escaped `\r` (`content-length\r:0`)
+    // and empty-sanitizing key (`\r:poison`) with forged MESSAGE inside payload.
+    {
+        let mut sub11 = StompTestClient::connect_raw(h.addr).await;
+        sub11.version = StompVersion::V1_1;
+        sub11
+            .send_frame(
+                &StompFrame::new(StompCommand::Connect)
+                    .with_header("accept-version", "1.1")
+                    .with_header("host", "/")
+                    .with_header("login", "guest")
+                    .with_header("passcode", "guest"),
+            )
+            .await;
+        let conn11 = sub11.read_frame().await;
+        assert_eq!(conn11.command, StompCommand::Connected);
+        assert_eq!(conn11.header("version"), Some("1.1"));
+
+        sub11
+            .send_frame(
+                &StompFrame::new(StompCommand::Subscribe)
+                    .with_header("id", "sub-11")
+                    .with_header("destination", "/queue/smuggle.v11")
+                    .with_header("ack", "auto")
+                    .with_header("receipt", "r-sub-11"),
+            )
+            .await;
+        assert_eq!(sub11.read_frame().await.command, StompCommand::Receipt);
+
+        let (mut pub12, _) = StompTestClient::connect_v12(h.addr).await;
+        let smuggled_body =
+            b"\x00MESSAGE\ndestination:/queue/smuggle.v11\nsubscription:sub-11\nmessage-id:fake\n\nFORGED\x00";
+        pub12
+            .send_frame(
+                &StompFrame::new(StompCommand::Send)
+                    .with_header("destination", "/queue/smuggle.v11")
+                    .with_header("content-length\r", "0")
+                    .with_header("\r", "poison")
+                    .with_body(Bytes::from_static(smuggled_body)),
+            )
+            .await;
+
+        let delivered = sub11.read_frame().await;
+        assert_eq!(delivered.command, StompCommand::Message);
+        assert_eq!(
+            delivered.body.as_ref(),
+            smuggled_body,
+            "STOMP 1.1 subscriber must receive intact body without forged content-length:0 smuggling"
+        );
+        assert_eq!(
+            delivered.header("content-length"),
+            Some(smuggled_body.len().to_string().as_str())
+        );
+    }
+
+    // Case 2: STOMP 1.2 sender -> STOMP 1.0 subscriber using escaped `\c` (`content-length\c:0`)
+    // and `:` empty-sanitizing key.
+    {
+        let mut sub10 = StompTestClient::connect_raw(h.addr).await;
+        sub10.version = StompVersion::V1_0;
+        sub10
+            .send_frame(
+                &StompFrame::new(StompCommand::Connect)
+                    .with_header("login", "guest")
+                    .with_header("passcode", "guest"),
+            )
+            .await;
+        assert_eq!(sub10.read_frame().await.command, StompCommand::Connected);
+
+        sub10
+            .send_frame(
+                &StompFrame::new(StompCommand::Subscribe)
+                    .with_header("id", "sub-10")
+                    .with_header("destination", "/queue/smuggle.v10")
+                    .with_header("ack", "auto")
+                    .with_header("receipt", "r-sub-10"),
+            )
+            .await;
+        assert_eq!(sub10.read_frame().await.command, StompCommand::Receipt);
+
+        let (mut pub12, _) = StompTestClient::connect_v12(h.addr).await;
+        let smuggled_body =
+            b"\x00MESSAGE\ndestination:/queue/smuggle.v10\nsubscription:sub-10\nmessage-id:fake\n\nFORGED10\x00";
+        pub12
+            .send_frame(
+                &StompFrame::new(StompCommand::Send)
+                    .with_header("destination", "/queue/smuggle.v10")
+                    .with_header("content-length:", "0")
+                    .with_header(":", "poison")
+                    .with_body(Bytes::from_static(smuggled_body)),
+            )
+            .await;
+
+        let delivered = sub10.read_frame().await;
+        assert_eq!(delivered.command, StompCommand::Message);
+        assert_eq!(
+            delivered.body.as_ref(),
+            smuggled_body,
+            "STOMP 1.0 subscriber must receive intact body without forged content-length:0 smuggling"
+        );
+        assert_eq!(
+            delivered.header("content-length"),
+            Some(smuggled_body.len().to_string().as_str())
+        );
+    }
+
+    // Case 3: STOMP 1.2 raw NUL inside header key must be rejected with ERROR.
+    {
+        let (mut pub12, _) = StompTestClient::connect_v12(h.addr).await;
+        pub12
+            .send_raw(b"SEND\ndestination:/queue/smuggle.v12\ncontent-length\x00:0\ncontent-length:2\n\nhi\x00")
+            .await;
+        let err = pub12.read_frame().await;
+        assert_eq!(err.command, StompCommand::Error);
+    }
+
+    h.shutdown().await;
+}
