@@ -1029,3 +1029,84 @@ async fn jwt_principal_is_isolated_from_same_named_local_user_and_user_endpoint_
     broker.close_connection(local_conn_id);
     broker.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn create_binding_returns_location_header_and_nodes_reports_disk_vs_mem_alarms() {
+    let dir = tempdir().unwrap();
+    let broker = open_broker(dir.path(), false);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let srv = tokio::spawn(start_management_server(
+        listener,
+        Arc::clone(&broker),
+        shutdown_rx,
+    ));
+    let admin = Some(("guest", "guest"));
+
+    // Create a queue and bind via POST /api/bindings/%2F/e/amq.direct/q/loc-q
+    let (st_q, _) = http_basic(addr, "PUT", "/api/queues/%2F/loc-q", admin, Some("{}")).await;
+    assert_eq!(st_q, 201);
+
+    // Send raw HTTP request so we can inspect the Location response header.
+    let body_str = r#"{"routing_key":"rk~1","arguments":{"env":"prod"}}"#;
+    let auth_hdr = format!("Basic {}", BASE64.encode(b"guest:guest"));
+    let req = format!(
+        "POST /api/bindings/%2F/e/amq.direct/q/loc-q HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {auth_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+        body_str.len()
+    );
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.unwrap();
+    let resp_text = String::from_utf8_lossy(&resp);
+    let (head, _) = resp_text.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 201"), "expected 201 Created: {head}");
+    let location = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.eq_ignore_ascii_case("location") {
+                Some(v.trim().to_owned())
+            } else {
+                None
+            }
+        })
+        .expect("POST /api/bindings must return Location header");
+    assert!(
+        !location.is_empty(),
+        "Location header must contain the binding properties_key"
+    );
+
+    // Location must directly resolve the created binding via GET.
+    let (st_get, _) = http_basic(
+        addr,
+        "GET",
+        &format!("/api/bindings/%2F/e/amq.direct/q/loc-q/{location}"),
+        admin,
+        None,
+    )
+    .await;
+    assert_eq!(st_get, 200, "GET using Location '{location}' must return 200");
+
+    // /api/nodes must distinguish disk_free_alarm from mem_alarm.
+    broker.set_blocked(true, "disk_free_alarm");
+    let (st_n1, body_n1) = http_basic(addr, "GET", "/api/nodes", admin, None).await;
+    assert_eq!(st_n1, 200);
+    let nodes1: JsonValue = serde_json::from_str(&body_n1).unwrap();
+    assert_eq!(
+        nodes1[0]["disk_free_alarm"],
+        JsonValue::Bool(true),
+        "disk alarm must set disk_free_alarm=true: {body_n1}"
+    );
+    assert_eq!(
+        nodes1[0]["mem_alarm"],
+        JsonValue::Bool(false),
+        "disk-only alarm must keep mem_alarm=false: {body_n1}"
+    );
+
+    broker.set_blocked(false, "");
+    let _ = shutdown_tx.send(true);
+    let _ = srv.await;
+    broker.shutdown().await.unwrap();
+}

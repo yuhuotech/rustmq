@@ -13,7 +13,7 @@ use rustmq_core_rmq::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
@@ -29,6 +29,8 @@ use crate::method::AmqpMethod;
 
 const DEFAULT_CHANNEL_MAX: u16 = 2047;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_TLS_HANDSHAKES: usize = 256;
 const MAX_MESSAGE_BODY_SIZE: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Default)]
@@ -150,6 +152,7 @@ pub async fn start_amqps_server(
     let local_addr = listener.local_addr()?;
     info!(addr = %local_addr, "AMQPS (TLS) listener started");
     let mut conns = tokio::task::JoinSet::new();
+    let hs_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TLS_HANDSHAKES));
 
     loop {
         while conns.try_join_next().is_some() {}
@@ -161,11 +164,21 @@ pub async fn start_amqps_server(
                         let acceptor = tls_acceptor.clone();
                         let broker_ref = Arc::clone(&broker);
                         let mut conn_shutdown = shutdown.clone();
+                        let sem = Arc::clone(&hs_sem);
                         conns.spawn(async move {
+                            let hs_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+                            let permit = tokio::select! {
+                                res = tokio::time::timeout_at(hs_deadline, sem.acquire_owned()) => match res {
+                                    Ok(Ok(p)) => p,
+                                    _ => return,
+                                },
+                                _ = conn_shutdown.changed() => return,
+                            };
                             let hs = tokio::select! {
-                                res = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp_stream)) => Some(res),
+                                res = tokio::time::timeout_at(hs_deadline, acceptor.accept(tcp_stream)) => Some(res),
                                 _ = conn_shutdown.changed() => None,
                             };
+                            drop(permit);
                             let tls_stream = match hs {
                                 Some(Ok(Ok(s))) => s,
                                 Some(Ok(Err(e))) => {
@@ -475,6 +488,44 @@ where
         .await;
         return Ok(());
     }
+    if server_frame_max != 0 && client_frame_max > server_frame_max {
+        let _ = await_handshake(
+            handshake_deadline,
+            &mut shutdown,
+            send_connection_close(
+                &mut stream,
+                &AmqpError::hard(
+                    reply_code::NOT_ALLOWED,
+                    10,
+                    31,
+                    format!(
+                        "NOT_ALLOWED - frame_max {client_frame_max} exceeds server frame_max {server_frame_max}"
+                    ),
+                ),
+            ),
+        )
+        .await;
+        return Ok(());
+    }
+    if DEFAULT_CHANNEL_MAX != 0 && client_channel_max > DEFAULT_CHANNEL_MAX {
+        let _ = await_handshake(
+            handshake_deadline,
+            &mut shutdown,
+            send_connection_close(
+                &mut stream,
+                &AmqpError::hard(
+                    reply_code::NOT_ALLOWED,
+                    10,
+                    31,
+                    format!(
+                        "NOT_ALLOWED - channel_max {client_channel_max} exceeds server channel_max {DEFAULT_CHANNEL_MAX}"
+                    ),
+                ),
+            ),
+        )
+        .await;
+        return Ok(());
+    }
 
     let channel_max = negotiate_u16(DEFAULT_CHANNEL_MAX, client_channel_max);
     let frame_max = negotiate_u32(server_frame_max, client_frame_max);
@@ -563,6 +614,7 @@ where
         broker: Arc::clone(&broker),
         conn_id,
     };
+    let mut force_close_rx = broker.subscribe_connection_close(conn_id);
 
     match await_handshake(
         handshake_deadline,
@@ -586,6 +638,17 @@ where
     let (mut read_half, write_half) = tokio::io::split(stream);
     let mut writer = BufWriter::with_capacity(64 * 1024, write_half);
 
+    if force_close_rx.as_ref().is_none_or(|rx| *rx.borrow()) {
+        let err = AmqpError::hard(
+            reply_code::CONNECTION_FORCED,
+            0,
+            0,
+            "CONNECTION_FORCED - closed via management plugin",
+        );
+        send_connection_close(&mut writer, &err).await;
+        return Ok(());
+    }
+
     let (inbound_tx, mut inbound_rx) = mpsc::channel::<std::result::Result<RawFrame, FrameReadError>>(256);
     let reader_task = tokio::spawn(async move {
         loop {
@@ -606,7 +669,6 @@ where
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<(u16, u64, ChannelEvent)>();
     let mut blocked_rx = broker.subscribe_blocked();
-    let mut force_close_rx = broker.subscribe_connection_close(conn_id);
     let mut is_currently_blocked = false;
 
     // Immediately inform newly opened connection if broker is already blocked.
@@ -656,7 +718,7 @@ where
                 match maybe_in {
                     Some(Ok(frame)) => {
                         last_inbound_at = Instant::now();
-                        match handle_inbound_frame(&mut session_ctx, &mut writer, frame).await {
+                        match handle_inbound_frame(&mut session_ctx, &mut writer, &mut event_rx, frame).await {
                             Ok(true) => {}
                             Ok(false) => break, // Clean Connection.Close
                             Err(e) => {
@@ -690,7 +752,7 @@ where
                         Err(_) => break,
                     }
                 }
-                if writer.flush().await.is_err() {
+                if flush_timed(&mut writer).await.is_err() {
                     break;
                 }
             }
@@ -700,8 +762,8 @@ where
                     warn!(conn_id, peer = %peer_addr, heartbeat, "missed AMQP heartbeat timeout; closing connection");
                     break;
                 }
-                if write_frame(&mut writer, &RawFrame::heartbeat()).await.is_err()
-                    || writer.flush().await.is_err()
+                if write_frame_timed(&mut writer, &RawFrame::heartbeat()).await.is_err()
+                    || flush_timed(&mut writer).await.is_err()
                 {
                     break;
                 }
@@ -732,7 +794,7 @@ where
                     None => std::future::pending().await,
                 }
             } => {
-                if res.is_ok() && force_close_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                if res.is_err() || force_close_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
                     let err = AmqpError::hard(
                         reply_code::CONNECTION_FORCED,
                         0,
@@ -800,6 +862,7 @@ fn resolve_channel_queue(
 async fn handle_inbound_frame<W: AsyncWrite + Unpin>(
     ctx: &mut SessionContext<'_>,
     writer: &mut W,
+    event_rx: &mut mpsc::UnboundedReceiver<(u16, u64, ChannelEvent)>,
     frame: RawFrame,
 ) -> std::io::Result<bool> {
     if frame.frame_type == FRAME_HEARTBEAT {
@@ -950,7 +1013,7 @@ async fn handle_inbound_frame<W: AsyncWrite + Unpin>(
                 return Ok(false);
             }
 
-            let res = handle_channel_method(ctx, writer, channel, method).await;
+            let res = handle_channel_method(ctx, writer, event_rx, channel, method).await;
             match res {
                 Ok(keep_open) => Ok(keep_open),
                 Err(err) => apply_amqp_error(ctx, writer, channel, err).await,
@@ -1092,9 +1155,31 @@ async fn finish_publish(
     ctx.broker.basic_publish(ctx.conn_id, channel, req).await
 }
 
+async fn drain_pending_events<W: AsyncWrite + Unpin>(
+    ctx: &SessionContext<'_>,
+    writer: &mut W,
+    event_rx: &mut mpsc::UnboundedReceiver<(u16, u64, ChannelEvent)>,
+    flush_if_non_empty: bool,
+) -> RmqResult<()> {
+    let mut wrote = false;
+    while let Ok(ev) = event_rx.try_recv() {
+        send_channel_event(ctx, writer, ev)
+            .await
+            .map_err(|e| AmqpError::internal(e.to_string()))?;
+        wrote = true;
+    }
+    if flush_if_non_empty && wrote {
+        flush_timed(writer)
+            .await
+            .map_err(|e| AmqpError::internal(e.to_string()))?;
+    }
+    Ok(())
+}
+
 async fn handle_channel_method<W: AsyncWrite + Unpin>(
     ctx: &mut SessionContext<'_>,
     writer: &mut W,
+    event_rx: &mut mpsc::UnboundedReceiver<(u16, u64, ChannelEvent)>,
     channel: u16,
     method: AmqpMethod,
 ) -> RmqResult<bool> {
@@ -1379,6 +1464,9 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
             ..
         } => {
             let queue = resolve_channel_queue(ctx, channel, queue, 60, 20)?;
+            // Flush prior channel events before starting the new consumer so its initial
+            // deliveries always follow Basic.ConsumeOk without interleaving earlier events.
+            drain_pending_events(ctx, writer, event_rx, nowait).await?;
             let tag = ctx.broker.basic_consume(
                 ctx.conn_id,
                 channel,
@@ -1408,6 +1496,8 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
             let tag = ctx
                 .broker
                 .basic_cancel(ctx.conn_id, channel, &consumer_tag)?;
+            // Flush any deliveries already dispatched before cancel so none arrive after CancelOk.
+            drain_pending_events(ctx, writer, event_rx, nowait).await?;
             if !nowait {
                 send_method_and_flush(
                     writer,
@@ -1439,11 +1529,13 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
         }
         AmqpMethod::BasicGet { queue, no_ack, .. } => {
             let queue = resolve_channel_queue(ctx, channel, queue, 60, 70)?;
-            match ctx
+            let got = ctx
                 .broker
                 .basic_get(ctx.conn_id, channel, &queue, no_ack)
-                .await?
-            {
+                .await?;
+            // Flush any pending events with lower delivery tags before Basic.GetOk / Basic.GetEmpty.
+            drain_pending_events(ctx, writer, event_rx, false).await?;
+            match got {
                 Some(msg) => {
                     let ok_method = AmqpMethod::BasicGetOk {
                         delivery_tag: msg.delivery_tag,
@@ -1462,8 +1554,7 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
                     )
                     .await
                     .map_err(|e| AmqpError::internal(e.to_string()))?;
-                    writer
-                        .flush()
+                    flush_timed(writer)
                         .await
                         .map_err(|e| AmqpError::internal(e.to_string()))?;
                 }
@@ -1508,6 +1599,8 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
             ctx.broker.basic_recover(ctx.conn_id, channel, requeue)?;
         }
         AmqpMethod::BasicRecover { requeue } => {
+            // Flush pre-recover events BEFORE basic_recover so redeliveries follow Basic.RecoverOk.
+            drain_pending_events(ctx, writer, event_rx, false).await?;
             ctx.broker.basic_recover(ctx.conn_id, channel, requeue)?;
             send_method_and_flush(writer, channel, &AmqpMethod::BasicRecoverOk)
                 .await
@@ -1533,6 +1626,8 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
         }
         AmqpMethod::TxCommit => {
             ctx.broker.tx_commit(ctx.conn_id, channel).await?;
+            // Flush Basic.Return / deliveries emitted during tx_commit BEFORE Tx.CommitOk.
+            drain_pending_events(ctx, writer, event_rx, false).await?;
             send_method_and_flush(writer, channel, &AmqpMethod::TxCommitOk)
                 .await
                 .map_err(|e| AmqpError::internal(e.to_string()))?;
@@ -1637,7 +1732,7 @@ async fn send_channel_event<W: AsyncWrite + Unpin>(
             delivery_tag,
             multiple,
         } => {
-            write_frame(
+            write_frame_timed(
                 writer,
                 &RawFrame::method(
                     channel,
@@ -1654,7 +1749,7 @@ async fn send_channel_event<W: AsyncWrite + Unpin>(
             delivery_tag,
             multiple,
         } => {
-            write_frame(
+            write_frame_timed(
                 writer,
                 &RawFrame::method(
                     channel,
@@ -1670,7 +1765,7 @@ async fn send_channel_event<W: AsyncWrite + Unpin>(
         }
         ChannelEvent::ConsumerCancelled { consumer_tag } => {
             if ctx.client_caps.consumer_cancel_notify {
-                write_frame(
+                write_frame_timed(
                     writer,
                     &RawFrame::method(
                         channel,
@@ -1689,6 +1784,25 @@ async fn send_channel_event<W: AsyncWrite + Unpin>(
     }
 }
 
+async fn write_frame_timed<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &RawFrame,
+) -> std::io::Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, write_frame(writer, frame))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "AMQP frame write timed out")
+        })?
+}
+
+async fn flush_timed<W: AsyncWrite + Unpin>(writer: &mut W) -> std::io::Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, writer.flush())
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "AMQP writer flush timed out")
+        })?
+}
+
 async fn send_content_frames<W: AsyncWrite + Unpin>(
     writer: &mut W,
     channel: u16,
@@ -1697,16 +1811,16 @@ async fn send_content_frames<W: AsyncWrite + Unpin>(
     body: &Bytes,
     frame_max: u32,
 ) -> std::io::Result<()> {
-    write_frame(writer, &RawFrame::method(channel, method.encode())).await?;
+    write_frame_timed(writer, &RawFrame::method(channel, method.encode())).await?;
     let header_payload = encode_content_header(&ContentHeader {
         class_id: BASIC_CLASS_ID,
         weight: 0,
         body_size: body.len() as u64,
         properties: properties.clone(),
     });
-    write_frame(writer, &RawFrame::header(channel, header_payload)).await?;
+    write_frame_timed(writer, &RawFrame::header(channel, header_payload)).await?;
     for body_frame in split_body_frames(channel, body, frame_max) {
-        write_frame(writer, &body_frame).await?;
+        write_frame_timed(writer, &body_frame).await?;
     }
     Ok(())
 }
@@ -1716,8 +1830,8 @@ async fn send_method_and_flush<W: AsyncWrite + Unpin>(
     channel: u16,
     method: &AmqpMethod,
 ) -> std::io::Result<()> {
-    write_frame(writer, &RawFrame::method(channel, method.encode())).await?;
-    writer.flush().await
+    write_frame_timed(writer, &RawFrame::method(channel, method.encode())).await?;
+    flush_timed(writer).await
 }
 
 async fn send_connection_close<W: AsyncWrite + Unpin>(writer: &mut W, err: &AmqpError) {
@@ -1864,14 +1978,11 @@ fn negotiate_u32(server: u32, client: u32) -> u32 {
     }
 }
 
-fn negotiate_heartbeat(server: u16, client: u16) -> u16 {
-    if client == 0 {
-        0
-    } else if server == 0 {
-        client
-    } else {
-        server.min(client)
-    }
+/// Per AMQP 0-9-1 and RabbitMQ (`rabbit_reader.erl`), `Connection.TuneOk.heartbeat`
+/// is the final value chosen by the client after observing the server's `Connection.Tune`
+/// suggestion; honoring `client` directly guarantees client and server timers never diverge.
+fn negotiate_heartbeat(_server: u16, client: u16) -> u16 {
+    client
 }
 
 #[cfg(test)]
@@ -1879,11 +1990,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn negotiate_heartbeat_honors_client_when_server_is_zero() {
+    fn negotiate_heartbeat_honors_client_tune_ok_value() {
         assert_eq!(negotiate_heartbeat(0, 30), 30);
         assert_eq!(negotiate_heartbeat(60, 0), 0);
         assert_eq!(negotiate_heartbeat(60, 15), 15);
-        assert_eq!(negotiate_heartbeat(15, 60), 15);
+        assert_eq!(negotiate_heartbeat(15, 60), 60);
     }
 
     #[test]

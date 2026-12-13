@@ -48,6 +48,8 @@ impl BackpressureState {
         rss_bytes: Option<u64>,
         max_memory_bytes: u64,
     ) -> Option<bool> {
+        let prev_disk = self.disk_blocked;
+        let prev_mem = self.mem_blocked;
         let was_blocked = self.is_blocked();
         let disk_unblock = (disk_watermark - DISK_HYSTERESIS_MARGIN).max(0.0);
         let mem_ratio = rss_bytes.map(|rss| (rss as f64) / (max_memory_bytes.max(1) as f64));
@@ -68,23 +70,27 @@ impl BackpressureState {
         }
 
         let now_blocked = self.is_blocked();
+        let flags_changed = self.disk_blocked != prev_disk || self.mem_blocked != prev_mem;
         if now_blocked {
-            if !was_blocked {
-                self.reason = if self.disk_blocked {
-                    format!(
+            if !was_blocked || flags_changed {
+                let mut parts = Vec::new();
+                if self.disk_blocked {
+                    parts.push(format!(
                         "disk watermark exceeded ({:.1}% >= {:.1}%)",
                         disk_ratio.unwrap_or(0.0) * 100.0,
                         disk_watermark * 100.0
-                    )
-                } else {
-                    format!(
+                    ));
+                }
+                if self.mem_blocked {
+                    parts.push(format!(
                         "memory watermark exceeded ({} / {} bytes, {:.1}% >= {:.0}%)",
                         rss_bytes.unwrap_or(0),
                         max_memory_bytes,
                         mem_ratio.unwrap_or(0.0) * 100.0,
                         MEMORY_BLOCK_RATIO * 100.0
-                    )
-                };
+                    ));
+                }
+                self.reason = parts.join("; ");
             }
         } else {
             self.reason.clear();
@@ -124,11 +130,18 @@ pub fn spawn_resource_watchdog(
             .await
             .unwrap_or((None, None));
 
-            match state.update(disk_ratio, disk_watermark, rss_bytes, max_memory_bytes) {
+            let prev_alarms = (state.mem_blocked, state.disk_blocked);
+            let transition = state.update(disk_ratio, disk_watermark, rss_bytes, max_memory_bytes);
+            let new_alarms = (state.mem_blocked, state.disk_blocked);
+            match transition {
                 Some(true) => {
                     warn!(reason = %state.reason, "activating broker backpressure");
                     if let Some(b) = &rmq {
-                        b.set_blocked(true, state.reason.clone());
+                        b.set_resource_alarms(
+                            state.mem_blocked,
+                            state.disk_blocked,
+                            state.reason.clone(),
+                        );
                     }
                     if let Some(b) = &rocket {
                         b.set_system_busy(true);
@@ -141,10 +154,19 @@ pub fn spawn_resource_watchdog(
                         "resource utilization recovered, releasing broker backpressure"
                     );
                     if let Some(b) = &rmq {
-                        b.set_blocked(false, "");
+                        b.set_resource_alarms(false, false, "");
                     }
                     if let Some(b) = &rocket {
                         b.set_system_busy(false);
+                    }
+                }
+                None if new_alarms != prev_alarms => {
+                    if let Some(b) = &rmq {
+                        b.set_resource_alarms(
+                            state.mem_blocked,
+                            state.disk_blocked,
+                            state.reason.clone(),
+                        );
                     }
                 }
                 None => {}
@@ -316,6 +338,11 @@ map auto_home     1000000    750000    250000      75% /Volumes/My Data Disk
         assert_eq!(st.update(Some(0.82), 0.85, Some(900), 1000), None);
         assert_eq!(st.update(Some(0.75), 0.85, Some(900), 1000), None);
         assert!(st.is_blocked());
+        assert!(
+            st.reason.contains("memory") && !st.reason.contains("disk"),
+            "reason must update when disk clears while memory stays blocked, got: {}",
+            st.reason
+        );
 
         // Clear memory below 70% -> fully recovers and clears reason.
         assert_eq!(st.update(Some(0.75), 0.85, Some(600), 1000), Some(false));

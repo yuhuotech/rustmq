@@ -1712,3 +1712,225 @@ async fn scripted_mock_amqp_peers_cover_client_errors_and_effective_dest_variant
     shovel_mgr.join().await;
     fed_mgr.join().await;
 }
+
+#[tokio::test]
+async fn federation_safety_ipv6_uri_unroutable_queue_headers_args_unbind_and_basic_cancel() {
+    use rustmq_proto_amqp::shovel_federation::parse_amqp_uri;
+
+    // 1. IPv6 URI with trailing garbage after ']' must be rejected.
+    assert!(
+        parse_amqp_uri("amqp://[::1]garbage/").is_err(),
+        "IPv6 URI with trailing garbage must fail to parse"
+    );
+
+    let dir_up = tempdir().unwrap();
+    let dir_dn = tempdir().unwrap();
+    let up_broker = open_broker(dir_up.path(), 1);
+    let dn_broker = open_broker(dir_dn.path(), 2);
+
+    // Start AMQP server on upstream broker.
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let (up_shut_tx, up_shut_rx) = watch::channel(false);
+    let up_srv = tokio::spawn(rustmq_proto_amqp::start_amqp_server(
+        up_listener,
+        Arc::clone(&up_broker),
+        up_shut_rx,
+    ));
+
+    // 2. Queue Federation MUST NOT silently ACK/drop messages when downstream queue does not exist yet.
+    up_broker
+        .declare_queue(None, None, "/", "q.fed.safe", QueueDeclareOptions::default())
+        .unwrap();
+    up_broker
+        .internal_link_publish(
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "q.fed.safe".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"must-not-lose"),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 3. Exchange Federation on a `headers` exchange must forward binding arguments AND sync unbinds.
+    up_broker
+        .declare_exchange(
+            None,
+            "/",
+            "ex.fed.hdr",
+            ExchangeDeclareOptions {
+                exchange_type: "headers".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    dn_broker
+        .declare_exchange(
+            None,
+            "/",
+            "ex.fed.hdr",
+            ExchangeDeclareOptions {
+                exchange_type: "headers".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    dn_broker
+        .declare_queue(None, None, "/", "q.dn.hdr", QueueDeclareOptions::default())
+        .unwrap();
+    let mut bind_args = FieldTable::new();
+    bind_args.insert("x-match".into(), FieldValue::LongString("all".into()));
+    bind_args.insert("region".into(), FieldValue::LongString("cn".into()));
+    dn_broker
+        .bind_queue(
+            None,
+            None,
+            "/",
+            "q.dn.hdr",
+            "ex.fed.hdr",
+            "",
+            bind_args.clone(),
+        )
+        .unwrap();
+
+    // 4. Mock peer sending Basic.Cancel must NOT receive bogus Channel.CloseOk back.
+    let mock_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_l.local_addr().unwrap();
+    let mock_cancel_task = tokio::spawn(async move {
+        let (mut s, _) = mock_l.accept().await.unwrap();
+        mock_peer_handshake(&mut s, false, false).await;
+        mock_peer_accept_qos_and_consume(&mut s).await;
+        write_frame(
+            &mut s,
+            &RawFrame::method(
+                1,
+                AmqpMethod::BasicCancel {
+                    consumer_tag: "ct-mock".into(),
+                    nowait: true,
+                }
+                .encode(),
+            ),
+        )
+        .await
+        .unwrap();
+        s.flush().await.unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut s, 131_072))
+            .await
+            .expect("client should close after Basic.Cancel");
+        assert!(
+            matches!(next, Err(rustmq_proto_amqp::frame::FrameReadError::Eof)),
+            "client must NOT send Channel.CloseOk in response to Basic.Cancel(nowait=true), got {next:?}"
+        );
+    });
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let fed_mgr = FederationManager::start(
+        vec![
+            FederationUpstreamConfig {
+                name: "fed-q-safe".into(),
+                vhost: "/".into(),
+                uri: format!("amqp://guest:guest@{up_addr}/"),
+                exchange: String::new(),
+                queue: "q.fed.safe".into(),
+                max_hops: 1,
+            },
+            FederationUpstreamConfig {
+                name: "fed-ex-hdr".into(),
+                vhost: "/".into(),
+                uri: format!("amqp://guest:guest@{up_addr}/"),
+                exchange: "ex.fed.hdr".into(),
+                queue: String::new(),
+                max_hops: 1,
+            },
+        ],
+        Arc::clone(&dn_broker),
+        stop_rx.clone(),
+    );
+    let shovel_mgr = ShovelManager::start(
+        vec![ShovelConfig {
+            name: "shovel-cancel-check".into(),
+            vhost: "/".into(),
+            src_uri: format!("amqp://guest:guest@{mock_addr}/"),
+            src_queue: "q.src".into(),
+            dest_uri: "local".into(),
+            dest_exchange: String::new(),
+            dest_routing_key: String::new(),
+            dest_queue: "q.dn.hdr".into(),
+        }],
+        Arc::clone(&dn_broker),
+        stop_rx,
+    );
+
+    mock_cancel_task.await.unwrap();
+
+    // Let queue federation attempt delivery while local q.fed.safe is still missing.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Now declare local q.fed.safe: the message MUST still exist upstream and now arrive downstream!
+    dn_broker
+        .declare_queue(None, None, "/", "q.fed.safe", QueueDeclareOptions::default())
+        .unwrap();
+    assert!(
+        wait_for_queue_depth(&dn_broker, "/", "q.fed.safe", 1, Duration::from_secs(3)).await,
+        "queue federation must not lose unroutable message when local queue is initially missing"
+    );
+
+    // Wait for headers exchange federation link to establish and forward binding args.
+    let mut matching_hdrs = FieldTable::new();
+    matching_hdrs.insert("region".into(), FieldValue::LongString("cn".into()));
+    let matching_props = BasicProperties {
+        headers: Some(matching_hdrs),
+        ..Default::default()
+    };
+
+    // Give sync tick a moment then publish on upstream headers exchange.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    up_broker
+        .internal_link_publish(
+            "/",
+            PublishRequest {
+                exchange: "ex.fed.hdr".into(),
+                routing_key: String::new(),
+                mandatory: false,
+                immediate: false,
+                properties: matching_props.clone(),
+                body: Bytes::from_static(b"hdr-match"),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        wait_for_queue_depth(&dn_broker, "/", "q.dn.hdr", 1, Duration::from_secs(3)).await,
+        "headers exchange federation must forward binding arguments to upstream"
+    );
+
+    // Now unbind local queue and verify upstream federation queue unbinds the headers binding!
+    dn_broker
+        .unbind_queue(None, None, "/", "q.dn.hdr", "ex.fed.hdr", "", &bind_args)
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let up_bindings = up_broker.list_exchange_source_bindings("/", "ex.fed.hdr");
+        let has_hdr_binding = up_bindings
+            .iter()
+            .any(|b| b.arguments.get("region") == Some(&FieldValue::LongString("cn".into())));
+        if !has_hdr_binding {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "upstream headers binding was never unbound after local unbind: {up_bindings:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    stop_tx.send_replace(true);
+    shovel_mgr.join().await;
+    fed_mgr.join().await;
+    up_shut_tx.send_replace(true);
+    let _ = up_srv.await;
+}

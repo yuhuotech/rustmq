@@ -1757,3 +1757,331 @@ async fn amqps_tls_handshake_failure_and_shutdown_during_pending_handshake() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn event_ordering_immediate_reject_tune_ok_bounds_and_unlimited_frame_split() {
+    use rustmq_proto_amqp::frame::split_body_frames;
+
+    // 1. split_body_frames with frame_max == 0 (unlimited) must not fragment into 1-byte frames.
+    let body = Bytes::from(vec![b'a'; 2048]);
+    let frames = split_body_frames(1, &body, 0);
+    assert_eq!(
+        frames.len(),
+        1,
+        "frame_max=0 means unlimited; must not split into 1-byte frames"
+    );
+
+    let dir = tempdir().unwrap();
+    let broker = open_test_broker(dir.path());
+
+    // 2. Connection.TuneOk exceeding server frame_max or channel_max must be rejected (NOT_ALLOWED).
+    {
+        let (mut client, _tx, handle) = spawn_duplex_session(Arc::clone(&broker), None);
+        client.write_all(&AMQP_PROTOCOL_HEADER).await.unwrap();
+        let _ = recv_method(&mut client).await;
+        send_method(
+            &mut client,
+            0,
+            &AmqpMethod::ConnectionStartOk {
+                client_properties: FieldTable::new(),
+                mechanism: "PLAIN".into(),
+                response: b"\0guest\0guest".to_vec(),
+                locale: "en_US".into(),
+            },
+        )
+        .await;
+        let (_, tune) = recv_method(&mut client).await;
+        let (srv_ch_max, srv_frame_max) = match tune {
+            AmqpMethod::ConnectionTune {
+                channel_max,
+                frame_max,
+                ..
+            } => (channel_max, frame_max),
+            other => panic!("expected Connection.Tune, got {other:?}"),
+        };
+        send_method(
+            &mut client,
+            0,
+            &AmqpMethod::ConnectionTuneOk {
+                channel_max: srv_ch_max,
+                frame_max: srv_frame_max + 4096,
+                heartbeat: 0,
+            },
+        )
+        .await;
+        let (_, close) = recv_method(&mut client).await;
+        assert!(
+            matches!(
+                close,
+                AmqpMethod::ConnectionClose { reply_code: rc, .. } if rc == reply_code::NOT_ALLOWED
+            ),
+            "expected NOT_ALLOWED when TuneOk frame_max exceeds server limit, got {close:?}"
+        );
+        handle.await.unwrap().unwrap();
+    }
+
+    {
+        let (mut client, _tx, handle) = spawn_duplex_session(Arc::clone(&broker), None);
+        client.write_all(&AMQP_PROTOCOL_HEADER).await.unwrap();
+        let _ = recv_method(&mut client).await;
+        send_method(
+            &mut client,
+            0,
+            &AmqpMethod::ConnectionStartOk {
+                client_properties: FieldTable::new(),
+                mechanism: "PLAIN".into(),
+                response: b"\0guest\0guest".to_vec(),
+                locale: "en_US".into(),
+            },
+        )
+        .await;
+        let (_, tune) = recv_method(&mut client).await;
+        let (srv_ch_max, srv_frame_max) = match tune {
+            AmqpMethod::ConnectionTune {
+                channel_max,
+                frame_max,
+                ..
+            } => (channel_max, frame_max),
+            other => panic!("expected Connection.Tune, got {other:?}"),
+        };
+        send_method(
+            &mut client,
+            0,
+            &AmqpMethod::ConnectionTuneOk {
+                channel_max: srv_ch_max + 1,
+                frame_max: srv_frame_max,
+                heartbeat: 0,
+            },
+        )
+        .await;
+        let (_, close) = recv_method(&mut client).await;
+        assert!(
+            matches!(
+                close,
+                AmqpMethod::ConnectionClose { reply_code: rc, .. } if rc == reply_code::NOT_ALLOWED
+            ),
+            "expected NOT_ALLOWED when TuneOk channel_max exceeds server limit, got {close:?}"
+        );
+        handle.await.unwrap().unwrap();
+    }
+
+    // 3. Basic.Publish(immediate=true) must be rejected with 540 NOT_IMPLEMENTED.
+    {
+        let (mut client, _tx, handle) = spawn_duplex_session(Arc::clone(&broker), None);
+        do_handshake(&mut client, FieldTable::new(), 0, 0, 0).await;
+        open_channel(&mut client, 1).await;
+        send_method(
+            &mut client,
+            1,
+            &AmqpMethod::BasicPublish {
+                reserved_1: 0,
+                exchange: String::new(),
+                routing_key: "q.imm".into(),
+                mandatory: false,
+                immediate: true,
+            },
+        )
+        .await;
+        let hdr = encode_content_header(&ContentHeader {
+            class_id: BASIC_CLASS_ID,
+            weight: 0,
+            body_size: 2,
+            properties: BasicProperties::default(),
+        });
+        write_frame(&mut client, &RawFrame::header(1, hdr))
+            .await
+            .unwrap();
+        write_frame(&mut client, &RawFrame::body(1, Bytes::from_static(b"hi")))
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        let (_, close) = recv_method(&mut client).await;
+        assert!(
+            matches!(
+                close,
+                AmqpMethod::ConnectionClose { reply_code: rc, .. } if rc == reply_code::NOT_IMPLEMENTED
+            ),
+            "expected NOT_IMPLEMENTED (540) for immediate=true publish, got {close:?}"
+        );
+        handle.await.unwrap().unwrap();
+    }
+
+    // 4. Tx.Commit must emit Basic.Return BEFORE Tx.CommitOk for mandatory unroutable publish.
+    {
+        let (mut client, _tx, handle) = spawn_duplex_session(Arc::clone(&broker), None);
+        do_handshake(&mut client, FieldTable::new(), 0, 0, 0).await;
+        open_channel(&mut client, 1).await;
+        send_method(&mut client, 1, &AmqpMethod::TxSelect).await;
+        assert!(matches!(recv_method(&mut client).await.1, AmqpMethod::TxSelectOk));
+
+        send_method(
+            &mut client,
+            1,
+            &AmqpMethod::BasicPublish {
+                reserved_1: 0,
+                exchange: String::new(),
+                routing_key: "no.such.queue.tx".into(),
+                mandatory: true,
+                immediate: false,
+            },
+        )
+        .await;
+        let hdr = encode_content_header(&ContentHeader {
+            class_id: BASIC_CLASS_ID,
+            weight: 0,
+            body_size: 3,
+            properties: BasicProperties::default(),
+        });
+        write_frame(&mut client, &RawFrame::header(1, hdr))
+            .await
+            .unwrap();
+        write_frame(&mut client, &RawFrame::body(1, Bytes::from_static(b"ret")))
+            .await
+            .unwrap();
+        send_method(&mut client, 1, &AmqpMethod::TxCommit).await;
+
+        let (ch, first) = recv_method(&mut client).await;
+        assert_eq!(ch, 1);
+        assert!(
+            matches!(first, AmqpMethod::BasicReturn { .. }),
+            "Basic.Return MUST precede Tx.CommitOk on wire, got {first:?}"
+        );
+        // Consume returned header + body
+        let f_hdr = read_frame(&mut client, 131_072).await.unwrap();
+        assert_eq!(f_hdr.frame_type, FRAME_HEADER);
+        let f_body = read_frame(&mut client, 131_072).await.unwrap();
+        assert_eq!(f_body.frame_type, FRAME_BODY);
+        let (_, second) = recv_method(&mut client).await;
+        assert!(
+            matches!(second, AmqpMethod::TxCommitOk),
+            "expected Tx.CommitOk after Basic.Return, got {second:?}"
+        );
+
+        send_method(
+            &mut client,
+            0,
+            &AmqpMethod::ConnectionClose {
+                reply_code: 200,
+                reply_text: "bye".into(),
+                class_id: 0,
+                method_id: 0,
+            },
+        )
+        .await;
+        let _ = recv_method(&mut client).await;
+        handle.await.unwrap().unwrap();
+    }
+
+    // 5. Basic.Cancel must flush already-queued deliveries BEFORE Basic.CancelOk.
+    {
+        let (mut client, _tx, handle) = spawn_duplex_session(Arc::clone(&broker), None);
+        do_handshake(&mut client, FieldTable::new(), 0, 0, 0).await;
+        open_channel(&mut client, 1).await;
+        send_method(
+            &mut client,
+            1,
+            &AmqpMethod::QueueDeclare {
+                reserved_1: 0,
+                queue: "q.cancel.order".into(),
+                passive: false,
+                durable: false,
+                exclusive: false,
+                auto_delete: false,
+                nowait: false,
+                arguments: FieldTable::new(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv_method(&mut client).await.1,
+            AmqpMethod::QueueDeclareOk { .. }
+        ));
+        send_method(
+            &mut client,
+            1,
+            &AmqpMethod::BasicConsume {
+                reserved_1: 0,
+                queue: "q.cancel.order".into(),
+                consumer_tag: "ct-order".into(),
+                no_local: false,
+                no_ack: true,
+                exclusive: false,
+                nowait: false,
+                arguments: FieldTable::new(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv_method(&mut client).await.1,
+            AmqpMethod::BasicConsumeOk { .. }
+        ));
+
+        // Pipeline a publish to q.cancel.order immediately followed by Basic.Cancel in one TCP write.
+        let mut pipelined = bytes::BytesMut::new();
+        rustmq_proto_amqp::frame::encode_frame(
+            &RawFrame::method(
+                1,
+                AmqpMethod::BasicPublish {
+                    reserved_1: 0,
+                    exchange: String::new(),
+                    routing_key: "q.cancel.order".into(),
+                    mandatory: false,
+                    immediate: false,
+                }
+                .encode(),
+            ),
+            &mut pipelined,
+        );
+        let hdr = encode_content_header(&ContentHeader {
+            class_id: BASIC_CLASS_ID,
+            weight: 0,
+            body_size: 4,
+            properties: BasicProperties::default(),
+        });
+        rustmq_proto_amqp::frame::encode_frame(&RawFrame::header(1, hdr), &mut pipelined);
+        rustmq_proto_amqp::frame::encode_frame(
+            &RawFrame::body(1, Bytes::from_static(b"ord1")),
+            &mut pipelined,
+        );
+        rustmq_proto_amqp::frame::encode_frame(
+            &RawFrame::method(
+                1,
+                AmqpMethod::BasicCancel {
+                    consumer_tag: "ct-order".into(),
+                    nowait: false,
+                }
+                .encode(),
+            ),
+            &mut pipelined,
+        );
+        client.write_all(&pipelined).await.unwrap();
+        client.flush().await.unwrap();
+
+        let (_, first) = recv_method(&mut client).await;
+        assert!(
+            matches!(first, AmqpMethod::BasicDeliver { .. }),
+            "pending Basic.Deliver MUST arrive before Basic.CancelOk, got {first:?}"
+        );
+        let _ = read_frame(&mut client, 131_072).await.unwrap();
+        let _ = read_frame(&mut client, 131_072).await.unwrap();
+        let (_, second) = recv_method(&mut client).await;
+        assert!(
+            matches!(second, AmqpMethod::BasicCancelOk { .. }),
+            "expected Basic.CancelOk after Basic.Deliver, got {second:?}"
+        );
+
+        send_method(
+            &mut client,
+            0,
+            &AmqpMethod::ConnectionClose {
+                reply_code: 200,
+                reply_text: "bye".into(),
+                class_id: 0,
+                method_id: 0,
+            },
+        )
+        .await;
+        let _ = recv_method(&mut client).await;
+        handle.await.unwrap().unwrap();
+    }
+}

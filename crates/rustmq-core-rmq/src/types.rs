@@ -36,8 +36,8 @@ pub enum FieldValue {
     Float(f32),
     /// `'d'` 64-bit IEEE 754 float
     Double(f64),
-    /// `'D'` fixed-point decimal (`scale`, `value`)
-    Decimal { scale: u8, value: u32 },
+    /// `'D'` fixed-point decimal (`scale`, signed 32-bit `value` per AMQP 0-9-1 Errata)
+    Decimal { scale: u8, value: i32 },
     /// `'S'` long string
     LongString(String),
     /// `'A'` field array

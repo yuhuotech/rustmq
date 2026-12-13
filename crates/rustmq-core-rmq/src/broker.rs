@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -780,6 +780,8 @@ pub struct RabbitMqBroker {
     next_delayed_id: AtomicU64,
     in_flight_disk_publishes: AtomicUsize,
     in_flight_dead_letters: AtomicUsize,
+    mem_alarm: AtomicBool,
+    disk_free_alarm: AtomicBool,
     blocked_tx: watch::Sender<(bool, String)>,
     params_changed_tx: watch::Sender<u64>,
     params_revision: AtomicU64,
@@ -1040,6 +1042,8 @@ impl RabbitMqBroker {
             next_delayed_id: AtomicU64::new(max_delayed_id + 1),
             in_flight_disk_publishes: AtomicUsize::new(0),
             in_flight_dead_letters: AtomicUsize::new(0),
+            mem_alarm: AtomicBool::new(false),
+            disk_free_alarm: AtomicBool::new(false),
             blocked_tx,
             params_changed_tx,
             params_revision: AtomicU64::new(0),
@@ -1119,7 +1123,37 @@ impl RabbitMqBroker {
     /// Set or clear the broker backpressure blocked state (`Connection.Blocked`/`Unblocked`).
     pub fn set_blocked(&self, blocked: bool, reason: impl Into<String>) {
         let reason_str = if blocked { reason.into() } else { String::new() };
+        let (mem_alarm, disk_alarm) = if !blocked {
+            (false, false)
+        } else if reason_str.to_ascii_lowercase().contains("disk") {
+            (false, true)
+        } else {
+            (true, false)
+        };
+        self.set_resource_alarms(mem_alarm, disk_alarm, reason_str);
+    }
+
+    /// Explicitly set individual memory and disk alarms alongside the aggregate blocked state.
+    pub fn set_resource_alarms(
+        &self,
+        mem_alarm: bool,
+        disk_free_alarm: bool,
+        reason: impl Into<String>,
+    ) {
+        self.mem_alarm.store(mem_alarm, Ordering::Release);
+        self.disk_free_alarm
+            .store(disk_free_alarm, Ordering::Release);
+        let blocked = mem_alarm || disk_free_alarm;
+        let reason_str = if blocked { reason.into() } else { String::new() };
         let _ = self.blocked_tx.send_replace((blocked, reason_str));
+    }
+
+    /// Return `(mem_alarm, disk_free_alarm)` flags for `/api/nodes` and health reporting.
+    pub fn resource_alarms(&self) -> (bool, bool) {
+        (
+            self.mem_alarm.load(Ordering::Acquire),
+            self.disk_free_alarm.load(Ordering::Acquire),
+        )
     }
 
     pub fn is_blocked(&self) -> (bool, String) {
@@ -4936,6 +4970,13 @@ impl RabbitMqBroker {
         mut req: PublishRequest,
     ) -> RmqResult<PublishOutcome> {
         let (vhost, user, confirm_seq, tx_buffered, event_tx, channel_gen) = {
+            if req.immediate {
+                return Err(AmqpError::not_implemented(
+                    60,
+                    40,
+                    "NOT_IMPLEMENTED - immediate=true",
+                ));
+            }
             let mut state = self.state.lock();
             let (vhost, user, event_tx, channel_gen, direct_reply_queue) = {
                 let Some(ch) = state.channels.get(&(conn_id, channel_id)) else {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{FromRequestParts, Path, Query, State};
-use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use axum::http::header::{AUTHORIZATION, LOCATION, WWW_AUTHENTICATE};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -19,8 +19,8 @@ use rustmq_common::{Result, RustMqError};
 use rustmq_core_rmq::{
     AmqpError, BasicProperties, BindingDestinationType, BindingMeta, ExchangeDeclareOptions,
     ExchangeMeta, PermissionKind, PermissionMeta, PolicyMeta, PublishRequest, QueueDeclareOptions,
-    QueueStatsSnapshot, RabbitMqBroker, RuntimeParameter, UserMeta, VHostMeta, field_table_to_json,
-    json_value_to_field_table, reply_code,
+    QueueStatsSnapshot, RabbitMqBroker, RuntimeParameter, UserMeta, VHostMeta,
+    compute_properties_key, field_table_to_json, json_value_to_field_table, reply_code,
 };
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
@@ -625,7 +625,7 @@ async fn get_nodes(auth: AuthUser, State(broker): State<AppState>) -> Response {
     if let Err(resp) = require_monitoring(&auth) {
         return resp;
     }
-    let (blocked, _) = broker.is_blocked();
+    let (mem_alarm, disk_free_alarm) = broker.resource_alarms();
     (
         StatusCode::OK,
         Json(json!([
@@ -633,8 +633,8 @@ async fn get_nodes(auth: AuthUser, State(broker): State<AppState>) -> Response {
                 "name": broker.node_name(),
                 "type": "disc",
                 "running": true,
-                "mem_alarm": blocked,
-                "disk_free_alarm": false,
+                "mem_alarm": mem_alarm,
+                "disk_free_alarm": disk_free_alarm,
                 "partitions": []
             }
         ])),
@@ -1345,6 +1345,27 @@ struct CreateBindingBody {
     arguments: JsonValue,
 }
 
+fn percent_encode_path_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn binding_created_response(routing_key: &str, args: &rustmq_core_rmq::FieldTable) -> Response {
+    let props_key = compute_properties_key(routing_key, args);
+    let encoded = percent_encode_path_segment(&props_key);
+    match HeaderValue::from_str(&encoded) {
+        Ok(loc) => (StatusCode::CREATED, [(LOCATION, loc)]).into_response(),
+        Err(_) => StatusCode::CREATED.into_response(),
+    }
+}
+
 async fn create_queue_binding(
     AuthUser(user): AuthUser,
     State(broker): State<AppState>,
@@ -1363,6 +1384,7 @@ async fn create_queue_binding(
     {
         return amqp_err_response(err);
     }
+    let resp = binding_created_response(&payload.routing_key, &args);
     match broker.bind_queue(
         None,
         None,
@@ -1372,7 +1394,7 @@ async fn create_queue_binding(
         &payload.routing_key,
         args,
     ) {
-        Ok(()) => StatusCode::CREATED.into_response(),
+        Ok(()) => resp,
         Err(err) => amqp_err_response(err),
     }
 }
@@ -1396,8 +1418,9 @@ async fn create_exchange_binding(
     {
         return amqp_err_response(err);
     }
+    let resp = binding_created_response(&payload.routing_key, &args);
     match broker.bind_exchange(None, &vhost, dst, src, &payload.routing_key, args) {
-        Ok(()) => StatusCode::CREATED.into_response(),
+        Ok(()) => resp,
         Err(err) => amqp_err_response(err),
     }
 }

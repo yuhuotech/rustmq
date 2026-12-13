@@ -76,14 +76,20 @@ pub fn encode_frame(frame: &RawFrame, buf: &mut BytesMut) {
 }
 
 /// Split an outbound message body into `ContentBody` frames bounded by `frame_max - 8`.
-/// Per AMQP 0-9-1, a zero-length body produces zero ContentBody frames.
+/// Per AMQP 0-9-1, a zero-length body produces zero ContentBody frames, and `frame_max == 0`
+/// means unlimited (chunked cleanly at 128 KiB to preserve streaming fairness).
 pub fn split_body_frames(channel: u16, body: &Bytes, frame_max: u32) -> Vec<RawFrame> {
     if body.is_empty() {
         return Vec::new();
     }
-    let max_chunk = (frame_max as usize)
-        .saturating_sub(FRAME_OVERHEAD)
-        .max(1);
+    const DEFAULT_UNBOUNDED_BODY_CHUNK: usize = 131_072 - FRAME_OVERHEAD;
+    let max_chunk = if frame_max == 0 {
+        DEFAULT_UNBOUNDED_BODY_CHUNK
+    } else {
+        (frame_max as usize)
+            .saturating_sub(FRAME_OVERHEAD)
+            .max(1)
+    };
     let mut frames = Vec::with_capacity(body.len().div_ceil(max_chunk));
     let mut offset = 0;
     while offset < body.len() {

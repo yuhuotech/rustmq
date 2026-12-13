@@ -297,6 +297,17 @@ fn amqp_codec_round_trip_all_errata_field_types_and_bit_packing() {
             value: 12345,
         },
     );
+    table.insert(
+        "dec_neg".into(),
+        FieldValue::Decimal {
+            scale: 2,
+            value: -12345,
+        },
+    );
+    assert_eq!(
+        table["dec_neg"].to_json(),
+        serde_json::json!(-123.45)
+    );
     table.insert("str".into(), FieldValue::LongString("hello-amqp".into()));
     table.insert(
         "arr".into(),

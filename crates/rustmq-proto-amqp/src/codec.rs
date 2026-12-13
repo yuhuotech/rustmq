@@ -175,7 +175,7 @@ impl<'a> WireReader<'a> {
             b'd' => Ok(FieldValue::Double(self.read_f64()?)),
             b'D' => {
                 let scale = self.read_u8()?;
-                let value = self.read_u32()?;
+                let value = self.read_i32()?;
                 Ok(FieldValue::Decimal { scale, value })
             }
             b'S' => Ok(FieldValue::LongString(self.read_long_str()?)),
@@ -363,7 +363,7 @@ impl WireWriter {
             FieldValue::Decimal { scale, value } => {
                 self.write_u8(b'D');
                 self.write_u8(*scale);
-                self.write_u32(*value);
+                self.write_i32(*value);
             }
             FieldValue::LongString(s) => {
                 self.write_u8(b'S');

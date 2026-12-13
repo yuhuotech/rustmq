@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use rustmq_common::{Result, RustMqError};
@@ -31,8 +31,11 @@ const CLIENT_FRAME_MAX: u32 = 131_072;
 const CLIENT_HEARTBEAT: u16 = 30;
 const LINK_CHANNEL_ID: u16 = 1;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const PUBLISH_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_MESSAGE_BODY_SIZE: u64 = 64 * 1024 * 1024;
+const MIN_HEALTHY_SESSION: Duration = Duration::from_secs(5);
 
 // =========================================================================
 // AMQP URI Parser
@@ -124,12 +127,16 @@ pub fn parse_amqp_uri(raw: &str) -> Result<AmqpEndpoint> {
         })?;
         let h = &after_open[..close];
         let tail = &after_open[close + 1..];
-        let p = if let Some(port_str) = tail.strip_prefix(':') {
+        let p = if tail.is_empty() {
+            5672
+        } else if let Some(port_str) = tail.strip_prefix(':') {
             port_str.parse::<u16>().map_err(|e| {
                 RustMqError::Config(format!("invalid port in AMQP URI '{safe_uri}': {e}"))
             })?
         } else {
-            5672
+            return Err(RustMqError::Config(format!(
+                "invalid trailing characters after IPv6 host in AMQP URI '{safe_uri}'"
+            )));
         };
         (h.to_owned(), p)
     } else if let Some((h, port_str)) = hostport.rsplit_once(':') {
@@ -216,6 +223,11 @@ enum ClientEvent {
     Heartbeat,
     ConnectionClosed(String),
     ChannelClosed(u16, String),
+    ConsumerCancelled {
+        channel: u16,
+        consumer_tag: String,
+        nowait: bool,
+    },
     Eof,
 }
 
@@ -230,6 +242,8 @@ struct AmqpClient {
     writer: BufWriter<OwnedWriteHalf>,
     read_buf: BytesMut,
     frame_max: u32,
+    heartbeat_secs: u16,
+    last_inbound_at: Instant,
     server_cluster_name: Option<String>,
     pending_delivery: Option<PartialDelivery>,
     confirm_seq: u64,
@@ -401,10 +415,47 @@ impl AmqpClient {
             writer,
             read_buf,
             frame_max: negotiated_frame_max,
+            heartbeat_secs: negotiated_hb,
+            last_inbound_at: Instant::now(),
             server_cluster_name,
             pending_delivery: None,
             confirm_seq: 0,
         })
+    }
+
+    fn heartbeat_interval(&self) -> Option<Duration> {
+        if self.heartbeat_secs > 0 {
+            Some(Duration::from_millis(
+                (u64::from(self.heartbeat_secs) * 1000 / 2).max(250),
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn is_heartbeat_timed_out(&self) -> bool {
+        if self.heartbeat_secs == 0 {
+            return false;
+        }
+        let timeout = Duration::from_secs(u64::from(self.heartbeat_secs).saturating_mul(2).max(2));
+        self.last_inbound_at.elapsed() > timeout
+    }
+
+    async fn write_frame_timed(
+        writer: &mut BufWriter<OwnedWriteHalf>,
+        frame: &RawFrame,
+    ) -> Result<()> {
+        tokio::time::timeout(WRITE_TIMEOUT, write_frame(writer, frame))
+            .await
+            .map_err(|_| RustMqError::Protocol("AMQP link write timed out".into()))?
+            .map_err(RustMqError::Io)
+    }
+
+    async fn flush_timed(writer: &mut BufWriter<OwnedWriteHalf>) -> Result<()> {
+        tokio::time::timeout(WRITE_TIMEOUT, writer.flush())
+            .await
+            .map_err(|_| RustMqError::Protocol("AMQP link flush timed out".into()))?
+            .map_err(RustMqError::Io)
     }
 
     async fn declare_queue(
@@ -451,6 +502,7 @@ impl AmqpClient {
         queue: &str,
         exchange: &str,
         routing_key: &str,
+        arguments: FieldTable,
         nowait: bool,
     ) -> Result<()> {
         Self::send_method(
@@ -462,7 +514,7 @@ impl AmqpClient {
                 exchange: exchange.to_owned(),
                 routing_key: routing_key.to_owned(),
                 nowait,
-                arguments: FieldTable::new(),
+                arguments,
             },
         )
         .await?;
@@ -475,11 +527,48 @@ impl AmqpClient {
                 LINK_CHANNEL_ID,
             )
             .await?;
+            self.last_inbound_at = Instant::now();
             if !matches!(ok, AmqpMethod::QueueBindOk) {
                 return Err(RustMqError::Protocol(format!(
                     "expected Queue.BindOk, got {ok:?}"
                 )));
             }
+        }
+        Ok(())
+    }
+
+    async fn unbind_queue(
+        &mut self,
+        queue: &str,
+        exchange: &str,
+        routing_key: &str,
+        arguments: FieldTable,
+    ) -> Result<()> {
+        Self::send_method(
+            &mut self.writer,
+            LINK_CHANNEL_ID,
+            &AmqpMethod::QueueUnbind {
+                reserved_1: 0,
+                queue: queue.to_owned(),
+                exchange: exchange.to_owned(),
+                routing_key: routing_key.to_owned(),
+                arguments,
+            },
+        )
+        .await?;
+        let ok = Self::read_method_frame(
+            &mut self.reader,
+            &mut self.writer,
+            &mut self.read_buf,
+            self.frame_max,
+            LINK_CHANNEL_ID,
+        )
+        .await?;
+        self.last_inbound_at = Instant::now();
+        if !matches!(ok, AmqpMethod::QueueUnbindOk) {
+            return Err(RustMqError::Protocol(format!(
+                "expected Queue.UnbindOk, got {ok:?}"
+            )));
         }
         Ok(())
     }
@@ -568,8 +657,8 @@ impl AmqpClient {
     }
 
     async fn send_heartbeat(&mut self) -> Result<()> {
-        write_frame(&mut self.writer, &RawFrame::heartbeat()).await?;
-        self.writer.flush().await?;
+        Self::write_frame_timed(&mut self.writer, &RawFrame::heartbeat()).await?;
+        Self::flush_timed(&mut self.writer).await?;
         Ok(())
     }
 
@@ -588,7 +677,7 @@ impl AmqpClient {
             mandatory,
             immediate: false,
         };
-        write_frame(
+        Self::write_frame_timed(
             &mut self.writer,
             &RawFrame::method(LINK_CHANNEL_ID, method.encode()),
         )
@@ -599,11 +688,11 @@ impl AmqpClient {
             body_size: body.len() as u64,
             properties: properties.clone(),
         });
-        write_frame(&mut self.writer, &RawFrame::header(LINK_CHANNEL_ID, hdr)).await?;
+        Self::write_frame_timed(&mut self.writer, &RawFrame::header(LINK_CHANNEL_ID, hdr)).await?;
         for bf in split_body_frames(LINK_CHANNEL_ID, body, self.frame_max) {
-            write_frame(&mut self.writer, &bf).await?;
+            Self::write_frame_timed(&mut self.writer, &bf).await?;
         }
-        self.writer.flush().await?;
+        Self::flush_timed(&mut self.writer).await?;
         Ok(())
     }
 
@@ -650,6 +739,7 @@ impl AmqpClient {
                 LINK_CHANNEL_ID,
             )
             .await?;
+            self.last_inbound_at = Instant::now();
             match method {
                 AmqpMethod::BasicReturn {
                     reply_code,
@@ -709,9 +799,23 @@ impl AmqpClient {
                 Err(FrameReadError::Io(e)) => return Err(RustMqError::Io(e)),
                 Err(FrameReadError::Protocol(e)) => return Err(e.into_rustmq_error()),
             };
+            self.last_inbound_at = Instant::now();
 
             if frame.frame_type == FRAME_HEARTBEAT {
                 return Ok(ClientEvent::Heartbeat);
+            }
+
+            // Channel-0 connection-level frames (e.g. Connection.Close) can arrive at any time,
+            // even interleaved with a multi-frame delivery on channel 1.
+            if frame.channel == 0 {
+                if frame.frame_type == FRAME_METHOD {
+                    let method =
+                        AmqpMethod::decode(&frame.payload).map_err(|e| e.into_rustmq_error())?;
+                    if let AmqpMethod::ConnectionClose { reply_text, .. } = method {
+                        return Ok(ClientEvent::ConnectionClosed(reply_text));
+                    }
+                }
+                continue;
             }
 
             if let Some(mut pd) = self.pending_delivery.take() {
@@ -723,6 +827,12 @@ impl AmqpClient {
                     }
                     let header = decode_content_header(&frame.payload)
                         .map_err(|e| e.into_rustmq_error())?;
+                    if header.body_size > MAX_MESSAGE_BODY_SIZE {
+                        return Err(RustMqError::Protocol(format!(
+                            "AMQP delivery body size {} exceeds maximum {}",
+                            header.body_size, MAX_MESSAGE_BODY_SIZE
+                        )));
+                    }
                     if header.body_size == 0 {
                         return Ok(ClientEvent::Delivery(Box::new(RemoteDelivery {
                             delivery_tag: pd.delivery_tag,
@@ -746,7 +856,7 @@ impl AmqpClient {
                 }
                 let expected = pd.header.as_ref().map(|h| h.body_size).unwrap_or(0);
                 let next_len = (pd.body.len() as u64).saturating_add(frame.payload.len() as u64);
-                if next_len > expected {
+                if next_len > expected || next_len > MAX_MESSAGE_BODY_SIZE {
                     return Err(RustMqError::Protocol(format!(
                         "AMQP body frames exceeded declared content header size ({next_len} > {expected})"
                     )));
@@ -795,11 +905,15 @@ impl AmqpClient {
                 AmqpMethod::ChannelClose { reply_text, .. } => {
                     return Ok(ClientEvent::ChannelClosed(frame.channel, reply_text));
                 }
-                AmqpMethod::BasicCancel { consumer_tag, .. } => {
-                    return Ok(ClientEvent::ChannelClosed(
-                        frame.channel,
-                        format!("consumer '{consumer_tag}' cancelled by remote broker"),
-                    ));
+                AmqpMethod::BasicCancel {
+                    consumer_tag,
+                    nowait,
+                } => {
+                    return Ok(ClientEvent::ConsumerCancelled {
+                        channel: frame.channel,
+                        consumer_tag,
+                        nowait,
+                    });
                 }
                 _ => {}
             }
@@ -810,8 +924,8 @@ impl AmqpClient {
         match event {
             ClientEvent::Delivery(msg) => Ok(DeliveryStep::Delivery(msg)),
             ClientEvent::Heartbeat => {
-                let _ = write_frame(&mut self.writer, &RawFrame::heartbeat()).await;
-                let _ = self.writer.flush().await;
+                let _ = Self::write_frame_timed(&mut self.writer, &RawFrame::heartbeat()).await;
+                let _ = Self::flush_timed(&mut self.writer).await;
                 Ok(DeliveryStep::Continue)
             }
             ClientEvent::ConnectionClosed(reply_text) => {
@@ -827,6 +941,25 @@ impl AmqpClient {
                     "remote broker closed channel: {reply_text}"
                 )))
             }
+            ClientEvent::ConsumerCancelled {
+                channel,
+                consumer_tag,
+                nowait,
+            } => {
+                if !nowait {
+                    let _ = Self::send_method(
+                        &mut self.writer,
+                        channel,
+                        &AmqpMethod::BasicCancelOk {
+                            consumer_tag: consumer_tag.clone(),
+                        },
+                    )
+                    .await;
+                }
+                Err(RustMqError::Protocol(format!(
+                    "consumer '{consumer_tag}' cancelled by remote broker"
+                )))
+            }
             ClientEvent::Eof => Ok(DeliveryStep::Eof),
         }
     }
@@ -836,8 +969,8 @@ impl AmqpClient {
         channel: u16,
         method: &AmqpMethod,
     ) -> Result<()> {
-        write_frame(writer, &RawFrame::method(channel, method.encode())).await?;
-        writer.flush().await?;
+        Self::write_frame_timed(writer, &RawFrame::method(channel, method.encode())).await?;
+        Self::flush_timed(writer).await?;
         Ok(())
     }
 
@@ -1011,7 +1144,7 @@ async fn run_shovel_manager(
     let mut params_rx = broker.subscribe_parameters_changed();
     let mut workers: HashMap<(String, String), ActiveWorker<ShovelSpec>> = HashMap::new();
 
-    reconcile_shovels(&static_shovels, &broker, &mut workers);
+    reconcile_shovels(&static_shovels, &broker, &mut workers).await;
 
     loop {
         tokio::select! {
@@ -1019,7 +1152,7 @@ async fn run_shovel_manager(
                 if res.is_err() {
                     break;
                 }
-                reconcile_shovels(&static_shovels, &broker, &mut workers);
+                reconcile_shovels(&static_shovels, &broker, &mut workers).await;
             }
             res = shutdown.changed() => {
                 if res.is_err() || *shutdown.borrow() {
@@ -1041,7 +1174,7 @@ async fn run_shovel_manager(
     }
 }
 
-fn reconcile_shovels(
+async fn reconcile_shovels(
     static_shovels: &[ShovelConfig],
     broker: &Arc<RabbitMqBroker>,
     workers: &mut HashMap<(String, String), ActiveWorker<ShovelSpec>>,
@@ -1057,16 +1190,22 @@ fn reconcile_shovels(
         }
     }
 
-    // Stop removed or modified workers.
+    // Stop removed or modified workers cleanly before respawning replacements.
     let existing_keys: Vec<(String, String)> = workers.keys().cloned().collect();
     for key in existing_keys {
         let needs_stop = match desired.get(&key) {
             None => true,
             Some(new_spec) => workers.get(&key).is_some_and(|w| &w.spec != new_spec),
         };
-        if needs_stop && let Some(w) = workers.remove(&key) {
+        if needs_stop && let Some(mut w) = workers.remove(&key) {
             let _ = w.stop_tx.send_replace(true);
-            w.handle.abort();
+            if tokio::time::timeout(WORKER_STOP_TIMEOUT, &mut w.handle)
+                .await
+                .is_err()
+            {
+                w.handle.abort();
+                let _ = w.handle.await;
+            }
         }
     }
 
@@ -1102,6 +1241,7 @@ async fn run_shovel_worker(
         if *stop.borrow() {
             break;
         }
+        let started = Instant::now();
         let res = match (parse_amqp_uri(&spec.src_uri), parse_amqp_uri(&spec.dest_uri)) {
             (Ok(src), Ok(dest)) => {
                 run_shovel_session(&spec, src, dest, &broker, &mut stop).await
@@ -1114,7 +1254,9 @@ async fn run_shovel_worker(
         }
         match res {
             Ok(()) => {
-                backoff = Duration::from_millis(50);
+                if started.elapsed() >= MIN_HEALTHY_SESSION {
+                    backoff = Duration::from_millis(50);
+                }
             }
             Err(e) => {
                 debug!(shovel = %spec.name, error = %e, "shovel session ended; retrying");
@@ -1215,19 +1357,31 @@ async fn run_shovel_session(
             let mut client = AmqpClient::connect(&host, port, &user, &pass, &vhost).await?;
             client.basic_qos(64).await?;
             let _ = client.basic_consume(&spec.src_queue, false).await?;
+            let hb_period = client.heartbeat_interval();
+            let mut hb_tick =
+                tokio::time::interval(hb_period.unwrap_or_else(|| Duration::from_secs(3600)));
+            hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            hb_tick.tick().await;
             info!(shovel = %spec.name, src = %redact_amqp_uri(&spec.src_uri), "remote->local shovel active");
             loop {
-                let step = tokio::select! {
-                    res = client.next_event() => Some(res?),
+                enum R2LBranch {
+                    Event(ClientEvent),
+                    Heartbeat,
+                    Stop,
+                }
+                let branch = tokio::select! {
+                    res = client.next_event() => R2LBranch::Event(res?),
+                    _ = hb_tick.tick(), if hb_period.is_some() => R2LBranch::Heartbeat,
                     _ = stop.changed() => {
                         if *stop.borrow() {
-                            break;
+                            R2LBranch::Stop
+                        } else {
+                            continue;
                         }
-                        None
                     }
                 };
-                if let Some(ev) = step {
-                    match client.resolve_event(ev).await? {
+                match branch {
+                    R2LBranch::Event(ev) => match client.resolve_event(ev).await? {
                         DeliveryStep::Delivery(msg) => {
                             let (ex, rk) = spec.effective_dest(&msg.routing_key);
                             let outcome = broker
@@ -1259,7 +1413,16 @@ async fn run_shovel_session(
                         }
                         DeliveryStep::Continue => {}
                         DeliveryStep::Eof => break,
+                    },
+                    R2LBranch::Heartbeat => {
+                        if client.is_heartbeat_timed_out() {
+                            return Err(RustMqError::Protocol(
+                                "remote shovel source heartbeat timed out".into(),
+                            ));
+                        }
+                        client.send_heartbeat().await?;
                     }
+                    R2LBranch::Stop => break,
                 }
             }
             Ok(())
@@ -1283,36 +1446,57 @@ async fn run_shovel_session(
                 broker: Arc::clone(broker),
                 conn_id,
             };
+            let hb_period = dest_client.heartbeat_interval();
             let mut hb_tick =
-                tokio::time::interval(Duration::from_secs(u64::from(CLIENT_HEARTBEAT) / 2));
+                tokio::time::interval(hb_period.unwrap_or_else(|| Duration::from_secs(3600)));
             hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             hb_tick.tick().await;
             info!(shovel = %spec.name, dest = %redact_amqp_uri(&spec.dest_uri), "local->remote shovel active");
             loop {
-                tokio::select! {
-                    maybe_ev = rx.recv() => {
-                        let Some((_, _, ev)) = maybe_ev else { break };
-                        match ev {
-                            ChannelEvent::Deliver(msg) => {
-                                let (ex, rk) = spec.effective_dest(&msg.routing_key);
-                                dest_client
-                                    .publish_confirmed(&ex, &rk, require_routed, &msg.properties, &msg.body)
-                                    .await?;
-                                broker
-                                    .basic_ack(conn_id, LINK_CHANNEL_ID, msg.delivery_tag, false)
-                                    .map_err(|e| e.into_rustmq_error())?;
-                            }
-                            ChannelEvent::ConsumerCancelled { .. } => break,
-                            _ => {}
-                        }
-                    }
-                    _ = hb_tick.tick() => {
-                        dest_client.send_heartbeat().await?;
-                    }
+                enum L2RBranch {
+                    Local(Option<Box<ChannelEvent>>),
+                    DestEvent(ClientEvent),
+                    Heartbeat,
+                    Stop,
+                }
+                let branch = tokio::select! {
+                    maybe_ev = rx.recv() => L2RBranch::Local(maybe_ev.map(|(_, _, ev)| Box::new(ev))),
+                    res = dest_client.next_event() => L2RBranch::DestEvent(res?),
+                    _ = hb_tick.tick(), if hb_period.is_some() => L2RBranch::Heartbeat,
                     _ = stop.changed() => {
                         if *stop.borrow() {
-                            break;
+                            L2RBranch::Stop
+                        } else {
+                            continue;
                         }
+                    }
+                };
+                match branch {
+                    L2RBranch::Local(Some(ev)) => match *ev {
+                        ChannelEvent::Deliver(msg) => {
+                            let (ex, rk) = spec.effective_dest(&msg.routing_key);
+                            dest_client
+                                .publish_confirmed(&ex, &rk, require_routed, &msg.properties, &msg.body)
+                                .await?;
+                            broker
+                                .basic_ack(conn_id, LINK_CHANNEL_ID, msg.delivery_tag, false)
+                                .map_err(|e| e.into_rustmq_error())?;
+                        }
+                        ChannelEvent::ConsumerCancelled { .. } => break,
+                        _ => {}
+                    },
+                    L2RBranch::Local(None) | L2RBranch::Stop => break,
+                    L2RBranch::DestEvent(ev) => match dest_client.resolve_event(ev).await? {
+                        DeliveryStep::Eof => break,
+                        DeliveryStep::Continue | DeliveryStep::Delivery(_) => {}
+                    },
+                    L2RBranch::Heartbeat => {
+                        if dest_client.is_heartbeat_timed_out() {
+                            return Err(RustMqError::Protocol(
+                                "remote shovel destination heartbeat timed out".into(),
+                            ));
+                        }
+                        dest_client.send_heartbeat().await?;
                     }
                 }
             }
@@ -1339,20 +1523,28 @@ async fn run_shovel_session(
             dest_client.confirm_select().await?;
             src_client.basic_qos(64).await?;
             let _ = src_client.basic_consume(&spec.src_queue, false).await?;
+            let src_hb = src_client.heartbeat_interval();
+            let dst_hb = dest_client.heartbeat_interval();
+            let hb_period = match (src_hb, dst_hb) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             let mut hb_tick =
-                tokio::time::interval(Duration::from_secs(u64::from(CLIENT_HEARTBEAT) / 2));
+                tokio::time::interval(hb_period.unwrap_or_else(|| Duration::from_secs(3600)));
             hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             hb_tick.tick().await;
             info!(shovel = %spec.name, "remote->remote shovel active");
             loop {
                 enum ShovelBranch {
-                    Event(ClientEvent),
+                    SrcEvent(ClientEvent),
+                    DestEvent(ClientEvent),
                     Heartbeat,
                     Stop,
                 }
                 let branch = tokio::select! {
-                    res = src_client.next_event() => ShovelBranch::Event(res?),
-                    _ = hb_tick.tick() => ShovelBranch::Heartbeat,
+                    res = src_client.next_event() => ShovelBranch::SrcEvent(res?),
+                    res = dest_client.next_event() => ShovelBranch::DestEvent(res?),
+                    _ = hb_tick.tick(), if hb_period.is_some() => ShovelBranch::Heartbeat,
                     _ = stop.changed() => {
                         if *stop.borrow() {
                             ShovelBranch::Stop
@@ -1362,7 +1554,7 @@ async fn run_shovel_session(
                     }
                 };
                 match branch {
-                    ShovelBranch::Event(ev) => match src_client.resolve_event(ev).await? {
+                    ShovelBranch::SrcEvent(ev) => match src_client.resolve_event(ev).await? {
                         DeliveryStep::Delivery(msg) => {
                             let (ex, rk) = spec.effective_dest(&msg.routing_key);
                             dest_client
@@ -1373,8 +1565,27 @@ async fn run_shovel_session(
                         DeliveryStep::Continue => {}
                         DeliveryStep::Eof => break,
                     },
+                    ShovelBranch::DestEvent(ev) => match dest_client.resolve_event(ev).await? {
+                        DeliveryStep::Eof => break,
+                        DeliveryStep::Continue | DeliveryStep::Delivery(_) => {}
+                    },
                     ShovelBranch::Heartbeat => {
-                        dest_client.send_heartbeat().await?;
+                        if src_client.is_heartbeat_timed_out() {
+                            return Err(RustMqError::Protocol(
+                                "remote shovel source heartbeat timed out".into(),
+                            ));
+                        }
+                        if dest_client.is_heartbeat_timed_out() {
+                            return Err(RustMqError::Protocol(
+                                "remote shovel destination heartbeat timed out".into(),
+                            ));
+                        }
+                        if src_hb.is_some() {
+                            src_client.send_heartbeat().await?;
+                        }
+                        if dst_hb.is_some() {
+                            dest_client.send_heartbeat().await?;
+                        }
                     }
                     ShovelBranch::Stop => break,
                 }
@@ -1466,7 +1677,7 @@ async fn run_federation_manager(
     let mut params_rx = broker.subscribe_parameters_changed();
     let mut workers: HashMap<(String, String), ActiveWorker<FederationSpec>> = HashMap::new();
 
-    reconcile_federation(&static_upstreams, &broker, &mut workers);
+    reconcile_federation(&static_upstreams, &broker, &mut workers).await;
 
     loop {
         tokio::select! {
@@ -1474,7 +1685,7 @@ async fn run_federation_manager(
                 if res.is_err() {
                     break;
                 }
-                reconcile_federation(&static_upstreams, &broker, &mut workers);
+                reconcile_federation(&static_upstreams, &broker, &mut workers).await;
             }
             res = shutdown.changed() => {
                 if res.is_err() || *shutdown.borrow() {
@@ -1496,7 +1707,7 @@ async fn run_federation_manager(
     }
 }
 
-fn reconcile_federation(
+async fn reconcile_federation(
     static_upstreams: &[FederationUpstreamConfig],
     broker: &Arc<RabbitMqBroker>,
     workers: &mut HashMap<(String, String), ActiveWorker<FederationSpec>>,
@@ -1518,9 +1729,15 @@ fn reconcile_federation(
             None => true,
             Some(new_spec) => workers.get(&key).is_some_and(|w| &w.spec != new_spec),
         };
-        if needs_stop && let Some(w) = workers.remove(&key) {
+        if needs_stop && let Some(mut w) = workers.remove(&key) {
             let _ = w.stop_tx.send_replace(true);
-            w.handle.abort();
+            if tokio::time::timeout(WORKER_STOP_TIMEOUT, &mut w.handle)
+                .await
+                .is_err()
+            {
+                w.handle.abort();
+                let _ = w.handle.await;
+            }
         }
     }
 
@@ -1555,6 +1772,7 @@ async fn run_federation_worker(
         if *stop.borrow() {
             break;
         }
+        let started = Instant::now();
         let res = match parse_amqp_uri(&spec.uri) {
             Ok(ep) => run_federation_session(&spec, ep, &broker, &mut stop).await,
             Err(e) => Err(e),
@@ -1564,7 +1782,11 @@ async fn run_federation_worker(
             break;
         }
         match res {
-            Ok(()) => backoff = Duration::from_millis(50),
+            Ok(()) => {
+                if started.elapsed() >= MIN_HEALTHY_SESSION {
+                    backoff = Duration::from_millis(50);
+                }
+            }
             Err(e) => {
                 debug!(federation = %spec.name, error = %e, "federation link ended; retrying");
             }
@@ -1600,7 +1822,9 @@ async fn run_federation_session(
             let mut client = AmqpClient::connect(&host, port, &user, &pass, &up_vhost).await?;
             client.basic_qos(64).await?;
 
-            let mut bound_rks: HashSet<String> = HashSet::new();
+            // Track synced downstream bindings by `(routing_key, properties_key) -> (routing_key, arguments)`.
+            // The synthetic `"#"` catch-all (empty args, props_key == `"#"`) is always kept bound.
+            let mut bound_specs: HashMap<(String, String), (String, FieldTable)> = HashMap::new();
             let upstream_queue = if !spec.exchange.is_empty() {
                 let qname = format!(
                     "federation: {} -> {}.{}",
@@ -1611,14 +1835,26 @@ async fn run_federation_session(
                 let declared = client
                     .declare_queue(&qname, false, false, true, true)
                     .await?;
-                // Bind "#" (captures topic & fanout) plus all current local exchange routing keys (direct).
-                client.bind_queue(&declared, &spec.exchange, "#", false).await?;
-                bound_rks.insert("#".into());
+                // Bind "#" (captures topic & fanout) plus all current local exchange bindings (direct & headers).
+                client
+                    .bind_queue(&declared, &spec.exchange, "#", FieldTable::new(), false)
+                    .await?;
                 for b in broker.list_exchange_source_bindings(&spec.vhost, &spec.exchange) {
-                    if bound_rks.insert(b.routing_key.clone()) {
+                    if b.routing_key == "#" && b.arguments.is_empty() {
+                        continue;
+                    }
+                    let key = (b.routing_key.clone(), b.properties_key.clone());
+                    if let std::collections::hash_map::Entry::Vacant(e) = bound_specs.entry(key) {
                         client
-                            .bind_queue(&declared, &spec.exchange, &b.routing_key, false)
+                            .bind_queue(
+                                &declared,
+                                &spec.exchange,
+                                &b.routing_key,
+                                b.arguments.clone(),
+                                false,
+                            )
                             .await?;
+                        e.insert((b.routing_key, b.arguments));
                     }
                 }
                 declared
@@ -1642,16 +1878,23 @@ async fn run_federation_session(
 
             let mut sync_tick = tokio::time::interval(Duration::from_millis(100));
             sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let hb_period = client.heartbeat_interval();
+            let mut hb_tick =
+                tokio::time::interval(hb_period.unwrap_or_else(|| Duration::from_secs(3600)));
+            hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            hb_tick.tick().await;
 
             loop {
                 enum FedBranch {
                     Event(ClientEvent),
                     SyncTick,
+                    Heartbeat,
                     Stop,
                 }
                 let branch = tokio::select! {
                     res = client.next_event() => FedBranch::Event(res?),
                     _ = sync_tick.tick(), if !spec.exchange.is_empty() => FedBranch::SyncTick,
+                    _ = hb_tick.tick(), if hb_period.is_some() => FedBranch::Heartbeat,
                     _ = stop.changed() => {
                         if *stop.borrow() {
                             FedBranch::Stop
@@ -1681,13 +1924,53 @@ async fn run_federation_session(
                         DeliveryStep::Eof => break,
                     },
                     FedBranch::SyncTick => {
+                        let mut desired_bindings: HashMap<(String, String), (String, FieldTable)> =
+                            HashMap::new();
                         for b in broker.list_exchange_source_bindings(&spec.vhost, &spec.exchange) {
-                            if bound_rks.insert(b.routing_key.clone()) {
+                            if b.routing_key == "#" && b.arguments.is_empty() {
+                                continue;
+                            }
+                            desired_bindings.insert(
+                                (b.routing_key.clone(), b.properties_key),
+                                (b.routing_key, b.arguments),
+                            );
+                        }
+                        let removed: Vec<(String, String)> = bound_specs
+                            .keys()
+                            .filter(|k| !desired_bindings.contains_key(*k))
+                            .cloned()
+                            .collect();
+                        for k in removed {
+                            if let Some((rk, args)) = bound_specs.remove(&k) {
                                 client
-                                    .bind_queue(&upstream_queue, &spec.exchange, &b.routing_key, true)
+                                    .unbind_queue(&upstream_queue, &spec.exchange, &rk, args)
                                     .await?;
                             }
                         }
+                        for (k, (rk, args)) in desired_bindings {
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                bound_specs.entry(k)
+                            {
+                                client
+                                    .bind_queue(
+                                        &upstream_queue,
+                                        &spec.exchange,
+                                        &rk,
+                                        args.clone(),
+                                        true,
+                                    )
+                                    .await?;
+                                e.insert((rk, args));
+                            }
+                        }
+                    }
+                    FedBranch::Heartbeat => {
+                        if client.is_heartbeat_timed_out() {
+                            return Err(RustMqError::Protocol(
+                                "remote federation upstream heartbeat timed out".into(),
+                            ));
+                        }
+                        client.send_heartbeat().await?;
                     }
                     FedBranch::Stop => break,
                 }
@@ -1696,7 +1979,8 @@ async fn run_federation_session(
         }
         AmqpEndpoint::Local { vhost: up_vh } => {
             let uv = up_vh.unwrap_or_else(|| spec.vhost.clone());
-            let mut local_bound_rks: HashSet<String> = HashSet::new();
+            let mut local_bound_specs: HashMap<(String, String), (String, FieldTable)> =
+                HashMap::new();
             let (conn_id, mut rx, local_fed_queue) = if !spec.exchange.is_empty() {
                 let (cid, rx, qname, bound) = subscribe_local_exchange_federation(
                     broker,
@@ -1706,7 +1990,7 @@ async fn run_federation_session(
                     &spec.exchange,
                     &local_cluster,
                 )?;
-                local_bound_rks = bound;
+                local_bound_specs = bound;
                 (cid, rx, Some(qname))
             } else {
                 let (cid, rx) = subscribe_local_queue(
@@ -1755,8 +2039,41 @@ async fn run_federation_session(
                     }
                     _ = sync_tick.tick(), if local_fed_queue.is_some() => {
                         if let Some(qname) = local_fed_queue.as_deref() {
+                            let mut desired_bindings: HashMap<(String, String), (String, FieldTable)> =
+                                HashMap::new();
                             for b in broker.list_exchange_source_bindings(&spec.vhost, &spec.exchange) {
-                                if local_bound_rks.insert(b.routing_key.clone()) {
+                                if b.routing_key == "#" && b.arguments.is_empty() {
+                                    continue;
+                                }
+                                desired_bindings.insert(
+                                    (b.routing_key.clone(), b.properties_key),
+                                    (b.routing_key, b.arguments),
+                                );
+                            }
+                            let removed: Vec<(String, String)> = local_bound_specs
+                                .keys()
+                                .filter(|k| !desired_bindings.contains_key(*k))
+                                .cloned()
+                                .collect();
+                            for k in removed {
+                                if let Some((rk, args)) = local_bound_specs.remove(&k) {
+                                    broker
+                                        .unbind_queue(
+                                            Some(conn_id),
+                                            None,
+                                            &uv,
+                                            qname,
+                                            &spec.exchange,
+                                            &rk,
+                                            &args,
+                                        )
+                                        .map_err(|e| e.into_rustmq_error())?;
+                                }
+                            }
+                            for (k, (rk, args)) in desired_bindings {
+                                if let std::collections::hash_map::Entry::Vacant(e) =
+                                    local_bound_specs.entry(k)
+                                {
                                     broker
                                         .bind_queue(
                                             Some(conn_id),
@@ -1764,10 +2081,11 @@ async fn run_federation_session(
                                             &uv,
                                             qname,
                                             &spec.exchange,
-                                            &b.routing_key,
-                                            b.arguments,
+                                            &rk,
+                                            args.clone(),
                                         )
                                         .map_err(|e| e.into_rustmq_error())?;
+                                    e.insert((rk, args));
                                 }
                             }
                         }
@@ -1833,13 +2151,14 @@ async fn forward_federated_message(
         return Ok(());
     }
 
+    let require_routed = spec.exchange.is_empty();
     let outcome = broker
         .internal_link_publish(
             &spec.vhost,
             PublishRequest {
                 exchange: target_exchange,
                 routing_key: target_routing_key,
-                mandatory: false,
+                mandatory: require_routed,
                 immediate: false,
                 properties,
                 body,
@@ -1854,6 +2173,12 @@ async fn forward_federated_message(
         return Err(RustMqError::Protocol(format!(
             "federation '{}' local destination rejected message due to overflow",
             spec.name
+        )));
+    }
+    if require_routed && !outcome.routed {
+        return Err(RustMqError::Protocol(format!(
+            "federation '{}' local destination queue '{}' is unroutable",
+            spec.name, spec.queue
         )));
     }
     Ok(())
@@ -1995,6 +2320,13 @@ fn subscribe_local_queue(
     Ok((conn_id, rx))
 }
 
+type LocalExchangeFederationSub = (
+    u64,
+    LinkEventRx,
+    String,
+    HashMap<(String, String), (String, FieldTable)>,
+);
+
 fn subscribe_local_exchange_federation(
     broker: &Arc<RabbitMqBroker>,
     upstream_vhost: &str,
@@ -2002,7 +2334,7 @@ fn subscribe_local_exchange_federation(
     link_name: &str,
     exchange: &str,
     local_cluster: &str,
-) -> Result<(u64, LinkEventRx, String, HashSet<String>)> {
+) -> Result<LocalExchangeFederationSub> {
     let conn_id = broker.register_internal_link_connection(upstream_vhost, link_name);
     let (tx, rx) = mpsc::unbounded_channel();
     if let Err(e) = broker.open_channel(conn_id, LINK_CHANNEL_ID, tx) {
@@ -2034,7 +2366,7 @@ fn subscribe_local_exchange_federation(
         }
     };
 
-    let mut bound = HashSet::new();
+    let mut bound: HashMap<(String, String), (String, FieldTable)> = HashMap::new();
     if let Err(e) = broker.bind_queue(
         Some(conn_id),
         None,
@@ -2047,21 +2379,25 @@ fn subscribe_local_exchange_federation(
         broker.close_connection(conn_id);
         return Err(e.into_rustmq_error());
     }
-    bound.insert("#".to_owned());
     for b in broker.list_exchange_source_bindings(downstream_vhost, exchange) {
-        if bound.insert(b.routing_key.clone())
-            && let Err(e) = broker.bind_queue(
+        if b.routing_key == "#" && b.arguments.is_empty() {
+            continue;
+        }
+        let key = (b.routing_key.clone(), b.properties_key);
+        if let std::collections::hash_map::Entry::Vacant(e) = bound.entry(key) {
+            if let Err(err) = broker.bind_queue(
                 Some(conn_id),
                 None,
                 upstream_vhost,
                 &declared,
                 exchange,
                 &b.routing_key,
-                b.arguments,
-            )
-        {
-            broker.close_connection(conn_id);
-            return Err(e.into_rustmq_error());
+                b.arguments.clone(),
+            ) {
+                broker.close_connection(conn_id);
+                return Err(err.into_rustmq_error());
+            }
+            e.insert((b.routing_key, b.arguments));
         }
     }
 
