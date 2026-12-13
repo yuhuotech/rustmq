@@ -605,23 +605,22 @@ impl BrokerState {
         }
 
         let mut ts = E2eTarjanState::default();
-        self.tarjan_visit_exchange(vhost, exchange_name, routing_keys, headers, 0, &mut ts);
+        self.tarjan_pure_e2e(vhost, exchange_name, routing_keys, headers, &mut ts);
+        self.resolve_scc_alternate_exchanges(vhost, routing_keys, headers, 0, &mut ts);
         Ok(RouteResolution::Queues(ts.target_queues))
     }
 
-    /// O(V + E) Tarjan SCC exchange-to-exchange router with exact `alternate-exchange` semantics.
+    /// Phase 1: strictly O(V + E) Tarjan SCC condensation over pure Exchange-to-Exchange bindings
+    /// ONLY (never evaluating `alternate-exchange` while `ts.stack` is non-empty).
     ///
-    /// Nodes inside a directed E2E cycle remain unsettled on the Tarjan stack until their SCC root
-    /// finishes exploring all outgoing edges. Only then is the entire SCC's true reachability
-    /// settled into `ts.memo`, guaranteeing both linear time on dense cyclic graphs (e.g. `K_n`)
-    /// and zero spurious `alternate-exchange` triggers on sibling branches entering a cycle.
-    fn tarjan_visit_exchange(
+    /// Settled SCCs are appended to `ts.sccs` in Tarjan pop (reverse-topological) order so every
+    /// downstream SCC appears before its upstream callers.
+    fn tarjan_pure_e2e(
         &mut self,
         vhost: &str,
         exchange_name: &str,
         routing_keys: &[String],
         headers: Option<&FieldTable>,
-        barrier_dfn: u32,
         ts: &mut E2eTarjanState,
     ) {
         if ts.memo.contains_key(exchange_name) || ts.dfn.contains_key(exchange_name) {
@@ -781,6 +780,8 @@ impl BrokerState {
         ts.node_matched.insert(ex_key.clone(), direct_matched);
         ts.node_ae
             .insert(ex_key.clone(), self.alternate_exchange(vhost, &ex_meta));
+        ts.node_out_exchanges
+            .insert(ex_key.clone(), matched_exchanges.clone());
 
         for next_ex in matched_exchanges {
             if let Some(&cached) = ts.memo.get(&next_ex) {
@@ -789,21 +790,12 @@ impl BrokerState {
                 }
             } else if ts.on_stack.contains(&next_ex) {
                 let next_dfn = ts.dfn[&next_ex];
-                if next_dfn >= barrier_dfn {
-                    let cur_low = ts.low[&ex_key];
-                    if next_dfn < cur_low {
-                        ts.low.insert(ex_key.clone(), next_dfn);
-                    }
+                let cur_low = ts.low[&ex_key];
+                if next_dfn < cur_low {
+                    ts.low.insert(ex_key.clone(), next_dfn);
                 }
             } else {
-                self.tarjan_visit_exchange(
-                    vhost,
-                    &next_ex,
-                    routing_keys,
-                    headers,
-                    barrier_dfn,
-                    ts,
-                );
+                self.tarjan_pure_e2e(vhost, &next_ex, routing_keys, headers, ts);
                 if ts.on_stack.contains(&next_ex) {
                     let next_low = ts.low[&next_ex];
                     let cur_low = ts.low[&ex_key];
@@ -816,7 +808,7 @@ impl BrokerState {
             }
         }
 
-        // Settle the entire SCC once its root completes all outgoing edges.
+        // Settle the pure-E2E SCC once its root completes all outgoing edges.
         if ts.low[&ex_key] == ts.dfn[&ex_key] {
             let mut scc_nodes = Vec::new();
             while let Some(node) = ts.stack.pop() {
@@ -828,53 +820,95 @@ impl BrokerState {
                 }
             }
 
-            let mut scc_matched = scc_nodes
+            let scc_matched = scc_nodes
                 .iter()
                 .any(|n| ts.node_matched.get(n).copied().unwrap_or(false));
-            // Pre-insert into `memo` before exploring alternate exchanges so any AE chain cycling
-            // back into this SCC terminates immediately in O(1).
-            for n in &scc_nodes {
+            let mut out_exchanges = Vec::new();
+            let mut aes = Vec::new();
+            for n in scc_nodes.iter().rev() {
+                if let Some(outs) = ts.node_out_exchanges.remove(n) {
+                    out_exchanges.extend(outs);
+                }
+                if let Some(Some(ae)) = ts.node_ae.remove(n) {
+                    aes.push(ae);
+                }
                 ts.memo.insert(n.clone(), scc_matched);
             }
+            ts.sccs.push(SettledScc {
+                nodes: scc_nodes,
+                out_exchanges,
+                aes,
+                matched: scc_matched,
+            });
+        }
+    }
 
-            if !scc_matched {
-                // Evaluate alternate exchanges in deterministic discovery order (root first).
-                let aes: Vec<String> = scc_nodes
-                    .iter()
-                    .rev()
-                    .filter_map(|n| ts.node_ae.remove(n).flatten())
-                    .collect();
-                for ae in aes {
-                    if let Some(&cached) = ts.memo.get(&ae) {
-                        if cached {
-                            scc_matched = true;
-                        }
-                        continue;
-                    }
-                    if ts.on_stack.contains(&ae) {
-                        continue;
-                    }
-                    let ae_barrier = ts.next_index;
-                    self.tarjan_visit_exchange(
+    /// Phase 2: evaluate `alternate-exchange` fallbacks bottom-up over `ts.sccs[start_idx..]`
+    /// ONLY when the pure-E2E Tarjan stack is completely empty.
+    ///
+    /// Because every node in the pure-E2E subgraph is already settled in `ts.memo`, an AE subgraph
+    /// targeting any previously discovered exchange observes its exact settled reachability and
+    /// can never poison an unsettled ancestor; reverse-topological ordering propagates AE matches
+    /// upward to upstream SCCs before their own AEs are considered.
+    fn resolve_scc_alternate_exchanges(
+        &mut self,
+        vhost: &str,
+        routing_keys: &[String],
+        headers: Option<&FieldTable>,
+        start_idx: usize,
+        ts: &mut E2eTarjanState,
+    ) {
+        let end_idx = ts.sccs.len();
+        for idx in start_idx..end_idx {
+            if ts.sccs[idx].matched {
+                continue;
+            }
+            // Re-check outgoing pure-E2E edges in case a downstream SCC matched via its AE.
+            if ts.sccs[idx]
+                .out_exchanges
+                .iter()
+                .any(|dst| ts.memo.get(dst).copied().unwrap_or(false))
+            {
+                ts.sccs[idx].matched = true;
+                for n in &ts.sccs[idx].nodes {
+                    ts.memo.insert(n.clone(), true);
+                }
+                continue;
+            }
+
+            let aes = std::mem::take(&mut ts.sccs[idx].aes);
+            let mut ae_matched = false;
+            for ae in aes {
+                if !ts.memo.contains_key(&ae) {
+                    let sub_start = ts.sccs.len();
+                    self.tarjan_pure_e2e(vhost, &ae, routing_keys, headers, ts);
+                    self.resolve_scc_alternate_exchanges(
                         vhost,
-                        &ae,
                         routing_keys,
                         headers,
-                        ae_barrier,
+                        sub_start,
                         ts,
                     );
-                    if ts.memo.get(&ae).copied().unwrap_or(false) {
-                        scc_matched = true;
-                    }
                 }
-                if scc_matched {
-                    for n in &scc_nodes {
-                        ts.memo.insert(n.clone(), true);
-                    }
+                if ts.memo.get(&ae).copied().unwrap_or(false) {
+                    ae_matched = true;
+                }
+            }
+            if ae_matched {
+                ts.sccs[idx].matched = true;
+                for n in &ts.sccs[idx].nodes {
+                    ts.memo.insert(n.clone(), true);
                 }
             }
         }
     }
+}
+
+struct SettledScc {
+    nodes: Vec<String>,
+    out_exchanges: Vec<String>,
+    aes: Vec<String>,
+    matched: bool,
 }
 
 #[derive(Default)]
@@ -886,6 +920,8 @@ struct E2eTarjanState {
     on_stack: HashSet<String>,
     node_matched: HashMap<String, bool>,
     node_ae: HashMap<String, Option<String>>,
+    node_out_exchanges: HashMap<String, Vec<String>>,
+    sccs: Vec<SettledScc>,
     memo: HashMap<String, bool>,
     target_set: HashSet<String>,
     target_queues: Vec<String>,

@@ -2796,6 +2796,104 @@ async fn r3_self_review_rmq_cyclic_e2e_linear_time_and_quorum_zero_ttl_slow_comm
         "dead cycle with no reachable queue must trigger alternate-exchange"
     );
 
+    // 5) Nested AE pointing back into an active E2E cycle MUST NOT poison SCC reachability or
+    //    fire spurious AEs on sibling branches (Round-3 Triggers A, B, C):
+    //    S -> {A, F}, A -> {B, D, E}, B(AE=C), C -> D, D -> A, E -> Q1, F -> D, F(AE=AE_F -> Q_ae).
+    for ex in ["r3-S", "r3-A", "r3-C", "r3-D", "r3-E", "r3-AE-F"] {
+        broker
+            .declare_exchange(
+                Some("guest"),
+                "/",
+                ex,
+                ExchangeDeclareOptions {
+                    exchange_type: "fanout".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let mut b_args = FieldTable::new();
+    b_args.insert(
+        "alternate-exchange".into(),
+        FieldValue::LongString("r3-C".into()),
+    );
+    broker
+        .declare_exchange(
+            Some("guest"),
+            "/",
+            "r3-B",
+            ExchangeDeclareOptions {
+                exchange_type: "fanout".into(),
+                arguments: b_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut f_args = FieldTable::new();
+    f_args.insert(
+        "alternate-exchange".into(),
+        FieldValue::LongString("r3-AE-F".into()),
+    );
+    broker
+        .declare_exchange(
+            Some("guest"),
+            "/",
+            "r3-F",
+            ExchangeDeclareOptions {
+                exchange_type: "fanout".into(),
+                arguments: f_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for q in ["r3-Q1", "r3-Qae"] {
+        broker
+            .declare_queue(None, Some("guest"), "/", q, QueueDeclareOptions::default())
+            .unwrap();
+    }
+    for (dst, src) in [
+        ("r3-A", "r3-S"),
+        ("r3-F", "r3-S"),
+        ("r3-B", "r3-A"),
+        ("r3-D", "r3-A"),
+        ("r3-E", "r3-A"),
+        ("r3-D", "r3-C"),
+        ("r3-A", "r3-D"),
+        ("r3-D", "r3-F"),
+    ] {
+        broker
+            .bind_exchange(Some("guest"), "/", dst, src, "", FieldTable::new())
+            .unwrap();
+    }
+    broker
+        .bind_queue(None, Some("guest"), "/", "r3-Q1", "r3-E", "", FieldTable::new())
+        .unwrap();
+    broker
+        .bind_queue(None, Some("guest"), "/", "r3-Qae", "r3-AE-F", "", FieldTable::new())
+        .unwrap();
+    let r3_res = broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: "r3-S".into(),
+                routing_key: String::new(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"no-poison"),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(r3_res.routed);
+    assert_eq!(broker.get_queue_stats("/", "r3-Q1").unwrap().messages_ready, 1);
+    assert_eq!(
+        broker.get_queue_stats("/", "r3-Qae").unwrap().messages_ready,
+        0,
+        "AE(B)->C->D->A->E->Q1 must not poison D or cause F to spuriously fire AE_F"
+    );
+
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
