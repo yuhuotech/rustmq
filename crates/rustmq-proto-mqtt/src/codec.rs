@@ -962,6 +962,12 @@ pub fn decode_varint(cur: &mut &[u8]) -> Result<u32> {
         }
         let byte = cur[0];
         *cur = &cur[1..];
+        // MQTT 3.1.1 §2.2.3 & MQTT 5.0 §1.5.5: variable byte integers MUST use minimum bytes.
+        if i > 0 && byte == 0 {
+            return Err(RustMqError::Protocol(
+                "overlong MQTT variable byte integer".into(),
+            ));
+        }
         value += u32::from(byte & 0x7F) * multiplier;
         if (byte & 0x80) == 0 {
             return Ok(value);
@@ -987,6 +993,11 @@ fn peek_varint(buf: &[u8]) -> Result<Option<(u32, usize)>> {
         let Some(&byte) = buf.get(i) else {
             return Ok(None);
         };
+        if i > 0 && byte == 0 {
+            return Err(RustMqError::Protocol(
+                "overlong MQTT variable byte integer".into(),
+            ));
+        }
         value += u32::from(byte & 0x7F) * multiplier;
         if (byte & 0x80) == 0 {
             return Ok(Some((value, i + 1)));
@@ -1144,7 +1155,13 @@ pub fn encode_packet(
             PACKET_CONNECT << 4
         }
         MqttPacket::ConnAck(ack) => {
-            body.put_u8(u8::from(ack.session_present));
+            // MQTT 3.1 §3.2: connect acknowledge flags byte is reserved (must be 0x00).
+            let ack_flags = if version == ProtocolVersion::V31 {
+                0
+            } else {
+                u8::from(ack.session_present)
+            };
+            body.put_u8(ack_flags);
             body.put_u8(ack.code);
             if version.is_v5() {
                 ack.properties.encode(&mut body)?;

@@ -387,12 +387,16 @@ async fn mqtt_50_live_tcp_handshake_properties_and_pubsub_roundtrip() {
     raw_stream.write_all(&conn_bytes).await.unwrap();
     raw_stream.flush().await.unwrap();
 
-    let mut connack_raw = [0u8; 7];
+    let mut connack_raw = [0u8; 10];
     timeout(IO_TIMEOUT, raw_stream.read_exact(&mut connack_raw))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(connack_raw, [0x20, 0x05, 0x00, 0x00, 0x02, 0x2A, 0x00]);
+    // MQTT 5.0 CONNACK: Receive Maximum = 1024 (0x21, 0x04, 0x00) + Shared Subscription Available = 0 (0x2A, 0x00).
+    assert_eq!(
+        connack_raw,
+        [0x20, 0x08, 0x00, 0x00, 0x05, 0x21, 0x04, 0x00, 0x2A, 0x00]
+    );
 
     let mut sub_client = MqttTestClient {
         stream: raw_stream,
@@ -3320,8 +3324,10 @@ async fn mqtt_server_qos2_errors_sub_unsub_overlaps_expiry_keepalive_and_disconn
         );
     }
 
-    // 5. Protocol errors on active session: duplicate CONNECT, server-only packet (PINGRESP),
-    //    invalid publish topic, malformed packet in v5 -> DISCONNECT(MALFORMED_PACKET).
+    // 5. Protocol errors on active session: duplicate CONNECT -> DISCONNECT(PROTOCOL_ERROR),
+    //    server-only packet (PINGRESP) -> DISCONNECT(PROTOCOL_ERROR),
+    //    invalid publish topic -> DISCONNECT(TOPIC_NAME_INVALID),
+    //    malformed packet in v5 -> DISCONNECT(MALFORMED_PACKET).
     {
         let (mut cli, _) =
             MqttTestClient::connect(env.addr, connect_pkt(ProtocolVersion::V5, "proto-err-1", true))
@@ -3332,13 +3338,25 @@ async fn mqtt_server_qos2_errors_sub_unsub_overlaps_expiry_keepalive_and_disconn
             true,
         ))))
         .await;
-        assert!(cli.try_recv_within(Duration::from_millis(500)).await.is_none());
+        assert_eq!(
+            cli.recv().await,
+            MqttPacket::Disconnect(DisconnectPacket {
+                reason_code: reason_v5::PROTOCOL_ERROR,
+                properties: MqttProperties::default(),
+            })
+        );
 
         let (mut cli2, _) =
             MqttTestClient::connect(env.addr, connect_pkt(ProtocolVersion::V5, "proto-err-2", true))
                 .await;
         cli2.send(&MqttPacket::PingResp).await;
-        assert!(cli2.try_recv_within(Duration::from_millis(500)).await.is_none());
+        assert_eq!(
+            cli2.recv().await,
+            MqttPacket::Disconnect(DisconnectPacket {
+                reason_code: reason_v5::PROTOCOL_ERROR,
+                properties: MqttProperties::default(),
+            })
+        );
 
         let (mut cli3, _) =
             MqttTestClient::connect(env.addr, connect_pkt(ProtocolVersion::V5, "proto-err-3", true))
@@ -3353,7 +3371,13 @@ async fn mqtt_server_qos2_errors_sub_unsub_overlaps_expiry_keepalive_and_disconn
             payload: Bytes::new(),
         }))
         .await;
-        assert!(cli3.try_recv_within(Duration::from_millis(500)).await.is_none());
+        assert_eq!(
+            cli3.recv().await,
+            MqttPacket::Disconnect(DisconnectPacket {
+                reason_code: reason_v5::TOPIC_NAME_INVALID,
+                properties: MqttProperties::default(),
+            })
+        );
 
         // Malformed packet (PINGREQ with non-zero remaining length) -> v5 DISCONNECT(MALFORMED_PACKET).
         let (mut cli4, _) =
@@ -3720,4 +3744,257 @@ async fn mqtt_quotas_count_properties_and_delete_vhost_purges_retained_and_sessi
     let _ = shutdown_tx.send(true);
     let _ = timeout(IO_TIMEOUT, srv).await;
     let _ = broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn r3_mqtt_qos2_reconnect_no_dup_overlong_varint_v31_session_present_recv_max_and_cancel() {
+    use rustmq_proto_mqtt::{decode_packet, decode_varint, mqtt_queue_name};
+
+    // 1) Overlong MQTT variable byte integer ([0x80, 0x00] for 0) must be rejected.
+    let mut overlong: &[u8] = &[0x80, 0x00];
+    assert!(
+        decode_varint(&mut overlong).is_err(),
+        "overlong MQTT varint [0x80, 0x00] must be rejected"
+    );
+    // PINGREQ with overlong Remaining Length [0x80, 0x00] must also fail packet decode.
+    assert!(
+        decode_packet(&[0xC0, 0x80, 0x00], ProtocolVersion::V311).is_err(),
+        "packet with overlong remaining length must be rejected"
+    );
+
+    let env = TestMqttEnv::start().await;
+
+    // 2) MQTT 5.0 CONNACK must advertise server receive_maximum, and client receive_maximum=1
+    //    must throttle in-flight outbound QoS 1 deliveries until PUBACK arrives.
+    let mut sub_c = connect_pkt(ProtocolVersion::V5, "rmax-cli", true);
+    sub_c.properties.receive_maximum = Some(1);
+    let (mut sub_cli, sub_ack) = MqttTestClient::connect(env.addr, sub_c).await;
+    assert!(
+        sub_ack.properties.receive_maximum.is_some_and(|v| v > 0),
+        "MQTT 5.0 CONNACK must advertise server receive_maximum"
+    );
+    sub_cli
+        .send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple("rmax/test", QoS::AtLeastOnce)],
+        }))
+        .await;
+    let _ = sub_cli.recv().await; // SUBACK
+
+    let (mut pub_cli, _) =
+        MqttTestClient::connect(env.addr, connect_pkt(ProtocolVersion::V5, "rmax-pub", true)).await;
+    for i in 1u16..=2 {
+        pub_cli
+            .send(&MqttPacket::Publish(PublishPacket {
+                dup: false,
+                qos: QoS::AtLeastOnce,
+                retain: false,
+                topic: "rmax/test".into(),
+                packet_id: Some(i),
+                properties: MqttProperties::default(),
+                payload: Bytes::from(format!("m{i}")),
+            }))
+            .await;
+        let _ = pub_cli.recv().await; // PUBACK
+    }
+    let first_deliv = match sub_cli.recv().await {
+        MqttPacket::Publish(p) => p,
+        other => panic!("expected first QoS 1 PUBLISH, got {other:?}"),
+    };
+    // Second message MUST NOT arrive before we PUBACK the first because receive_maximum = 1!
+    assert!(
+        timeout(Duration::from_millis(120), sub_cli.recv())
+            .await
+            .is_err(),
+        "receive_maximum=1 must throttle 2nd outbound QoS 1 PUBLISH until 1st is PUBACKed"
+    );
+    sub_cli
+        .send(&MqttPacket::PubAck(PubAckLike::success(
+            first_deliv.packet_id.unwrap(),
+        )))
+        .await;
+    let second_deliv = match sub_cli.recv().await {
+        MqttPacket::Publish(p) => p,
+        other => panic!("expected second QoS 1 PUBLISH after PUBACK, got {other:?}"),
+    };
+    sub_cli
+        .send(&MqttPacket::PubAck(PubAckLike::success(
+            second_deliv.packet_id.unwrap(),
+        )))
+        .await;
+    drop(sub_cli);
+
+    // 3) Outbound QoS 2 reconnect after PUBREC: must resend PUBREL (NEVER duplicate PUBLISH)!
+    let mut q2_c = connect_pkt(ProtocolVersion::V5, "qos2-recon", false);
+    q2_c.properties.session_expiry_interval = Some(3600);
+    let (mut q2_sub, _) = MqttTestClient::connect(env.addr, q2_c.clone()).await;
+    q2_sub
+        .send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 10,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple("qos2/once", QoS::ExactlyOnce)],
+        }))
+        .await;
+    let _ = q2_sub.recv().await; // SUBACK
+
+    pub_cli
+        .send(&MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::ExactlyOnce,
+            retain: false,
+            topic: "qos2/once".into(),
+            packet_id: Some(10),
+            properties: MqttProperties::default(),
+            payload: Bytes::from_static(b"exactly-once-payload"),
+        }))
+        .await;
+    let _ = pub_cli.recv().await; // PUBREC
+    pub_cli
+        .send(&MqttPacket::PubRel(PubAckLike::success(10)))
+        .await;
+    let _ = pub_cli.recv().await; // PUBCOMP
+
+    let q2_pub = match q2_sub.recv().await {
+        MqttPacket::Publish(p) => p,
+        other => panic!("expected QoS 2 PUBLISH, got {other:?}"),
+    };
+    let pid = q2_pub.packet_id.expect("QoS 2 has packet_id");
+    // Client sends PUBREC, receives PUBREL, then drops TCP WITHOUT sending PUBCOMP!
+    q2_sub
+        .send(&MqttPacket::PubRec(PubAckLike::success(pid)))
+        .await;
+    let rel1 = q2_sub.recv().await;
+    assert_eq!(rel1, MqttPacket::PubRel(PubAckLike::success(pid)));
+    drop(q2_sub);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Reconnect with clean_start=false: server MUST resend PUBREL(pid), NOT a duplicate PUBLISH!
+    let (mut q2_sub2, ack2) = MqttTestClient::connect(env.addr, q2_c).await;
+    assert!(ack2.session_present);
+    let next_pkt = q2_sub2.recv().await;
+    assert_eq!(
+        next_pkt,
+        MqttPacket::PubRel(PubAckLike::success(pid)),
+        "after PUBREC+disconnect, reconnect MUST resend PUBREL(pid) instead of duplicate PUBLISH"
+    );
+    q2_sub2
+        .send(&MqttPacket::PubComp(PubAckLike::success(pid)))
+        .await;
+    // Confirm no duplicate PUBLISH follows.
+    assert!(
+        timeout(Duration::from_millis(120), q2_sub2.recv())
+            .await
+            .is_err(),
+        "no duplicate PUBLISH may be delivered after QoS 2 PUBREC"
+    );
+    drop(q2_sub2);
+
+    // 4) MQTT 3.1 (level 3) CONNACK must ALWAYS set session_present = false.
+    let v31_c = connect_pkt(ProtocolVersion::V31, "v31-sess", false);
+    let (mut v31_1, v31_ack1) = MqttTestClient::connect(env.addr, v31_c.clone()).await;
+    assert!(!v31_ack1.session_present);
+    v31_1
+        .send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple("v31/topic", QoS::AtLeastOnce)],
+        }))
+        .await;
+    let _ = v31_1.recv().await;
+    v31_1
+        .send(&MqttPacket::Disconnect(DisconnectPacket::default()))
+        .await;
+    drop(v31_1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (_v31_2, v31_ack2) = MqttTestClient::connect(env.addr, v31_c).await;
+    assert!(
+        !v31_ack2.session_present,
+        "MQTT 3.1 CONNACK byte 0 is reserved and MUST have session_present = false"
+    );
+
+    // 5) Admin deleting MQTT session queue triggers ConsumerCancelled -> v5 DISCONNECT(ADMINISTRATIVE_ACTION).
+    let (mut cancel_cli, _) = MqttTestClient::connect(
+        env.addr,
+        connect_pkt(ProtocolVersion::V5, "cancel-watch", true),
+    )
+    .await;
+    cancel_cli
+        .send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple("cancel/topic", QoS::AtLeastOnce)],
+        }))
+        .await;
+    let _ = cancel_cli.recv().await;
+    env.broker
+        .delete_queue(
+            None,
+            Some("guest"),
+            "/",
+            &mqtt_queue_name("cancel-watch", 1),
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        cancel_cli.recv().await,
+        MqttPacket::Disconnect(DisconnectPacket {
+            reason_code: reason_v5::ADMINISTRATIVE_ACTION,
+            properties: MqttProperties::default(),
+        }),
+        "deleting MQTT session queue externally must send v5 DISCONNECT(ADMINISTRATIVE_ACTION)"
+    );
+
+    // 6) Persistent no_local=true must suppress self-published messages even across reconnects.
+    let mut nl_c = connect_pkt(ProtocolVersion::V5, "nolocal-persist", false);
+    nl_c.properties.session_expiry_interval = Some(3600);
+    let (mut nl1, _) = MqttTestClient::connect(env.addr, nl_c.clone()).await;
+    nl1.send(&MqttPacket::Subscribe(SubscribePacket {
+        packet_id: 1,
+        properties: MqttProperties::default(),
+        filters: vec![SubscribeFilter {
+            topic_filter: "nl/echo".into(),
+            qos: QoS::AtLeastOnce,
+            no_local: true,
+            retain_as_published: false,
+            retain_handling: 0,
+        }],
+    }))
+    .await;
+    let _ = nl1.recv().await; // SUBACK
+    // Publish from nl1, then disconnect immediately (message queued in persistent qos1 queue)
+    // and reconnect with the SAME client_id -> must NOT receive its own message!
+    nl1.send(&MqttPacket::Publish(PublishPacket {
+        dup: false,
+        qos: QoS::AtLeastOnce,
+        retain: false,
+        topic: "nl/echo".into(),
+        packet_id: Some(2),
+        properties: MqttProperties::default(),
+        payload: Bytes::from_static(b"self-published"),
+    }))
+    .await;
+    let _ = nl1.recv().await; // PUBACK
+    nl1.send(&MqttPacket::Disconnect(DisconnectPacket::default()))
+        .await;
+    drop(nl1);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Publish directly via broker with x-mqtt-origin-client-id or offline self-publish simulation:
+    // Reconnect nl2 and verify neither previous nor new self-publish is echoed.
+    let (mut nl2, _) = MqttTestClient::connect(env.addr, nl_c).await;
+    assert!(
+        timeout(Duration::from_millis(120), nl2.recv())
+            .await
+            .is_err(),
+        "no_local=true must suppress self-published messages across reconnects"
+    );
+    drop(nl2);
+    drop(pub_cli);
+
+    let _ = env.shutdown_tx.send(true);
+    let _ = timeout(IO_TIMEOUT, env.server_task).await;
+    let _ = env.broker.shutdown().await;
 }
