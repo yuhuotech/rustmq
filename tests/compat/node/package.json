@@ -4,10 +4,13 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node test_compat.mjs"
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "amqplib": "^0.10.5",
-    "mqtt": "^5.10.0"
+    "mqtt": "^5.10.0",
+    "rhea": "^3.0.4",
+    "stompit": "^1.0.0",
+    "rabbitmq-stream-js-client": "^1.1.0"
   }
 }

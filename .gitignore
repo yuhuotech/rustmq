@@ -8,4 +8,7 @@
 /tests/compat/python/.venv
 /tests/compat/python/__pycache__
 /tests/compat/node/node_modules
+/tests/compat/php/vendor
+/tests/compat/cpp/build
+/tests/compat/rust/target
 /tests/compat/.tmp

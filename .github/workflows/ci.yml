@@ -10,7 +10,7 @@ env:
 
 jobs:
   rust-workspace:
-    name: Rust Tests, Clippy & Release Single Binary
+    name: Rust Tests, Coverage (>=85%), Clippy & Release Single Binary
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,15 +20,17 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, llvm-tools-preview
+
+      - uses: taiki-e/install-action@cargo-llvm-cov
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Strict Clippy Check (0 warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run Full 13-Crate Test Suite
-        run: cargo test --workspace
+      - name: Run Full 13-Crate Test Suite with >= 85% Line Coverage Gate
+        run: cargo llvm-cov --workspace --summary-only --ignore-filename-regex '(^|/)tests/|build\.rs$' --fail-under-lines 85
 
       - name: Build Release Single Binary
         run: cargo build --release --bin rustmq
@@ -50,7 +52,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lang: [go, java, python, node]
+        lang: [go, java, python, node, rust, cpp, php]
     steps:
       - uses: actions/checkout@v4
 
@@ -88,6 +90,24 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: tests/compat/node/package.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.lang == 'rust'
+
+      - name: Install protoc for Rust RocketMQ 5.x SDK
+        if: matrix.lang == 'rust'
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Install C/C++ Official MQ Client Libraries
+        if: matrix.lang == 'cpp'
+        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config librabbitmq-dev libpaho-mqtt-dev libqpid-proton11-dev libqpid-proton-proactor1 libcurl4-openssl-dev
+
+      - uses: shivammathur/setup-php@v2
+        if: matrix.lang == 'php'
+        with:
+          php-version: '8.3'
+          extensions: sockets, bcmath, curl, mbstring, openssl
+          tools: composer
 
       - name: Run Official ${{ matrix.lang }} SDK Compatibility Suite
         run: ./scripts/run-compat-suite.sh ${{ matrix.lang }}

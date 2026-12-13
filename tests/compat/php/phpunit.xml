@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<phpunit
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd"
+    bootstrap="vendor/autoload.php"
+    colors="false"
+    recordTestRunHistory="false"
+    displayDetailsOnTestsThatTriggerDeprecations="true"
+    displayDetailsOnTestsThatTriggerErrors="true"
+    displayDetailsOnTestsThatTriggerNotices="true"
+    displayDetailsOnTestsThatTriggerWarnings="true"
+    failOnDeprecation="true"
+    failOnNotice="true"
+    failOnWarning="true"
+>
+    <testsuites>
+        <testsuite name="AMQP 0-9-1 (php-amqplib)">
+            <file>tests/AmqpCompatTest.php</file>
+        </testsuite>
+        <testsuite name="MQTT 3.1/3.1.1 (php-mqtt/client)">
+            <file>tests/MqttCompatTest.php</file>
+        </testsuite>
+        <testsuite name="STOMP 1.1/1.2 (stomp-php)">
+            <file>tests/StompCompatTest.php</file>
+        </testsuite>
+        <testsuite name="Management HTTP API (PHP cURL)">
+            <file>tests/ManagementHttpCompatTest.php</file>
+        </testsuite>
+    </testsuites>
+</phpunit>

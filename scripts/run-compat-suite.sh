@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Unified Multi-Language Official SDK Compatibility Regression Runner for RustMQ.
 # Usage:
-#   ./scripts/run-compat-suite.sh                # Run all 4 languages (go, java, python, node)
-#   ./scripts/run-compat-suite.sh java python    # Run selected language suites
+#   ./scripts/run-compat-suite.sh                        # Run all 7 languages (go, java, python, node, rust, cpp, php)
+#   ./scripts/run-compat-suite.sh java python rust php   # Run selected language suites
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -10,7 +10,7 @@ BIN_PATH="${RUSTMQ_BIN:-$ROOT_DIR/target/release/rustmq}"
 TEMPLATE_CFG="$ROOT_DIR/tests/compat/config/rustmq.compat.toml"
 
 if [ "$#" -eq 0 ]; then
-  SUITES=(go java python node)
+  SUITES=(go java python node rust cpp php)
 else
   SUITES=("$@")
 fi
@@ -61,32 +61,51 @@ curl -sf http://127.0.0.1:29090/ | grep -q "RustMQ Unified Console"
 for lang in "${SUITES[@]}"; do
   case "$lang" in
     go)
-      echo "=== [Go] Running 7-protocol Official Go SDK Suite ==="
-      (cd "$ROOT_DIR/tests/compat/go" && go run .)
+      echo "=== [Go] Running 60-test Official Go SDK Suite (go test -v) ==="
+      (cd "$ROOT_DIR/tests/compat/go" && go test -v -count=1 ./...)
       ;;
     java)
-      echo "=== [Java] Running Official Java RabbitMQ + RocketMQ 4.x/5.x SDK Suite ==="
-      (cd "$ROOT_DIR/tests/compat/java" && mvn -q compile exec:java)
+      echo "=== [Java] Running 49-test Official Java JUnit 5 Suite (mvn test) ==="
+      (cd "$ROOT_DIR/tests/compat/java" && mvn -q test -Drocketmq.client.localOffsetStoreDir="$RUN_DIR/rmq-java-offsets")
       ;;
     python)
-      echo "=== [Python] Running Official Python pika + paho-mqtt v5 SDK Suite ==="
+      echo "=== [Python] Running 54-test Official Python pytest Suite (pika + paho-mqtt + stomp.py + rstream + mgmt) ==="
       PY_DIR="$ROOT_DIR/tests/compat/python"
       if [ ! -x "$PY_DIR/.venv/bin/python" ]; then
         python3 -m venv "$PY_DIR/.venv"
-        "$PY_DIR/.venv/bin/pip" install -q -r "$PY_DIR/requirements.txt"
       fi
-      "$PY_DIR/.venv/bin/python" "$PY_DIR/test_compat.py"
+      "$PY_DIR/.venv/bin/pip" install -q -r "$PY_DIR/requirements.txt"
+      (cd "$PY_DIR" && "$PY_DIR/.venv/bin/pytest" -v)
       ;;
     node)
-      echo "=== [Node.js] Running Official Node.js amqplib + mqtt.js v5 SDK Suite ==="
+      echo "=== [Node.js] Running 49-test Official Node.js Suite (node --test) ==="
       NODE_DIR="$ROOT_DIR/tests/compat/node"
-      if [ ! -d "$NODE_DIR/node_modules" ]; then
+      if [ ! -d "$NODE_DIR/node_modules" ] || [ ! -d "$NODE_DIR/node_modules/rhea" ] || [ ! -d "$NODE_DIR/node_modules/stompit" ] || [ ! -d "$NODE_DIR/node_modules/rabbitmq-stream-js-client" ]; then
         (cd "$NODE_DIR" && npm install --no-audit --no-fund --silent)
       fi
-      (cd "$NODE_DIR" && node test_compat.mjs)
+      (cd "$NODE_DIR" && npm test)
+      ;;
+    rust)
+      echo "=== [Rust] Running 41-test Official Rust SDK Suite (cargo test) ==="
+      (cd "$ROOT_DIR/tests/compat/rust" && cargo test -- --test-threads=1)
+      ;;
+    cpp)
+      echo "=== [C/C++] Running 41-test Official C/C++ SDK Suite (librabbitmq + Qpid Proton + Paho MQTT C + libcurl + STOMP) ==="
+      CPP_DIR="$ROOT_DIR/tests/compat/cpp"
+      cmake -S "$CPP_DIR" -B "$CPP_DIR/build" >/dev/null
+      cmake --build "$CPP_DIR/build" -j4 >/dev/null
+      "$CPP_DIR/build/rustmq_compat_cpp"
+      ;;
+    php)
+      echo "=== [PHP] Running 35-test Official PHP PHPUnit Suite (php-amqplib + php-mqtt + stomp-php + mgmt) ==="
+      PHP_DIR="$ROOT_DIR/tests/compat/php"
+      if [ ! -d "$PHP_DIR/vendor" ]; then
+        (cd "$PHP_DIR" && composer install --no-interaction --quiet)
+      fi
+      php "$PHP_DIR/test_compat.php"
       ;;
     *)
-      echo "Unknown suite: $lang (expected: go | java | python | node)" >&2
+      echo "Unknown suite: $lang (expected: go | java | python | node | rust | cpp | php)" >&2
       exit 2
       ;;
   esac
@@ -105,4 +124,4 @@ if [ "$STATUS" -ne 0 ]; then
   cat "$LOG_FILE" >&2
   exit 1
 fi
-echo "ALL MULTI-LANGUAGE COMPATIBILITY SUITES PASSED! (logs: $LOG_FILE)"
+echo "ALL 7-LANGUAGE (329 TEST CASES) COMPATIBILITY SUITES PASSED! (logs: $LOG_FILE)"
