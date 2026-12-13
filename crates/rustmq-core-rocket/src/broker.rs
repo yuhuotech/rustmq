@@ -109,8 +109,12 @@ struct ConsumeQueueHandle {
 #[derive(Default)]
 struct PopCheckpointInner {
     by_handle: HashMap<String, PopCheckPoint>,
+    /// Checkpoints currently transitioning (invisible-time rotation, DLQ forwarding, or revive).
+    /// They stay reserved in `by_queue` until finalized so concurrent acks never jump the
+    /// committed consumer watermark past an unacked message.
+    in_transition: HashMap<String, PopCheckPoint>,
     /// Per `(group, source_topic, queue_id)` ordered set of in-flight `(queue_offset, receipt_handle)`
-    /// so `has_older_inflight` runs in O(1) without scanning all checkpoints.
+    /// so `min_inflight_offset` runs in O(1) without scanning all checkpoints.
     by_queue: HashMap<(String, String, i32), BTreeSet<(i64, String)>>,
     /// Ordered by `(expire_at_ms, receipt_handle)` so 20 Hz revive checks are O(1) when idle
     /// and O(expired log N) when checkpoints expire.
@@ -128,6 +132,13 @@ impl PopCheckpointStore {
         if let Some(old) = inner.by_handle.remove(&ck.receipt_handle) {
             Self::remove_indices(&mut inner, &old);
         }
+        if let Some(old) = inner.in_transition.remove(&ck.receipt_handle) {
+            Self::remove_queue_index(&mut inner, &old);
+        }
+        Self::insert_active(&mut inner, ck);
+    }
+
+    fn insert_active(inner: &mut PopCheckpointInner, ck: PopCheckPoint) {
         let qkey = (ck.group.clone(), ck.source_topic.clone(), ck.queue_id);
         inner
             .by_queue
@@ -169,22 +180,44 @@ impl PopCheckpointStore {
         Ok(ck)
     }
 
-    fn min_inflight_offset(
+    /// Claims an active checkpoint for an in-flight transition (invisible rotation or DLQ forward),
+    /// removing it from `by_handle` and `by_expire` while keeping its `(queue_offset, handle)`
+    /// reserved in `by_queue` so concurrent acks cannot jump the committed watermark past it.
+    fn claim_matching(
         &self,
+        receipt_handle: &str,
         group: &str,
-        source_topic: &str,
-        queue_id: i32,
-    ) -> Option<i64> {
-        let inner = self.inner.lock();
-        let key = (group.to_string(), source_topic.to_string(), queue_id);
+        topic: &str,
+    ) -> BrokerResult<PopCheckPoint> {
+        let mut inner = self.inner.lock();
+        let Some(existing) = inner.by_handle.get(receipt_handle) else {
+            return Err(BrokerError::InvalidReceiptHandle(format!(
+                "receipt handle not found or already expired/acked: '{receipt_handle}'"
+            )));
+        };
+        if existing.group != group {
+            return Err(BrokerError::InvalidReceiptHandle(
+                "receipt handle group mismatch".into(),
+            ));
+        }
+        if existing.topic != topic && existing.source_topic != topic {
+            return Err(BrokerError::InvalidReceiptHandle(
+                "receipt handle topic mismatch".into(),
+            ));
+        }
+        let ck = inner.by_handle.remove(receipt_handle).expect("checked present");
         inner
-            .by_queue
-            .get(&key)
-            .and_then(|set| set.first())
-            .map(|&(min_off, _)| min_off)
+            .by_expire
+            .remove(&(ck.expire_at_ms, ck.receipt_handle.clone()));
+        inner
+            .in_transition
+            .insert(ck.receipt_handle.clone(), ck.clone());
+        Ok(ck)
     }
 
-    fn take_expired(&self, now_ms: u64) -> Vec<PopCheckPoint> {
+    /// Claims all due expired checkpoints for the Pop revive worker while keeping their offsets
+    /// reserved in `by_queue` until `%RETRY%` / `%DLQ%` write completes.
+    fn claim_expired(&self, now_ms: u64) -> Vec<PopCheckPoint> {
         let mut inner = self.inner.lock();
         if inner
             .by_expire
@@ -204,53 +237,124 @@ impl PopCheckpointStore {
         let mut expired = Vec::with_capacity(due_keys.len());
         for (_, handle) in due_keys {
             if let Some(ck) = inner.by_handle.remove(&handle) {
-                Self::remove_indices(&mut inner, &ck);
+                inner
+                    .by_expire
+                    .remove(&(ck.expire_at_ms, ck.receipt_handle.clone()));
+                inner
+                    .in_transition
+                    .insert(ck.receipt_handle.clone(), ck.clone());
                 expired.push(ck);
             }
         }
         expired
     }
 
-    fn remove_for_topic(&self, topic: &str) -> Vec<PopCheckPoint> {
+    /// Atomically replaces a claimed checkpoint's old receipt handle with a rotated checkpoint
+    /// without ever exposing a gap in `by_queue`. Returns `false` if a concurrent topic/group
+    /// deletion or offset reset already invalidated the claimed checkpoint.
+    fn complete_rotation(&self, old_handle: &str, new_ck: PopCheckPoint) -> bool {
         let mut inner = self.inner.lock();
-        let handles: Vec<String> = inner
+        let Some(old) = inner.in_transition.remove(old_handle) else {
+            return false;
+        };
+        Self::remove_queue_index(&mut inner, &old);
+        Self::insert_active(&mut inner, new_ck);
+        true
+    }
+
+    /// Releases a claimed checkpoint from `in_transition` and `by_queue`. Returns `true` if the
+    /// checkpoint was still claimed (not invalidated concurrently by delete/reset).
+    fn finish_claimed(&self, receipt_handle: &str) -> bool {
+        let mut inner = self.inner.lock();
+        let Some(old) = inner.in_transition.remove(receipt_handle) else {
+            return false;
+        };
+        Self::remove_queue_index(&mut inner, &old);
+        true
+    }
+
+    /// Restores a claimed checkpoint back to active state on transient error (e.g. failed KV/retry
+    /// write). Does nothing if a concurrent delete/reset already invalidated it.
+    fn restore_claimed(&self, ck: PopCheckPoint) -> bool {
+        let mut inner = self.inner.lock();
+        let Some(old) = inner.in_transition.remove(&ck.receipt_handle) else {
+            return false;
+        };
+        Self::remove_queue_index(&mut inner, &old);
+        Self::insert_active(&mut inner, ck);
+        true
+    }
+
+    fn min_inflight_offset(
+        &self,
+        group: &str,
+        source_topic: &str,
+        queue_id: i32,
+    ) -> Option<i64> {
+        let inner = self.inner.lock();
+        let key = (group.to_string(), source_topic.to_string(), queue_id);
+        inner
+            .by_queue
+            .get(&key)
+            .and_then(|set| set.first())
+            .map(|&(min_off, _)| min_off)
+    }
+
+    fn remove_matching_predicate(
+        &self,
+        pred: impl Fn(&PopCheckPoint) -> bool,
+    ) -> Vec<PopCheckPoint> {
+        let mut inner = self.inner.lock();
+        let active_handles: Vec<String> = inner
             .by_handle
             .iter()
-            .filter(|(_, ck)| ck.topic == topic || ck.source_topic == topic)
+            .filter(|(_, ck)| pred(ck))
             .map(|(h, _)| h.clone())
             .collect();
-        let mut removed = Vec::with_capacity(handles.len());
-        for h in &handles {
-            if let Some(ck) = inner.by_handle.remove(h) {
+        let transition_handles: Vec<String> = inner
+            .in_transition
+            .iter()
+            .filter(|(_, ck)| pred(ck))
+            .map(|(h, _)| h.clone())
+            .collect();
+        let mut removed = Vec::with_capacity(active_handles.len() + transition_handles.len());
+        for h in active_handles {
+            if let Some(ck) = inner.by_handle.remove(&h) {
                 Self::remove_indices(&mut inner, &ck);
+                removed.push(ck);
+            }
+        }
+        for h in transition_handles {
+            if let Some(ck) = inner.in_transition.remove(&h) {
+                Self::remove_queue_index(&mut inner, &ck);
                 removed.push(ck);
             }
         }
         removed
     }
 
+    fn remove_for_topic(&self, topic: &str) -> Vec<PopCheckPoint> {
+        self.remove_matching_predicate(|ck| ck.topic == topic || ck.source_topic == topic)
+    }
+
     fn remove_for_group(&self, group: &str) -> Vec<PopCheckPoint> {
-        let mut inner = self.inner.lock();
-        let handles: Vec<String> = inner
-            .by_handle
-            .iter()
-            .filter(|(_, ck)| ck.group == group)
-            .map(|(h, _)| h.clone())
-            .collect();
-        let mut removed = Vec::with_capacity(handles.len());
-        for h in &handles {
-            if let Some(ck) = inner.by_handle.remove(h) {
-                Self::remove_indices(&mut inner, &ck);
-                removed.push(ck);
-            }
-        }
-        removed
+        self.remove_matching_predicate(|ck| ck.group == group)
+    }
+
+    fn remove_for_group_topic(&self, group: &str, topic: &str) -> Vec<PopCheckPoint> {
+        self.remove_matching_predicate(|ck| {
+            ck.group == group && (ck.topic == topic || ck.source_topic == topic)
+        })
     }
 
     fn remove_indices(inner: &mut PopCheckpointInner, ck: &PopCheckPoint) {
         inner
             .by_expire
             .remove(&(ck.expire_at_ms, ck.receipt_handle.clone()));
+        Self::remove_queue_index(inner, ck);
+    }
+
+    fn remove_queue_index(inner: &mut PopCheckpointInner, ck: &PopCheckPoint) {
         let qkey = (ck.group.clone(), ck.source_topic.clone(), ck.queue_id);
         let remove_entry = if let Some(set) = inner.by_queue.get_mut(&qkey) {
             set.remove(&(ck.queue_offset, ck.receipt_handle.clone()));
@@ -2664,6 +2768,10 @@ impl RocketMqBroker {
             .clone();
         let _guard = group_lock.lock().await;
 
+        // Re-check %RETRY% CQ existence INSIDE `group_lock` so a FIFO revive that created the
+        // retry CQ while we waited for `group_lock` is always popped BEFORE primary queue items.
+        let has_retry_cq = self.get_existing_consume_queue(&retry_t, 0).is_some();
+
         let max_nums = req.max_msg_nums.clamp(1, 256) as usize;
         let pop_time_ms = now_millis();
         let mut items = Vec::new();
@@ -3114,7 +3222,22 @@ impl RocketMqBroker {
         }
         let orig_ck = self
             .pop_checkpoints
-            .remove_matching(receipt_handle, group, topic)?;
+            .claim_matching(receipt_handle, group, topic)?;
+
+        let old_key = format!("{KV_PREFIX_POP_CK}{receipt_handle}");
+        if (!self.topics.contains_key(&orig_ck.topic) && !is_lmq(&orig_ck.topic))
+            || !self.sub_groups.contains_key(&orig_ck.group)
+        {
+            self.pop_checkpoints.finish_claimed(receipt_handle);
+            let _ = self
+                .meta_kv
+                .delete(KvNamespace::RocketMqMeta, old_key.as_bytes());
+            self.release_fifo_lock(&orig_ck);
+            return Err(BrokerError::InvalidReceiptHandle(format!(
+                "receipt handle invalidated because topic '{}' or group '{}' was deleted",
+                orig_ck.topic, orig_ck.group
+            )));
+        }
 
         let now = now_millis();
         let bounded = new_invisible_ms.clamp(50, 43_200_000);
@@ -3123,7 +3246,6 @@ impl RocketMqBroker {
             "{now} {bounded} 0 {} {} {} {new_nonce}",
             self.broker_name, orig_ck.queue_id, orig_ck.queue_offset
         );
-        let old_key = format!("{KV_PREFIX_POP_CK}{receipt_handle}");
         let new_key = format!("{KV_PREFIX_POP_CK}{new_handle}");
 
         let mut ck = orig_ck.clone();
@@ -3135,7 +3257,7 @@ impl RocketMqBroker {
         let raw = match serde_json::to_vec(&ck) {
             Ok(v) => v,
             Err(e) => {
-                self.pop_checkpoints.insert(orig_ck);
+                self.pop_checkpoints.restore_claimed(orig_ck);
                 return Err(BrokerError::Internal(e.to_string()));
             }
         };
@@ -3146,20 +3268,30 @@ impl RocketMqBroker {
             },
             KvBatchOp::Put {
                 namespace: KvNamespace::RocketMqMeta,
-                key: new_key.into_bytes(),
+                key: new_key.clone().into_bytes(),
                 value: raw,
             },
         ]) {
-            self.pop_checkpoints.insert(orig_ck);
+            self.pop_checkpoints.restore_claimed(orig_ck);
             return Err(e.into());
         }
-        if let Some(ref mg) = ck.message_group {
-            self.pop_fifo_locks.insert(
-                (ck.group.clone(), ck.topic.clone(), mg.clone()),
-                new_handle.clone(),
-            );
+        if !self.pop_checkpoints.complete_rotation(receipt_handle, ck.clone()) {
+            // Concurrently invalidated by topic/group delete or offset reset; do not resurrect.
+            let _ = self
+                .meta_kv
+                .delete(KvNamespace::RocketMqMeta, new_key.as_bytes());
+            return Err(BrokerError::InvalidReceiptHandle(format!(
+                "receipt handle invalidated concurrently during rotation: '{receipt_handle}'"
+            )));
         }
-        self.pop_checkpoints.insert(ck);
+        if let Some(ref mg) = ck.message_group {
+            let lock_key = (ck.group.clone(), ck.topic.clone(), mg.clone());
+            if let Some(mut held) = self.pop_fifo_locks.get_mut(&lock_key)
+                && *held == receipt_handle
+            {
+                *held = new_handle.clone();
+            }
+        }
         Ok(new_handle)
     }
 
@@ -3177,15 +3309,14 @@ impl RocketMqBroker {
         }
         let ck = self
             .pop_checkpoints
-            .remove_matching(receipt_handle, group, topic)?;
+            .claim_matching(receipt_handle, group, topic)?;
 
-        // Write DLQ message BEFORE deleting the checkpoint from meta_kv so a failure cannot
-        // lose the message or deadlock its FIFO lock. Record the logical topic (`ck.topic`),
-        // not a `%RETRY%` source_topic passed by the caller.
+        // Write DLQ message BEFORE releasing the queue reservation or deleting the checkpoint
+        // from meta_kv so concurrent acks never jump committed offsets past `ck.queue_offset`.
         let orig = match self.read_message_at(ck.commit_log_offset, Some(ck.queue_offset)) {
             Ok(m) => m,
             Err(e) => {
-                self.pop_checkpoints.insert(ck);
+                self.pop_checkpoints.restore_claimed(ck);
                 return Err(e);
             }
         };
@@ -3195,12 +3326,14 @@ impl RocketMqBroker {
         {
             Ok(r) => r,
             Err(e) => {
-                self.pop_checkpoints.insert(ck);
+                self.pop_checkpoints.restore_claimed(ck);
                 return Err(e);
             }
         };
 
-        if let Err(e) = self.delete_checkpoint_and_converge_watermark(&ck) {
+        if self.pop_checkpoints.finish_claimed(receipt_handle)
+            && let Err(e) = self.delete_checkpoint_and_converge_watermark(&ck)
+        {
             warn!(error = %e, receipt_handle, "failed to delete checkpoint after DLQ write");
         }
         self.release_fifo_lock(&ck);
@@ -3479,6 +3612,7 @@ impl RocketMqBroker {
         tran_state_table_offset: i64,
         transaction_id: Option<&str>,
         msg_id: Option<&str>,
+        expected_topic: Option<&str>,
     ) -> Option<i64> {
         let tid = transaction_id.filter(|s| !s.is_empty());
         let mid = msg_id.filter(|s| !s.is_empty());
@@ -3492,17 +3626,25 @@ impl RocketMqBroker {
         }
 
         // 2. O(1) secondary index lookup by transaction_id (used by gRPC EndTransaction).
+        // Prefer an entry matching `expected_topic` when a tx_id collides across topics, while
+        // falling back to a mismatched-topic entry so callers still receive explicit NoPermission.
         if let Some(t) = tid {
+            let mut fallback = None;
             if let Some(offsets) = self.half_tx_by_tx_id.get(t) {
                 for &off in offsets.value() {
                     if let Some(entry) = self.half_txs.get(&off)
                         && Self::matches_half_tx_ids(entry.value(), tid, mid)
                     {
-                        return Some(off);
+                        if expected_topic.is_none_or(|exp| entry.real_topic == exp) {
+                            return Some(off);
+                        }
+                        if fallback.is_none() {
+                            fallback = Some(off);
+                        }
                     }
                 }
             }
-            return None;
+            return fallback;
         }
 
         // 3. msg_id-only lookup: O(1) via offset MessageId decode, then bounded scan for UNIQ_KEY.
@@ -3513,19 +3655,35 @@ impl RocketMqBroker {
             {
                 return Some(phy_off);
             }
-            return self.half_txs.iter().find_map(|e| {
-                Self::matches_half_tx_ids(e.value(), None, Some(m))
-                    .then_some(e.value().commit_log_offset)
-            });
+            let mut fallback = None;
+            for e in self.half_txs.iter() {
+                if Self::matches_half_tx_ids(e.value(), None, Some(m)) {
+                    if expected_topic.is_none_or(|exp| e.value().real_topic == exp) {
+                        return Some(e.value().commit_log_offset);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(e.value().commit_log_offset);
+                    }
+                }
+            }
+            return fallback;
         }
 
         // 4. Fallback by tran_state_table_offset when neither commit_log_offset nor IDs matched.
         if tran_state_table_offset >= 0 {
-            self.half_txs.iter().find_map(|e| {
+            let mut fallback = None;
+            for e in self.half_txs.iter() {
                 let v = e.value();
-                (v.tran_state_table_offset == tran_state_table_offset)
-                    .then_some(v.commit_log_offset)
-            })
+                if v.tran_state_table_offset == tran_state_table_offset {
+                    if expected_topic.is_none_or(|exp| v.real_topic == exp) {
+                        return Some(v.commit_log_offset);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(v.commit_log_offset);
+                    }
+                }
+            }
+            fallback
         } else {
             None
         }
@@ -3545,6 +3703,7 @@ impl RocketMqBroker {
             tran_state_table_offset,
             transaction_id,
             msg_id,
+            None,
         )?;
         self.half_txs.get(&offset).map(|e| e.real_topic.clone())
     }
@@ -3560,6 +3719,7 @@ impl RocketMqBroker {
             req.tran_state_table_offset,
             req.transaction_id.as_deref(),
             req.msg_id.as_deref(),
+            req.expected_topic.as_deref(),
         );
 
         let Some(offset) = target_offset else {
@@ -3726,6 +3886,18 @@ impl RocketMqBroker {
         )?;
         self.offsets
             .insert((group.to_string(), topic.to_string(), queue_id), offset);
+        if !emit_hook {
+            // Keep Pop cursors in sync on replicated follower updates so leader failover
+            // resumes Pop consumers from the replicated offset.
+            let pop_key = format!("{KV_PREFIX_POP_OFFSET}{group}/{topic}/{queue_id}");
+            self.meta_kv.put(
+                KvNamespace::RocketMqMeta,
+                pop_key.as_bytes(),
+                &offset.to_be_bytes(),
+            )?;
+            self.pop_offsets
+                .insert((group.to_string(), topic.to_string(), queue_id), offset);
+        }
         if emit_hook {
             self.emit_meta_replication(RocketReplicatedCommand::UpdateOffset {
                 group: group.to_string(),
@@ -3811,6 +3983,30 @@ impl RocketMqBroker {
         let Some(cfg) = self.get_topic(topic) else {
             return Err(BrokerError::TopicNotExist(topic.to_string()));
         };
+
+        // Clear any in-flight Pop checkpoints and FIFO locks for `(group, topic)` so Pop
+        // consumers can immediately resume from the reset offset without deadlocking.
+        let mut ck_deletes = Vec::new();
+        for ck in self.pop_checkpoints.remove_for_group_topic(group, topic) {
+            self.release_fifo_lock(&ck);
+            ck_deletes.push(KvBatchOp::Delete {
+                namespace: KvNamespace::RocketMqMeta,
+                key: format!("{KV_PREFIX_POP_CK}{}", ck.receipt_handle).into_bytes(),
+            });
+        }
+        let fifo_keys: Vec<(String, String, String)> = self
+            .pop_fifo_locks
+            .iter()
+            .filter(|e| e.key().0 == group && e.key().1 == topic)
+            .map(|e| e.key().clone())
+            .collect();
+        for k in fifo_keys {
+            self.pop_fifo_locks.remove(&k);
+        }
+        if !ck_deletes.is_empty() {
+            self.meta_kv.write_batch(&ck_deletes)?;
+        }
+
         let mut updated = HashMap::new();
         for qid in 0..cfg.read_queue_nums as i32 {
             let new_off = if timestamp_ms < 0 {
@@ -4238,6 +4434,14 @@ impl RocketMqBroker {
         }
         for (qid, off) in src_offsets {
             self.update_consumer_offset(dest_group, topic, qid, off)?;
+            let pop_key = format!("{KV_PREFIX_POP_OFFSET}{dest_group}/{topic}/{qid}");
+            self.meta_kv.put(
+                KvNamespace::RocketMqMeta,
+                pop_key.as_bytes(),
+                &off.to_be_bytes(),
+            )?;
+            self.pop_offsets
+                .insert((dest_group.to_string(), topic.to_string(), qid), off);
         }
         Ok(())
     }
@@ -5027,7 +5231,7 @@ impl RocketMqBroker {
             }
 
             let now = now_millis();
-            let expired_checkpoints = self.pop_checkpoints.take_expired(now);
+            let expired_checkpoints = self.pop_checkpoints.claim_expired(now);
 
             for mut ck in expired_checkpoints {
                 // Serialize against concurrent pop_message for the same (group, topic) so
@@ -5040,9 +5244,25 @@ impl RocketMqBroker {
                     .clone();
                 let _guard = group_lock.lock().await;
 
+                // Re-verify topic & group still exist under `group_lock` so deleting a topic
+                // or group never gets resurrected by an in-flight revive pass.
+                if (!self.topics.contains_key(&ck.topic) && !is_lmq(&ck.topic))
+                    || !self.sub_groups.contains_key(&ck.group)
+                {
+                    self.pop_checkpoints.finish_claimed(&ck.receipt_handle);
+                    let ck_key = format!("{KV_PREFIX_POP_CK}{}", ck.receipt_handle);
+                    let _ = self
+                        .meta_kv
+                        .delete(KvNamespace::RocketMqMeta, ck_key.as_bytes());
+                    self.release_fifo_lock(&ck);
+                    continue;
+                }
+
                 let Ok(orig) = self.read_message_at(ck.commit_log_offset, Some(ck.queue_offset))
                 else {
-                    let _ = self.delete_checkpoint_and_converge_watermark(&ck);
+                    if self.pop_checkpoints.finish_claimed(&ck.receipt_handle) {
+                        let _ = self.delete_checkpoint_and_converge_watermark(&ck);
+                    }
                     self.release_fifo_lock(&ck);
                     continue;
                 };
@@ -5052,8 +5272,8 @@ impl RocketMqBroker {
                     .map_or(crate::constants::DEFAULT_MAX_RECONSUME_TIMES, |g| g.retry_max_times);
                 let next_reconsume = ck.reconsume_times.saturating_add(1);
 
-                // Write %DLQ% or %RETRY% BEFORE deleting the checkpoint from meta_kv so a
-                // transient failure or crash cannot drop the message or unlock FIFO prematurely.
+                // Write %DLQ% or %RETRY% BEFORE releasing the queue reservation or deleting
+                // the checkpoint from meta_kv so concurrent acks never jump committed offsets.
                 let write_res = if ck.reconsume_times >= max_retries {
                     self.write_to_dlq(&ck.group, &ck.topic, orig, next_reconsume)
                         .await
@@ -5096,11 +5316,13 @@ impl RocketMqBroker {
                         "failed to revive expired pop message; retaining checkpoint for retry"
                     );
                     ck.expire_at_ms = now_millis().saturating_add(1_000);
-                    self.pop_checkpoints.insert(ck);
+                    self.pop_checkpoints.restore_claimed(ck);
                     continue;
                 }
 
-                if let Err(e) = self.delete_checkpoint_and_converge_watermark(&ck) {
+                if self.pop_checkpoints.finish_claimed(&ck.receipt_handle)
+                    && let Err(e) = self.delete_checkpoint_and_converge_watermark(&ck)
+                {
                     warn!(
                         group = %ck.group,
                         topic = %ck.topic,
@@ -5578,24 +5800,35 @@ mod tests {
         assert_eq!(store.min_inflight_offset("g1", "t1", 0), Some(5));
 
         // Nothing due before 100.
-        assert!(store.take_expired(99).is_empty());
+        assert!(store.claim_expired(99).is_empty());
 
-        // Expire h2 (offset 8, expire 100) only.
-        let exp1 = store.take_expired(100);
+        // Claim h2 (offset 8, expire 100) only: remains reserved in by_queue until finalized!
+        let exp1 = store.claim_expired(100);
         assert_eq!(exp1.len(), 1);
         assert_eq!(exp1[0].receipt_handle, "h2");
         assert_eq!(store.min_inflight_offset("g1", "t1", 0), Some(5));
 
-        // Remove h1 (offset 5) -> oldest inflight advances to 12.
-        assert!(store.remove_matching("h1", "g1", "t1").is_ok());
+        // Claim h1 (offset 5) for rotation: min_inflight_offset MUST stay 5 (no watermark jump!).
+        let claimed_h1 = store.claim_matching("h1", "g1", "t1").unwrap();
+        assert_eq!(claimed_h1.queue_offset, 5);
+        assert_eq!(store.min_inflight_offset("g1", "t1", 0), Some(5));
+        assert!(store.complete_rotation("h1", sample_ck("h1-rot", 5, 500)));
+        assert_eq!(store.min_inflight_offset("g1", "t1", 0), Some(5));
+
+        // Remove h1-rot (offset 5) -> oldest inflight advances to 8 (h2 still claimed/in-transition!).
+        assert!(store.remove_matching("h1-rot", "g1", "t1").is_ok());
+        assert_eq!(store.min_inflight_offset("g1", "t1", 0), Some(8));
+        assert!(store.finish_claimed("h2"));
         assert_eq!(store.min_inflight_offset("g1", "t1", 0), Some(12));
 
-        // Expire remaining h3.
-        let exp2 = store.take_expired(300);
+        // Expire remaining h3 and finish it.
+        let exp2 = store.claim_expired(300);
         assert_eq!(exp2.len(), 1);
         assert_eq!(exp2[0].receipt_handle, "h3");
+        assert_eq!(store.min_inflight_offset("g1", "t1", 0), Some(12));
+        assert!(store.finish_claimed("h3"));
         assert_eq!(store.min_inflight_offset("g1", "t1", 0), None);
-        assert!(store.take_expired(u64::MAX).is_empty());
+        assert!(store.claim_expired(u64::MAX).is_empty());
     }
 
     #[test]
@@ -5656,7 +5889,7 @@ mod tests {
         // Re-inserting same receipt handle replaces old indices cleanly.
         store.insert(sample_ck("h1", 2, 500));
         assert_eq!(store.min_inflight_offset("g1", "t1", 0), Some(2));
-        assert!(store.take_expired(200).is_empty());
+        assert!(store.claim_expired(200).is_empty());
 
         let mut ck_retry = sample_ck("h-retry", 3, 600);
         ck_retry.group = "g2".into();

@@ -1086,24 +1086,22 @@ async fn pop_edge_cases_fifo_rotation_revive_to_dlq_and_send_msg_back() {
         .unwrap();
     assert_eq!(p_ret.items.len(), 1);
 
-    // Wait for revive worker (50ms tick + 100ms invisible time).
-    let dlq_pull = broker
-        .pull_message(PullMessageRequest {
-            consumer_group: "cg-dlq-revive".into(),
-            topic: dlq_topic("cg-dlq-revive"),
-            queue_id: 0,
-            queue_offset: 0,
-            max_msg_nums: 4,
-            sys_flag: PULL_SYS_FLAG_SUSPEND,
-            commit_offset: -1,
-            suspend_timeout_ms: 1_500,
-            filter: SubscriptionFilter::Tag("*".into()),
-        })
-        .await
-        .unwrap();
-    // Ensure DLQ topic eventually has the revived message (poll briefly if DLQ topic did not exist yet).
-    if dlq_pull.status != PullStatus::Found {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    // Wait deterministically for revive worker (50ms tick + 100ms invisible time) to complete
+    // both checkpoints (`cg-dlq-revive` -> DLQ and `cg-del-retry` -> recreated %RETRY%).
+    let revive_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if broker.get_max_offset(&dlq_topic("cg-dlq-revive"), 0) == 1
+            && broker.get_max_offset(&retry_topic("cg-del-retry"), 0) == 1
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < revive_deadline,
+            "timed out waiting for pop revive worker (dlq={}, retry={})",
+            broker.get_max_offset(&dlq_topic("cg-dlq-revive"), 0),
+            broker.get_max_offset(&retry_topic("cg-del-retry"), 0)
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(broker.get_max_offset(&dlq_topic("cg-dlq-revive"), 0), 1);
     assert_eq!(broker.get_max_offset(&retry_topic("cg-del-retry"), 0), 1);
@@ -2188,6 +2186,196 @@ async fn long_group_retry_topic_batch_props_validation_and_atomic_batch_raft_com
     assert_eq!(follower.get_max_offset("batch-raft-t", 0), 3);
     follower.shutdown().await.unwrap();
     follower_storage.shutdown().await.unwrap();
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reset_clears_pop_fifo_locks_clone_and_replicated_offset_sync_pop_and_tx_expected_topic_disambiguates() {
+    use rustmq_core_rocket::constants::{
+        PROPERTY_TRANSACTION_PREPARED, PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX,
+    };
+
+    let dir = tempdir().unwrap();
+    let cfg = make_cfg(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    // 1. reset_consumer_offset must clear in-flight Pop checkpoints & FIFO locks so Pop is not deadlocked.
+    broker
+        .upsert_topic(TopicConfig::new("reset-fifo-t", 1, 1))
+        .unwrap();
+    let mut r1 = put_req("reset-fifo-t", Some(0), b"fifo-1");
+    r1.properties
+        .insert(PROPERTY_SHARDING_KEY.into(), "mg-reset".into());
+    broker.put_message(r1).await.unwrap();
+
+    let pop1 = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-reset-fifo".into(),
+            topic: "reset-fifo-t".into(),
+            queue_id: 0,
+            max_msg_nums: 1,
+            invisible_time_ms: 60_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pop1.items.len(), 1);
+
+    // Reset offset back to 0 while the first Pop checkpoint still holds the FIFO lock.
+    broker
+        .reset_consumer_offset("cg-reset-fifo", "reset-fifo-t", 0)
+        .unwrap();
+
+    // Popping again MUST immediately return offset 0 (not blocked by stale FIFO lock!).
+    let pop2 = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-reset-fifo".into(),
+            topic: "reset-fifo-t".into(),
+            queue_id: 0,
+            max_msg_nums: 1,
+            invisible_time_ms: 60_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        pop2.items.len(),
+        1,
+        "reset_consumer_offset must clear in-flight FIFO locks so Pop can consume from reset offset"
+    );
+    assert_eq!(pop2.items[0].message.body, Bytes::from_static(b"fifo-1"));
+
+    // 2. clone_group_offset and replicated UpdateOffset must keep pop_offsets synchronized.
+    broker
+        .upsert_topic(TopicConfig::new("clone-pop-t", 1, 1))
+        .unwrap();
+    for b in [b"m0", b"m1", b"m2"] {
+        broker
+            .put_message(put_req("clone-pop-t", Some(0), b))
+            .await
+            .unwrap();
+    }
+    broker
+        .upsert_subscription_group(SubscriptionGroupConfig::default_for_group("cg-src"))
+        .unwrap();
+    broker
+        .upsert_subscription_group(SubscriptionGroupConfig::default_for_group("cg-dst"))
+        .unwrap();
+    // Pre-populate cg-dst's pop_offset at 0 by popping m0 first, then clone cg-src offset=2 over cg-dst.
+    let pre = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-dst".into(),
+            topic: "clone-pop-t".into(),
+            queue_id: 0,
+            max_msg_nums: 1,
+            invisible_time_ms: 60_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: false,
+        })
+        .await
+        .unwrap();
+    broker
+        .ack_message("cg-dst", "clone-pop-t", &pre.items[0].receipt_handle)
+        .unwrap();
+    broker
+        .update_consumer_offset("cg-src", "clone-pop-t", 0, 2)
+        .unwrap();
+    broker
+        .clone_group_offset("cg-src", "cg-dst", "clone-pop-t", false)
+        .unwrap();
+    let cloned_pop = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-dst".into(),
+            topic: "clone-pop-t".into(),
+            queue_id: 0,
+            max_msg_nums: 1,
+            invisible_time_ms: 60_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(cloned_pop.items.len(), 1);
+    assert_eq!(
+        cloned_pop.items[0].message.body,
+        Bytes::from_static(b"m2"),
+        "clone_group_offset must advance dest group's pop_offsets to cloned offset 2"
+    );
+
+    // Replicated UpdateOffset on follower must also sync pop_offsets.
+    broker
+        .apply_replicated_command(RocketReplicatedCommand::UpdateOffset {
+            group: "cg-dst".into(),
+            topic: "clone-pop-t".into(),
+            queue_id: 0,
+            offset: 1,
+        })
+        .await
+        .unwrap();
+    let repl_pop = broker
+        .pop_message(PopMessageRequest {
+            consumer_group: "cg-dst".into(),
+            topic: "clone-pop-t".into(),
+            queue_id: 0,
+            max_msg_nums: 1,
+            invisible_time_ms: 60_000,
+            poll_time_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(repl_pop.items.len(), 1);
+    assert_eq!(
+        repl_pop.items[0].message.body,
+        Bytes::from_static(b"m1"),
+        "replicated UpdateOffset must sync pop_offsets to 1"
+    );
+
+    // 3. Shared UNIQ_KEY/transaction_id across two topics must disambiguate via expected_topic.
+    broker
+        .upsert_topic(TopicConfig::new("tx-iso-a", 1, 1))
+        .unwrap();
+    broker
+        .upsert_topic(TopicConfig::new("tx-iso-b", 1, 1))
+        .unwrap();
+    let shared_uid = "SHARED-UNIQ-TX-KEY-001";
+    for t in ["tx-iso-a", "tx-iso-b"] {
+        let mut req = put_req(t, Some(0), t.as_bytes());
+        req.sys_flag = SYS_FLAG_TRANSACTION_PREPARED_TYPE;
+        req.properties
+            .insert(PROPERTY_TRANSACTION_PREPARED.into(), "true".into());
+        req.properties.insert(
+            PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX.into(),
+            shared_uid.into(),
+        );
+        broker.put_message(req).await.unwrap();
+    }
+    broker
+        .end_transaction(EndTransactionRequest {
+            producer_group: "pg-iso".into(),
+            commit_log_offset: -1,
+            tran_state_table_offset: -1,
+            transaction_id: Some(shared_uid.into()),
+            msg_id: Some(shared_uid.into()),
+            expected_topic: Some("tx-iso-b".into()),
+            commit_or_rollback: TransactionCommitState::Commit,
+            from_transaction_check: false,
+            enforce_producer_group: false,
+        })
+        .await
+        .expect("expected_topic must disambiguate colliding transaction_id across topics");
+    assert_eq!(broker.get_max_offset("tx-iso-b", 0), 1);
+    assert_eq!(broker.get_max_offset("tx-iso-a", 0), 0);
 
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
