@@ -610,8 +610,25 @@ pub enum JwtPermAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VHostMatch {
+    /// Matches any virtual host (explicit unencoded `*` wildcard in scope).
+    Any,
+    /// Matches a single literal virtual host name (including a literal vhost named `"*"` encoded as `%2A`).
+    Literal(String),
+}
+
+impl VHostMatch {
+    pub fn matches(&self, vhost: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Literal(expected) => expected == vhost,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JwtPermissionGrant {
-    pub vhost_pattern: String,
+    pub vhost_pattern: VHostMatch,
     pub resource_regex: String,
     pub configure: bool,
     pub write: bool,
@@ -723,7 +740,7 @@ pub fn verify_hs256_jwt(token: &str, cfg: &JwtAuthConfig, now_secs: u64) -> Opti
 }
 
 pub fn jwt_has_vhost_access(jwt: &VerifiedJwt, vhost: &str) -> bool {
-    jwt.grants.iter().any(|g| vhost_matches(&g.vhost_pattern, vhost))
+    jwt.grants.iter().any(|g| g.vhost_pattern.matches(vhost))
 }
 
 pub fn jwt_has_permission(
@@ -739,13 +756,9 @@ pub fn jwt_has_permission(
             JwtPermAction::Read => g.read,
         };
         action_ok
-            && vhost_matches(&g.vhost_pattern, vhost)
+            && g.vhost_pattern.matches(vhost)
             && resource_matches(&g.resource_regex, resource)
     })
-}
-
-fn vhost_matches(pattern: &str, vhost: &str) -> bool {
-    pattern == "*" || pattern == vhost
 }
 
 fn resource_matches(pattern: &str, resource: &str) -> bool {
@@ -830,7 +843,7 @@ fn parse_rabbitmq_scopes(
 
         if rest == "*" {
             grants.push(JwtPermissionGrant {
-                vhost_pattern: "*".into(),
+                vhost_pattern: VHostMatch::Any,
                 resource_regex: ".*".into(),
                 configure: true,
                 write: true,
@@ -873,23 +886,29 @@ fn parse_rabbitmq_scopes(
     (grants, tags)
 }
 
-fn parse_scope_target(target: &str) -> Option<(String, String)> {
+fn parse_scope_target(target: &str) -> Option<(VHostMatch, String)> {
     if target.is_empty() {
         return None;
     }
     if target == "*" {
-        return Some(("*".into(), ".*".into()));
+        return Some((VHostMatch::Any, ".*".into()));
     }
     // Literal default vhost written as "//<regex>" (vhost "/" + separator "/" + regex).
     if let Some(rest) = target.strip_prefix("//") {
         let rx = normalize_scope_regex(rest)?;
-        return Some(("/".into(), rx));
+        return Some((VHostMatch::Literal("/".into()), rx));
     }
     let (vh_raw, rx_raw) = target.split_once('/')?;
     if vh_raw.is_empty() {
         return None;
     }
-    let vhost = percent_decode_simple(vh_raw);
+    // Determine wildcard BEFORE percent-decoding so "%2A" stays a literal "*" vhost,
+    // never escalating to wildcard access across all vhosts.
+    let vhost = if vh_raw == "*" {
+        VHostMatch::Any
+    } else {
+        VHostMatch::Literal(percent_decode_simple(vh_raw))
+    };
     let rx = normalize_scope_regex(rx_raw)?;
     Some((vhost, rx))
 }
@@ -1097,5 +1116,44 @@ mod tests {
             "exponentially exploding Repeat AST must be rejected cleanly by MAX_NFA_STATES"
         );
         assert!(states.len() <= super::MAX_NFA_STATES);
+    }
+
+    #[test]
+    fn percent_encoded_asterisk_vhost_does_not_escalate_to_wildcard() {
+        use super::{
+            JwtPermAction, VerifiedJwt, jwt_has_permission, jwt_has_vhost_access,
+            parse_rabbitmq_scopes,
+        };
+        let (encoded_grants, _) =
+            parse_rabbitmq_scopes(&["rabbitmq.read:%2A/orders".into()], "rabbitmq");
+        assert_eq!(encoded_grants.len(), 1);
+        let jwt = VerifiedJwt {
+            subject: "scoped".into(),
+            exp: u64::MAX,
+            issuer: None,
+            grants: encoded_grants,
+            tags: Vec::new(),
+        };
+        assert!(jwt_has_vhost_access(&jwt, "*"));
+        assert!(
+            !jwt_has_vhost_access(&jwt, "/"),
+            "%2A must match only literal vhost '*', never wildcard '/'"
+        );
+        assert!(
+            !jwt_has_permission(&jwt, "prod", "orders", JwtPermAction::Read),
+            "%2A must never escalate to wildcard access on 'prod'"
+        );
+
+        let (wild_grants, _) =
+            parse_rabbitmq_scopes(&["rabbitmq.read:*/orders".into()], "rabbitmq");
+        let wild_jwt = VerifiedJwt {
+            subject: "wild".into(),
+            exp: u64::MAX,
+            issuer: None,
+            grants: wild_grants,
+            tags: Vec::new(),
+        };
+        assert!(jwt_has_vhost_access(&wild_jwt, "/"));
+        assert!(jwt_has_permission(&wild_jwt, "prod", "orders", JwtPermAction::Read));
     }
 }

@@ -1477,11 +1477,15 @@ fn binding_to_json(b: BindingMeta) -> JsonValue {
 // Live Connections / Channels / Consumers
 // =========================================================================
 
+fn is_same_principal(auth: &AuthUser, user: &str, target_is_jwt: bool) -> bool {
+    auth.0.name == user && auth.0.jwt.is_some() == target_is_jwt
+}
+
 async fn list_connections(auth: AuthUser, State(broker): State<AppState>) -> Json<JsonValue> {
     let list: Vec<JsonValue> = broker
         .list_connections()
         .into_iter()
-        .filter(|c| auth.is_monitoring() || c.user == auth.0.name)
+        .filter(|c| auth.is_monitoring() || is_same_principal(&auth, &c.user, c.is_jwt))
         .map(|c| connection_to_json(&broker, c))
         .collect();
     Json(JsonValue::Array(list))
@@ -1493,7 +1497,7 @@ async fn get_connection(
     Path(name): Path<String>,
 ) -> Response {
     match broker.list_connections().into_iter().find(|c| c.name == name) {
-        Some(c) if auth.is_monitoring() || c.user == auth.0.name => {
+        Some(c) if auth.is_monitoring() || is_same_principal(&auth, &c.user, c.is_jwt) => {
             (StatusCode::OK, Json(connection_to_json(&broker, c))).into_response()
         }
         Some(_) => forbidden_response("Not authorised to view this connection"),
@@ -1509,7 +1513,7 @@ async fn delete_connection(
     let target = broker.list_connections().into_iter().find(|c| c.name == name);
     match target {
         None => not_found_response("Connection not found"),
-        Some(c) if auth.is_admin() || c.user == auth.0.name => {
+        Some(c) if auth.is_admin() || is_same_principal(&auth, &c.user, c.is_jwt) => {
             if broker.force_close_connection_by_name(&name) {
                 StatusCode::NO_CONTENT.into_response()
             } else {
@@ -1545,7 +1549,7 @@ async fn list_channels(auth: AuthUser, State(broker): State<AppState>) -> Json<J
     let list: Vec<JsonValue> = broker
         .list_channels()
         .into_iter()
-        .filter(|ch| auth.is_monitoring() || ch.user == auth.0.name)
+        .filter(|ch| auth.is_monitoring() || is_same_principal(&auth, &ch.user, ch.is_jwt))
         .map(|ch| {
             json!({
                 "name": ch.name,
@@ -1633,8 +1637,8 @@ async fn get_user(
     State(broker): State<AppState>,
     Path(name): Path<String>,
 ) -> Response {
-    if !auth.is_admin() && auth.0.name != name {
-        return forbidden_response("Not administrator user");
+    if let Err(resp) = require_admin(&auth) {
+        return resp;
     }
     match broker.get_user(&name) {
         Some(u) => (StatusCode::OK, Json(user_to_json(u))).into_response(),
@@ -1714,7 +1718,7 @@ async fn get_permission(
     State(broker): State<AppState>,
     Path((vhost, user)): Path<(String, String)>,
 ) -> Response {
-    if !auth.is_admin() && auth.0.name != user {
+    if !auth.is_admin() && (auth.0.jwt.is_some() || auth.0.name != user) {
         return forbidden_response("Not administrator user");
     }
     match broker.get_permission(&vhost, &user) {

@@ -17,8 +17,9 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::auth::{
-    JwtPermAction, JwtPermissionGrant, RABBIT_HASH_ALGO, VerifiedJwt, hash_password, is_jwt_token,
-    jwt_has_permission, jwt_has_vhost_access, regex_is_match, verify_hs256_jwt, verify_password,
+    JwtPermAction, JwtPermissionGrant, RABBIT_HASH_ALGO, VHostMatch, VerifiedJwt, hash_password,
+    is_jwt_token, jwt_has_permission, jwt_has_vhost_access, regex_is_match, verify_hs256_jwt,
+    verify_password,
 };
 use crate::error::{AmqpError, RmqResult, reply_code};
 use crate::persistence::{
@@ -1381,9 +1382,21 @@ impl RabbitMqBroker {
                     "jwt-user".into()
                 };
                 let tags = verified.tags.clone();
-                // Never overwrite or shadow a local user in the fallback map: per-connection
-                // and per-request UserMeta carry their own VerifiedJwt for full session isolation.
-                if !state.users.contains_key(&effective_name) {
+                // Never overwrite or shadow a local user, and never cache subject-less JWTs under
+                // attacker-chosen usernames (per-connection/request UserMeta already isolates them).
+                const MAX_JWT_GRANTS_CACHE: usize = 4096;
+                if !verified.subject.is_empty() && !state.users.contains_key(&effective_name) {
+                    state.jwt_grants.retain(|_, jwt| now_secs < jwt.exp);
+                    if !state.jwt_grants.contains_key(&effective_name)
+                        && state.jwt_grants.len() >= MAX_JWT_GRANTS_CACHE
+                        && let Some(evict_key) = state
+                            .jwt_grants
+                            .iter()
+                            .min_by_key(|(_, jwt)| jwt.exp)
+                            .map(|(k, _)| k.clone())
+                    {
+                        state.jwt_grants.remove(&evict_key);
+                    }
                     state
                         .jwt_grants
                         .insert(effective_name.clone(), verified.clone());
@@ -2335,7 +2348,7 @@ impl RabbitMqBroker {
             exp: u64::MAX,
             issuer: None,
             grants: vec![JwtPermissionGrant {
-                vhost_pattern: vhost.to_owned(),
+                vhost_pattern: VHostMatch::Literal(vhost.to_owned()),
                 resource_regex: ".*".into(),
                 configure: true,
                 write: true,
@@ -7197,11 +7210,17 @@ impl RabbitMqBroker {
         let mut dead_letters = Vec::new();
         let mut events = Vec::new();
         let mut kv_ops = Vec::new();
+        let mut expired_jwt_force_closes = Vec::new();
 
         let maintenance_gc_guard = {
             let mut state = self.state.lock();
             let now_secs = now_ms / 1000;
             state.jwt_grants.retain(|_, jwt| now_secs < jwt.exp);
+            for conn in state.connections.values() {
+                if conn.jwt.as_ref().is_some_and(|jwt| now_secs >= jwt.exp) {
+                    expired_jwt_force_closes.push(conn.force_close_tx.clone());
+                }
+            }
             dead_letters.append(&mut state.pending_dead_letters);
 
             let due_keys: Vec<(u64, u64)> = state
@@ -7276,6 +7295,9 @@ impl RabbitMqBroker {
         };
 
         flush_events(events);
+        for tx in expired_jwt_force_closes {
+            let _ = tx.send(true);
+        }
 
         // Route due delayed messages bypassing delay check and negating x-delay per RabbitMQ plugin spec.
         for d in due_delayed {
@@ -7391,6 +7413,7 @@ impl RabbitMqBroker {
                 name: c.name.clone(),
                 vhost: c.vhost.clone(),
                 user: c.user.clone(),
+                is_jwt: c.jwt.is_some(),
                 peer_host: c.peer_host.clone(),
                 peer_port: c.peer_port,
                 protocol: "AMQP 0-9-1".into(),
@@ -7414,11 +7437,11 @@ impl RabbitMqBroker {
             .channels
             .values()
             .map(|ch| {
-                let conn_name = state
+                let (conn_name, is_jwt) = state
                     .connections
                     .get(&ch.conn_id)
-                    .map(|c| c.name.clone())
-                    .unwrap_or_else(|| format!("conn-{}", ch.conn_id));
+                    .map(|c| (c.name.clone(), c.jwt.is_some()))
+                    .unwrap_or_else(|| (format!("conn-{}", ch.conn_id), false));
                 ChannelSnapshot {
                     connection_id: ch.conn_id,
                     connection_name: conn_name.clone(),
@@ -7426,6 +7449,7 @@ impl RabbitMqBroker {
                     name: format!("{conn_name} ({})", ch.channel_id),
                     vhost: ch.vhost.clone(),
                     user: ch.user.clone(),
+                    is_jwt,
                     confirm: ch.confirm_mode,
                     transactional: ch.tx_mode,
                     prefetch_count: ch.prefetch_count,

@@ -3806,3 +3806,72 @@ async fn permission_denials_downstream_delete_cascade_and_quorum_bytes_overflow(
 
     broker.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn jwt_maintenance_force_closes_expired_connection_and_bounds_subjectless_cache() {
+    let dir = tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.rabbitmq.jwt_auth.enabled = true;
+    cfg.rabbitmq.jwt_auth.hs256_secret = "jwt-test-secret-0123456789".into();
+    cfg.rabbitmq.jwt_auth.resource_server_id = "rabbitmq".into();
+    let (_storage, broker) = open_broker(&cfg);
+
+    let now_secs = now_millis() / 1000;
+    // 1. Register a connection with a short-lived JWT already at expiry boundary and verify
+    //    maintenance tick proactively signals force_close.
+    let short_tok = sign_hs256_jwt(
+        &cfg.rabbitmq.jwt_auth.hs256_secret,
+        &json!({
+            "sub": "ephemeral-jwt",
+            "exp": now_secs + 1,
+            "scope": "rabbitmq.read:*/*"
+        }),
+    );
+    let user = broker
+        .authenticate("ephemeral-jwt", &short_tok)
+        .expect("fresh jwt authenticates");
+    let conn_id = broker.register_connection_with_jwt(
+        ConnectionRegistration {
+            vhost: "/".into(),
+            user: user.name.clone(),
+            peer_host: "127.0.0.1".into(),
+            peer_port: 55001,
+            client_properties: FieldTable::new(),
+            frame_max: 131_072,
+            heartbeat: 60,
+        },
+        user.jwt.clone(),
+    );
+    let mut force_close_rx = broker
+        .subscribe_connection_close(conn_id)
+        .expect("force close channel exists");
+    assert!(!*force_close_rx.borrow());
+
+    // Wait past expiry and run maintenance tick.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    broker.run_maintenance_tick().await;
+    assert!(
+        *force_close_rx.borrow_and_update(),
+        "expired JWT connection must be proactively force-closed by maintenance tick"
+    );
+    broker.close_connection(conn_id);
+
+    // 2. Subject-less JWTs with arbitrary attacker-chosen usernames must NOT poison/grow jwt_grants.
+    let subjectless_tok = sign_hs256_jwt(
+        &cfg.rabbitmq.jwt_auth.hs256_secret,
+        &json!({
+            "exp": now_secs + 3600,
+            "scope": "rabbitmq.read:*/*"
+        }),
+    );
+    for i in 0..128 {
+        let uname = format!("anon-flood-{i}");
+        assert!(broker.authenticate(&uname, &subjectless_tok).is_some());
+    }
+    assert!(
+        broker.user_has_vhost_access("anon-flood-0", "/").is_err(),
+        "subject-less JWT authentication must not insert arbitrary caller usernames into global jwt_grants cache"
+    );
+
+    broker.shutdown().await.unwrap();
+}

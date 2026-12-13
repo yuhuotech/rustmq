@@ -693,7 +693,7 @@ fn auth_password_regex_and_jwt_edge_cases() {
         exp: u64::MAX,
         issuer: None,
         grants: vec![JwtPermissionGrant {
-            vhost_pattern: "/".into(),
+            vhost_pattern: rustmq_core_rmq::VHostMatch::Literal("/".into()),
             resource_regex: "*".into(),
             configure: false,
             write: false,

@@ -8,7 +8,7 @@ pub mod stream;
 pub mod types;
 
 pub use auth::{
-    JwtPermAction, JwtPermissionGrant, VerifiedJwt, is_jwt_token, jwt_has_permission,
+    JwtPermAction, JwtPermissionGrant, VHostMatch, VerifiedJwt, is_jwt_token, jwt_has_permission,
     jwt_has_vhost_access, sign_hs256_jwt, verify_hs256_jwt,
 };
 pub use broker::{PermissionKind, RabbitMqBroker};

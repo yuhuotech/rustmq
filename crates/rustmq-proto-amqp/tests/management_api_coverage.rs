@@ -683,7 +683,9 @@ async fn management_api_endpoints_auth_errors_and_rbac_matrix() {
     assert_eq!(http_basic(addr, "GET", "/api/users", mgmt, None).await.0, 403);
     assert_eq!(http_basic(addr, "GET", "/api/users", admin, None).await.0, 200);
     assert_eq!(http_basic(addr, "GET", "/api/users/guest", mgmt, None).await.0, 403);
-    assert_eq!(http_basic(addr, "GET", "/api/users/mgmt_only", mgmt, None).await.0, 200);
+    // Per official RabbitMQ rabbit_mgmt_wm_user.erl, GET /api/users/{name} requires administrator.
+    assert_eq!(http_basic(addr, "GET", "/api/users/mgmt_only", mgmt, None).await.0, 403);
+    assert_eq!(http_basic(addr, "GET", "/api/users/mgmt_only", admin, None).await.0, 200);
     assert_eq!(http_basic(addr, "GET", "/api/users/no_such_user", admin, None).await.0, 404);
     assert_eq!(http_basic(addr, "PUT", "/api/users/bad%00u", admin, Some("{}")).await.0, 400);
     assert_eq!(http_basic(addr, "DELETE", "/api/users/guest", mgmt, None).await.0, 403);
@@ -901,4 +903,129 @@ async fn management_tls_server_handshake_failure_and_immediate_shutdown() {
         .expect("immediate shutdown timed out")
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn jwt_principal_is_isolated_from_same_named_local_user_and_user_endpoint_requires_admin() {
+    use rustmq_common::now_millis;
+    use rustmq_core_rmq::sign_hs256_jwt;
+
+    let dir = tempdir().unwrap();
+    let mut cfg = RustMqConfig::default();
+    cfg.node.data_dir = dir.path().to_path_buf();
+    cfg.storage.segment_size = ByteSize(1024 * 1024);
+    cfg.storage.group_commit_max_batch_bytes = ByteSize(256 * 1024);
+    cfg.rocketmq.enabled = false;
+    cfg.rabbitmq.amqp_listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.rabbitmq.management_listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.observability.admin_listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.rabbitmq.jwt_auth.enabled = true;
+    cfg.rabbitmq.jwt_auth.hs256_secret = "mgmt-jwt-isolation-secret".into();
+    cfg.rabbitmq.jwt_auth.resource_server_id = "rabbitmq".into();
+    cfg.validate().unwrap();
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RabbitMqBroker::open(&cfg, storage).unwrap();
+
+    // Register a local "guest" connection + channel.
+    let local_conn_id = broker.register_connection(ConnectionRegistration {
+        vhost: "/".into(),
+        user: "guest".into(),
+        peer_host: "127.0.0.1".into(),
+        peer_port: 54321,
+        client_properties: FieldTable::new(),
+        frame_max: 131_072,
+        heartbeat: 60,
+    });
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    broker.open_channel(local_conn_id, 1, tx).unwrap();
+    let local_conn_name = broker
+        .list_connections()
+        .into_iter()
+        .find(|c| c.id == local_conn_id)
+        .unwrap()
+        .name;
+    let encoded_conn: String = local_conn_name
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let srv = tokio::spawn(start_management_server(
+        listener,
+        Arc::clone(&broker),
+        shutdown_rx,
+    ));
+
+    // Mint a non-admin JWT with sub="guest" and tag:management only.
+    let exp = (now_millis() / 1000) + 3600;
+    let spoof_jwt = sign_hs256_jwt(
+        &cfg.rabbitmq.jwt_auth.hs256_secret,
+        &json!({
+            "sub": "guest",
+            "exp": exp,
+            "scope": "rabbitmq.tag:management rabbitmq.read:*/*"
+        }),
+    );
+    let jwt_auth = Some(("guest", spoof_jwt.as_str()));
+
+    // 1. GET /api/users/guest must be 403 (requires administrator; never leak local password_hash).
+    let (st_user, body_user) = http_basic(addr, "GET", "/api/users/guest", jwt_auth, None).await;
+    assert_eq!(
+        st_user, 403,
+        "non-admin JWT sub=guest must NOT read local /api/users/guest (body={body_user})"
+    );
+
+    // 2. GET /api/permissions/%2f/guest must be 403 for JWT principal (isolated from local user).
+    let (st_perm, _) =
+        http_basic(addr, "GET", "/api/permissions/%2f/guest", jwt_auth, None).await;
+    assert_eq!(
+        st_perm, 403,
+        "non-admin JWT sub=guest must NOT read local user permissions"
+    );
+
+    // 3. Connections & channels of local "guest" must not be visible or killable by JWT "guest".
+    let (st_conns, body_conns) = http_basic(addr, "GET", "/api/connections", jwt_auth, None).await;
+    assert_eq!(st_conns, 200);
+    assert!(
+        !body_conns.contains(&local_conn_name),
+        "JWT sub=guest must NOT see local guest connection: {body_conns}"
+    );
+    let (st_get_conn, _) = http_basic(
+        addr,
+        "GET",
+        &format!("/api/connections/{encoded_conn}"),
+        jwt_auth,
+        None,
+    )
+    .await;
+    assert_eq!(st_get_conn, 403);
+    let (st_del_conn, _) = http_basic(
+        addr,
+        "DELETE",
+        &format!("/api/connections/{encoded_conn}"),
+        jwt_auth,
+        None,
+    )
+    .await;
+    assert_eq!(st_del_conn, 403, "JWT sub=guest must NOT kill local guest connection");
+
+    let (st_chs, body_chs) = http_basic(addr, "GET", "/api/channels", jwt_auth, None).await;
+    assert_eq!(st_chs, 200);
+    assert!(
+        !body_chs.contains(&local_conn_name),
+        "JWT sub=guest must NOT see local guest channel: {body_chs}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv.await;
+    broker.close_connection(local_conn_id);
+    broker.shutdown().await.unwrap();
 }
