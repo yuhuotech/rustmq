@@ -161,7 +161,7 @@ impl Default for PersistentSession {
 struct ActiveClientEntry {
     token: u64,
     owner_user: String,
-    broker_conn_id: Arc<AtomicU64>,
+    broker_conn_id: u64,
     kick_tx: watch::Sender<bool>,
 }
 
@@ -169,6 +169,7 @@ struct ActiveClientEntry {
 struct ClientSlot {
     active: Option<ActiveClientEntry>,
     persistent: Option<PersistentSession>,
+    removed: bool,
 }
 
 /// Shared broker-scoped MQTT runtime state (retained messages, persistent sessions, active clients).
@@ -176,9 +177,10 @@ struct ClientSlot {
 pub struct MqttServerState {
     /// Retained messages partitioned by `vhost` with O(1) tracked counts and byte totals.
     retained_by_vhost: DashMap<String, Arc<Mutex<VhostRetainedBucket>>>,
-    /// Keyed by `(vhost, client_id)` — single-shard atomic coordination for active connection
-    /// ownership and persistent session state (prevents cross-map races and reconnect delete races).
-    clients: DashMap<(String, String), ClientSlot>,
+    /// Keyed by `(vhost, client_id)` with per-client mutexes so active ownership, persistent
+    /// snapshots, and redb KV writes serialize atomically per client without blocking other clients
+    /// or holding DashMap shard locks across I/O.
+    clients: DashMap<(String, String), Arc<Mutex<ClientSlot>>>,
     next_session_token: AtomicU64,
 }
 
@@ -289,7 +291,22 @@ impl MqttServerState {
     /// Purges all in-memory retained messages and persistent/active client slots for a deleted vhost.
     pub fn purge_vhost(&self, vhost: &str) {
         self.retained_by_vhost.remove(vhost);
-        self.clients.retain(|(v, _), _| v != vhost);
+        let keys: Vec<(String, String)> = self
+            .clients
+            .iter()
+            .filter(|e| e.key().0 == vhost)
+            .map(|e| e.key().clone())
+            .collect();
+        for key in keys {
+            if let Some((_, slot_arc)) = self.clients.remove(&key) {
+                let mut slot = slot_arc.lock();
+                slot.removed = true;
+                slot.persistent = None;
+                if let Some(active) = slot.active.take() {
+                    let _ = active.kick_tx.send(true);
+                }
+            }
+        }
     }
 
     /// Look up a retained message for `(vhost, topic)`, evicting if expired.
@@ -433,49 +450,115 @@ impl MqttServerState {
         out
     }
 
+    fn with_client_slot<R>(
+        &self,
+        vhost: &str,
+        client_id: &str,
+        f: impl FnOnce(&mut ClientSlot) -> R,
+    ) -> R {
+        let key = (vhost.to_owned(), client_id.to_owned());
+        loop {
+            let slot_arc = self
+                .clients
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(ClientSlot::default())))
+                .value()
+                .clone();
+            let mut slot = slot_arc.lock();
+            if !slot.removed {
+                return f(&mut slot);
+            }
+        }
+    }
+
+    fn with_existing_client_slot<R>(
+        &self,
+        vhost: &str,
+        client_id: &str,
+        f: impl FnOnce(&mut ClientSlot) -> R,
+    ) -> Option<(Arc<Mutex<ClientSlot>>, R)> {
+        let key = (vhost.to_owned(), client_id.to_owned());
+        let slot_arc = self.clients.get(&key)?.value().clone();
+        let mut slot = slot_arc.lock();
+        if slot.removed {
+            return None;
+        }
+        let res = f(&mut slot);
+        drop(slot);
+        Some((slot_arc, res))
+    }
+
+    fn maybe_remove_empty_slot(
+        &self,
+        vhost: &str,
+        client_id: &str,
+        slot_arc: &Arc<Mutex<ClientSlot>>,
+    ) {
+        let key = (vhost.to_owned(), client_id.to_owned());
+        // Never block on `slot_arc` while holding a DashMap shard lock (`try_lock` avoids AB-BA
+        // deadlock; if a concurrent reconnect currently holds the slot lock, the slot is active).
+        self.clients.remove_if(&key, |_, current| {
+            if !Arc::ptr_eq(current, slot_arc) {
+                return false;
+            }
+            if let Some(mut s) = current.try_lock()
+                && s.active.is_none()
+                && s.persistent.is_none()
+            {
+                s.removed = true;
+                return true;
+            }
+            false
+        });
+    }
+
     #[allow(clippy::type_complexity)]
     fn register_active_client(
         &self,
         vhost: &str,
         client_id: &str,
         username: &str,
-    ) -> std::result::Result<(u64, watch::Receiver<bool>, Arc<AtomicU64>, Option<u64>), ()> {
-        let key = (vhost.to_owned(), client_id.to_owned());
+        broker_conn_id: u64,
+    ) -> std::result::Result<(u64, watch::Receiver<bool>, Option<u64>), ()> {
         let token = self.next_session_token.fetch_add(1, Ordering::Relaxed) + 1;
         let (kick_tx, kick_rx) = watch::channel(false);
-        let broker_conn_id = Arc::new(AtomicU64::new(0));
-        let mut slot = self.clients.entry(key).or_default();
-        if let Some(ref saved) = slot.persistent
-            && !saved.owner_user.is_empty()
-            && saved.owner_user != username
-        {
-            return Err(());
-        }
-        if let Some(ref active) = slot.active
-            && active.owner_user != username
-        {
-            return Err(());
-        }
-        let prev_conn_id = if let Some(prev) = slot.active.replace(ActiveClientEntry {
-            token,
-            owner_user: username.to_owned(),
-            broker_conn_id: Arc::clone(&broker_conn_id),
-            kick_tx,
-        }) {
-            let _ = prev.kick_tx.send(true);
-            let prev_cid = prev.broker_conn_id.load(Ordering::Acquire);
-            (prev_cid != 0).then_some(prev_cid)
-        } else {
-            None
-        };
-        Ok((token, kick_rx, broker_conn_id, prev_conn_id))
+        self.with_client_slot(vhost, client_id, |slot| {
+            if let Some(ref saved) = slot.persistent
+                && !saved.owner_user.is_empty()
+                && saved.owner_user != username
+            {
+                return Err(());
+            }
+            if let Some(ref active) = slot.active
+                && active.owner_user != username
+            {
+                return Err(());
+            }
+            let prev_conn_id = if let Some(prev) = slot.active.replace(ActiveClientEntry {
+                token,
+                owner_user: username.to_owned(),
+                broker_conn_id,
+                kick_tx,
+            }) {
+                let _ = prev.kick_tx.send(true);
+                Some(prev.broker_conn_id)
+            } else {
+                None
+            };
+            Ok((token, kick_rx, prev_conn_id))
+        })
+    }
+
+    fn is_active_owner(&self, vhost: &str, client_id: &str, token: u64) -> bool {
+        self.with_existing_client_slot(vhost, client_id, |slot| {
+            slot.active.as_ref().is_some_and(|a| a.token == token)
+        })
+        .is_some_and(|(_, owned)| owned)
     }
 
     fn load_persistent_session(&self, vhost: &str, client_id: &str) -> Option<PersistentSession> {
-        let key = (vhost.to_owned(), client_id.to_owned());
-        self.clients
-            .get(&key)
-            .and_then(|slot| slot.persistent.clone())
+        self.with_existing_client_slot(vhost, client_id, |slot| slot.persistent.clone())
+            .and_then(|(_, saved)| saved)
     }
 
     fn clear_persistent_session<F>(
@@ -488,58 +571,66 @@ impl MqttServerState {
     where
         F: FnOnce(),
     {
-        let key = (vhost.to_owned(), client_id.to_owned());
-        if let dashmap::mapref::entry::Entry::Occupied(mut occ) = self.clients.entry(key) {
-            let slot = occ.get_mut();
+        self.with_existing_client_slot(vhost, client_id, |slot| {
             if slot.active.as_ref().is_some_and(|a| a.token == token) {
                 slot.persistent = None;
                 on_clear();
                 return true;
             }
-        }
-        false
+            false
+        })
+        .is_some_and(|(_, cleared)| cleared)
     }
 
-    /// Updates in-memory persistent session state under the shard lock (returning `true` if this
-    /// connection still owns `(vhost, client_id)`). Callers perform any redb KV write AFTER this
-    /// returns so DashMap shard locks are never held across disk I/O.
-    fn update_persistent_session(
+    /// Atomically updates persistent session state and invokes `on_update` (e.g. redb KV write)
+    /// under the per-client mutex, preventing stale connections from overwriting a newer session
+    /// or resurrecting a `clean_session=true` wipe while keeping unrelated clients unblocked.
+    fn update_persistent_session<F>(
         &self,
         vhost: &str,
         client_id: &str,
         token: u64,
         saved: PersistentSession,
-    ) -> bool {
-        let key = (vhost.to_owned(), client_id.to_owned());
-        if let dashmap::mapref::entry::Entry::Occupied(mut occ) = self.clients.entry(key) {
-            let slot = occ.get_mut();
+        on_update: F,
+    ) -> bool
+    where
+        F: FnOnce(),
+    {
+        self.with_existing_client_slot(vhost, client_id, |slot| {
             if slot.active.as_ref().is_some_and(|a| a.token == token) {
                 slot.persistent = Some(saved);
+                on_update();
                 return true;
             }
-        }
-        false
+            false
+        })
+        .is_some_and(|(_, updated)| updated)
     }
 
     /// Remove our active entry only if no newer connection replaced it.
     fn unregister_active_client(&self, vhost: &str, client_id: &str, token: u64) -> bool {
-        let key = (vhost.to_owned(), client_id.to_owned());
-        if let dashmap::mapref::entry::Entry::Occupied(mut occ) = self.clients.entry(key) {
-            let slot = occ.get_mut();
-            if slot.active.as_ref().is_some_and(|a| a.token == token) {
-                slot.active = None;
-                if slot.persistent.is_none() {
-                    occ.remove();
+        let Some((slot_arc, (removed_active, empty))) =
+            self.with_existing_client_slot(vhost, client_id, |slot| {
+                if slot.active.as_ref().is_some_and(|a| a.token == token) {
+                    slot.active = None;
+                    (true, slot.persistent.is_none())
+                } else {
+                    (false, false)
                 }
-                return true;
-            }
+            })
+        else {
+            return false;
+        };
+        if empty {
+            self.maybe_remove_empty_slot(vhost, client_id, &slot_arc);
         }
-        false
+        removed_active
     }
 
-    /// Atomically finalize a disconnecting session while holding the `(vhost, client_id)` shard lock:
-    /// if no newer connection took ownership, either save `persist` or clear persistent state and run
-    /// `on_non_persistent_cleanup` BEFORE releasing ownership to any fast-reconnecting client.
+    /// Atomically finalize a disconnecting session while holding the per-client mutex:
+    /// if no newer connection took ownership, either save `persist` + run `on_persist` (KV write)
+    /// or clear persistent state + run `on_non_persistent_cleanup` BEFORE releasing ownership to
+    /// any fast-reconnecting client.
     fn finish_client_session<Fp, Fc>(
         &self,
         vhost: &str,
@@ -553,28 +644,32 @@ impl MqttServerState {
         Fp: FnOnce(),
         Fc: FnOnce(),
     {
-        let key = (vhost.to_owned(), client_id.to_owned());
-        if let dashmap::mapref::entry::Entry::Occupied(mut occ) = self.clients.entry(key) {
-            let slot = occ.get_mut();
-            if slot.active.as_ref().is_some_and(|a| a.token == token) {
-                slot.active = None;
-                match persist {
-                    Some(saved) => {
-                        slot.persistent = Some(saved);
-                        on_persist();
+        let Some((slot_arc, (finished, empty))) =
+            self.with_existing_client_slot(vhost, client_id, |slot| {
+                if slot.active.as_ref().is_some_and(|a| a.token == token) {
+                    slot.active = None;
+                    match persist {
+                        Some(saved) => {
+                            slot.persistent = Some(saved);
+                            on_persist();
+                        }
+                        None => {
+                            slot.persistent = None;
+                            on_non_persistent_cleanup();
+                        }
                     }
-                    None => {
-                        slot.persistent = None;
-                        on_non_persistent_cleanup();
-                    }
+                    (true, slot.active.is_none() && slot.persistent.is_none())
+                } else {
+                    (false, false)
                 }
-                if slot.active.is_none() && slot.persistent.is_none() {
-                    occ.remove();
-                }
-                return true;
-            }
+            })
+        else {
+            return false;
+        };
+        if empty {
+            self.maybe_remove_empty_slot(vhost, client_id, &slot_arc);
         }
-        false
+        finished
     }
 }
 
@@ -705,6 +800,19 @@ where
             let _ = send_connack(&mut stream, resp_ver, false, code, MqttProperties::default()).await;
             return Ok(());
         }
+        HandshakeOutcome::PayloadFormatInvalid { version } => {
+            if version.is_v5() {
+                let _ = send_connack(
+                    &mut stream,
+                    version,
+                    false,
+                    reason_v5::PAYLOAD_FORMAT_INVALID,
+                    MqttProperties::default(),
+                )
+                .await;
+            }
+            return Ok(());
+        }
         HandshakeOutcome::Closed => return Ok(()),
     };
 
@@ -833,10 +941,46 @@ where
         return Ok(());
     }
 
-    // 4. Register active client (rejects cross-user client_id hijack; kicks only same-user duplicates).
-    let Ok((session_token, mut kick_rx, active_conn_slot, prev_conn_id)) =
-        state.register_active_client(&vhost, &client_id, &username)
+    // 4. Register broker connection & channel BEFORE claiming the active client slot so any
+    //    concurrent takeover ALWAYS observes a real non-zero `broker_conn_id` to cancel/recover.
+    let mut client_props = FieldTable::new();
+    client_props.insert(
+        "protocol".into(),
+        FieldValue::LongString(version.label().into()),
+    );
+    client_props.insert(
+        "client_id".into(),
+        FieldValue::LongString(client_id.clone()),
+    );
+    let conn_id = broker.register_connection_with_jwt(
+        ConnectionRegistration {
+            vhost: vhost.clone(),
+            user: username.clone(),
+            peer_host: peer_addr.ip().to_string(),
+            peer_port: peer_addr.port(),
+            client_properties: client_props,
+            frame_max: 131_072,
+            heartbeat: connect.keep_alive,
+        },
+        user_jwt,
+    );
+
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    if let Err(e) = broker.open_channel(conn_id, CHANNEL_ID, event_tx) {
+        broker.close_connection(conn_id);
+        let code = if version.is_v5() {
+            reason_v5::SERVER_UNAVAILABLE
+        } else {
+            connack_v3::SERVER_UNAVAILABLE
+        };
+        let _ = send_connack(&mut stream, version, false, code, MqttProperties::default()).await;
+        return Err(RustMqError::Protocol(e.to_string()));
+    }
+
+    let Ok((session_token, mut kick_rx, prev_conn_id)) =
+        state.register_active_client(&vhost, &client_id, &username, conn_id)
     else {
+        broker.close_connection(conn_id);
         let code = if version.is_v5() {
             reason_v5::NOT_AUTHORIZED
         } else {
@@ -891,49 +1035,15 @@ where
         vhost: vhost.clone(),
         client_id: client_id.clone(),
         session_token,
-        conn_id: None,
+        conn_id: Some(conn_id),
         active: true,
     };
 
-    // Register connection & channel 1 inside RabbitMqBroker.
-    let mut client_props = FieldTable::new();
-    client_props.insert(
-        "protocol".into(),
-        FieldValue::LongString(version.label().into()),
-    );
-    client_props.insert(
-        "client_id".into(),
-        FieldValue::LongString(client_id.clone()),
-    );
-    let conn_id = broker.register_connection_with_jwt(
-        ConnectionRegistration {
-            vhost: vhost.clone(),
-            user: username.clone(),
-            peer_host: peer_addr.ip().to_string(),
-            peer_port: peer_addr.port(),
-            client_properties: client_props,
-            frame_max: 131_072,
-            heartbeat: connect.keep_alive,
-        },
-        user_jwt,
-    );
-    active_conn_slot.store(conn_id, Ordering::Release);
-    cleanup_guard.conn_id = Some(conn_id);
-
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    if let Err(e) = broker.open_channel(conn_id, CHANNEL_ID, event_tx) {
-        let code = if version.is_v5() {
-            reason_v5::SERVER_UNAVAILABLE
-        } else {
-            connack_v3::SERVER_UNAVAILABLE
-        };
-        let _ = send_connack(&mut stream, version, false, code, MqttProperties::default()).await;
-        return Err(RustMqError::Protocol(e.to_string()));
-    }
-    if version.is_v5()
-        && let Some(recv_max) = connect.properties.receive_maximum
-        && recv_max > 0
-    {
+    let client_receive_maximum = version
+        .is_v5()
+        .then(|| connect.properties.receive_maximum.filter(|&v| v > 0))
+        .flatten();
+    if let Some(recv_max) = client_receive_maximum {
         let _ = broker.set_qos(conn_id, CHANNEL_ID, 0, recv_max, false);
     }
     let mut force_close_rx = broker.subscribe_connection_close(conn_id);
@@ -1026,6 +1136,13 @@ where
         session_present = false;
     }
 
+    // Abort cleanly if a newer connection already superseded us before sending CONNACK
+    // (avoiding CONNACK, Will publication, or creating duplicate queues/consumers).
+    if *kick_rx.borrow() {
+        debug!(client_id = %client_id, "MQTT connection superseded before CONNACK");
+        return Ok(());
+    }
+
     // 6. Send CONNACK (for MQTT 5.0, explicitly advertise Receive Maximum and Shared Subscription
     // Available = 0 per MQTT 5.0 §3.2.2.3, plus AssignedClientIdentifier if generated).
     let mut connack_props = MqttProperties::default();
@@ -1045,6 +1162,23 @@ where
     let mut writer = BufWriter::with_capacity(32 * 1024, raw_writer);
     send_connack(&mut writer, version, session_present, ok_code, connack_props).await?;
 
+    // Check takeover again immediately after CONNACK before attaching queues/consumers.
+    if *kick_rx.borrow() {
+        debug!(client_id = %client_id, "MQTT connection superseded right after CONNACK");
+        if version.is_v5() {
+            let _ = write_packet_out(
+                &mut writer,
+                &MqttPacket::Disconnect(DisconnectPacket {
+                    reason_code: reason_v5::SESSION_TAKEN_OVER,
+                    properties: MqttProperties::default(),
+                }),
+                version,
+            )
+            .await;
+        }
+        return Ok(());
+    }
+
     let mut outbound_qos2: HashMap<u16, OutboundQos2State> =
         HashMap::with_capacity(restored_outbound_pubrel.len());
     for &pid in &restored_outbound_pubrel {
@@ -1060,6 +1194,9 @@ where
         conn_id,
         persist_session,
         client_max_packet_size: connect.properties.maximum_packet_size,
+        client_receive_maximum,
+        applied_broker_prefetch: client_receive_maximum,
+        channel_flow_paused: false,
         qos0_queue: qos0_queue.clone(),
         qos1_queue: qos1_queue.clone(),
         qos0_declared: false,
@@ -1075,6 +1212,9 @@ where
         broker: Arc::clone(&broker),
         state: Arc::clone(&state),
     };
+    // Account for any restored AwaitPubComp entries against MQTT 5.0 Receive Maximum BEFORE
+    // attaching consumers so queued deliveries cannot exceed the client's quota on reconnect.
+    session.refresh_receive_maximum_flow();
 
     // Per MQTT 3.1.1/5.0 §4.4: resend any unacknowledged outbound PUBREL packets strictly AFTER
     // CONNACK and BEFORE attaching consumers to pull new deliveries.
@@ -1209,10 +1349,15 @@ where
                         "closing MQTT session due to malformed packet"
                     );
                     if version.is_v5() {
+                        let reason_code = if e.to_string().contains("Payload Format Indicator=1") {
+                            reason_v5::PAYLOAD_FORMAT_INVALID
+                        } else {
+                            reason_v5::MALFORMED_PACKET
+                        };
                         let _ = write_packet_out(
                             &mut writer,
                             &MqttPacket::Disconnect(DisconnectPacket {
-                                reason_code: reason_v5::MALFORMED_PACKET,
+                                reason_code,
                                 properties: MqttProperties::default(),
                             }),
                             version,
@@ -1435,12 +1580,18 @@ where
         (None, None)
     };
 
-    let should_persist_meta = state.finish_client_session(
+    let _ = state.finish_client_session(
         &vhost,
         &client_id,
         session_token,
         persist_payload,
-        || {},
+        || {
+            if let Some(ref encoded) = encoded_meta
+                && broker.get_vhost(&vhost).is_some()
+            {
+                let _ = broker.put_mqtt_session_meta(&vhost, &client_id, encoded);
+            }
+        },
         || {
             let _ = broker.delete_mqtt_session_meta(&vhost, &client_id);
             // Connection `conn_id` is still open (channel already closed), so both local and
@@ -1470,12 +1621,6 @@ where
             }
         },
     );
-    if should_persist_meta
-        && let Some(ref encoded) = encoded_meta
-        && broker.get_vhost(&vhost).is_some()
-    {
-        let _ = broker.put_mqtt_session_meta(&vhost, &client_id, encoded);
-    }
 
     if let Some(cid) = cleanup_guard.conn_id.take() {
         broker.close_connection(cid);
@@ -1489,6 +1634,7 @@ where
 enum HandshakeOutcome {
     Connected(Box<ConnectPacket>),
     UnsupportedProtocol { name: String, level: u8 },
+    PayloadFormatInvalid { version: ProtocolVersion },
     Closed,
 }
 
@@ -1506,6 +1652,9 @@ async fn read_connect_handshake<S: AsyncRead + Unpin>(
             Ok(None) => {}
             Err(ConnectDecodeError::UnsupportedProtocol { name, level }) => {
                 return Ok(HandshakeOutcome::UnsupportedProtocol { name, level });
+            }
+            Err(ConnectDecodeError::PayloadFormatInvalid { version, .. }) => {
+                return Ok(HandshakeOutcome::PayloadFormatInvalid { version });
             }
             Err(ConnectDecodeError::Other(e)) => return Err(e),
         }
@@ -1553,6 +1702,9 @@ struct MqttSession {
     conn_id: u64,
     persist_session: bool,
     client_max_packet_size: Option<u32>,
+    client_receive_maximum: Option<u16>,
+    applied_broker_prefetch: Option<u16>,
+    channel_flow_paused: bool,
     qos0_queue: String,
     qos1_queue: String,
     qos0_declared: bool,
@@ -1570,6 +1722,65 @@ struct MqttSession {
 }
 
 impl MqttSession {
+    /// Synchronizes the underlying AMQP channel prefetch & flow gate with MQTT 5.0 §4.9
+    /// Receive Maximum accounting.
+    ///
+    /// Broker `basic_qos(prefetch)` counts deliveries still unacked on the AMQP channel; however,
+    /// QoS 2 deliveries in `AwaitPubComp` (already acked in AMQP upon `PUBREC`) and retained
+    /// QoS 1/2 deliveries (`delivery_tag = None`) also occupy the client's send quota until
+    /// `PUBCOMP` / `PUBACK`. Subtracting these non-broker in-flight items from `receive_maximum`
+    /// ensures total outbound QoS 1+2 in-flight packets never exceed `client_receive_maximum`.
+    fn refresh_receive_maximum_flow(&mut self) {
+        let Some(rm) = self.client_receive_maximum else {
+            return;
+        };
+        let non_broker_inflight = self
+            .outbound_qos1
+            .values()
+            .filter(|tag| tag.is_none())
+            .count()
+            + self
+                .outbound_qos2
+                .values()
+                .filter(|st| {
+                    matches!(
+                        st,
+                        OutboundQos2State::AwaitPubComp
+                            | OutboundQos2State::AwaitPubRec { delivery_tag: None }
+                    )
+                })
+                .count();
+        let remaining_broker_quota = usize::from(rm).saturating_sub(non_broker_inflight);
+        if remaining_broker_quota == 0 {
+            if !self.channel_flow_paused
+                && self
+                    .broker
+                    .set_channel_flow(self.conn_id, CHANNEL_ID, false)
+                    .is_ok()
+            {
+                self.channel_flow_paused = true;
+            }
+        } else {
+            let target_prefetch = remaining_broker_quota.min(usize::from(u16::MAX)) as u16;
+            if self.applied_broker_prefetch != Some(target_prefetch)
+                && self
+                    .broker
+                    .set_qos(self.conn_id, CHANNEL_ID, 0, target_prefetch, false)
+                    .is_ok()
+            {
+                self.applied_broker_prefetch = Some(target_prefetch);
+            }
+            if self.channel_flow_paused
+                && self
+                    .broker
+                    .set_channel_flow(self.conn_id, CHANNEL_ID, true)
+                    .is_ok()
+            {
+                self.channel_flow_paused = false;
+            }
+        }
+    }
+
     fn alloc_packet_id(&mut self) -> Result<u16> {
         for _ in 0..u16::MAX {
             let candidate = self.next_packet_id;
@@ -1721,10 +1932,13 @@ impl MqttSession {
                 Ok(ClientAction::Continue)
             }
             MqttPacket::PubAck(ack) => {
-                if let Some(Some(delivery_tag)) = self.outbound_qos1.remove(&ack.packet_id) {
-                    let _ = self
-                        .broker
-                        .basic_ack(self.conn_id, CHANNEL_ID, delivery_tag, false);
+                if let Some(tag_opt) = self.outbound_qos1.remove(&ack.packet_id) {
+                    self.refresh_receive_maximum_flow();
+                    if let Some(delivery_tag) = tag_opt {
+                        let _ = self
+                            .broker
+                            .basic_ack(self.conn_id, CHANNEL_ID, delivery_tag, false);
+                    }
                 }
                 Ok(ClientAction::Continue)
             }
@@ -1743,7 +1957,8 @@ impl MqttSession {
                     Some(OutboundQos2State::AwaitPubComp)
                 ) {
                     self.outbound_qos2.remove(&comp.packet_id);
-                    self.sync_persistent_session_snapshot(true);
+                    let _ = self.sync_persistent_session_snapshot(true);
+                    self.refresh_receive_maximum_flow();
                 }
                 Ok(ClientAction::Continue)
             }
@@ -2011,11 +2226,14 @@ impl MqttSession {
     ) -> Result<()> {
         if self.version.is_v5() && rec.reason_code >= 0x80 {
             // Client rejected the QoS 2 publish; terminate flow without sending PUBREL.
-            if let Some(OutboundQos2State::AwaitPubRec {
-                delivery_tag: Some(tag),
-            }) = self.outbound_qos2.remove(&rec.packet_id)
-            {
-                let _ = self.broker.basic_ack(self.conn_id, CHANNEL_ID, tag, false);
+            if let Some(removed) = self.outbound_qos2.remove(&rec.packet_id) {
+                self.refresh_receive_maximum_flow();
+                if let OutboundQos2State::AwaitPubRec {
+                    delivery_tag: Some(tag),
+                } = removed
+                {
+                    let _ = self.broker.basic_ack(self.conn_id, CHANNEL_ID, tag, false);
+                }
             }
             return Ok(());
         }
@@ -2029,20 +2247,29 @@ impl MqttSession {
             return write_packet_out(writer, &MqttPacket::PubRel(rel), self.version).await;
         };
 
-        // Per MQTT 3.1.1/5.0 §4.3.3: once PUBREC is accepted, the client already owns the message;
-        // immediately ack the broker delivery and persist the pending PUBREL packet_id so a
-        // reconnect resends PUBREL instead of redelivering a duplicate PUBLISH!
-        let transitioned = if let OutboundQos2State::AwaitPubRec { delivery_tag } = *entry {
-            *entry = OutboundQos2State::AwaitPubComp;
+        // Per MQTT 3.1.1/5.0 §4.3.3: once PUBREC is accepted, transition to AwaitPubComp and
+        // persist `outbound_pubrel` BEFORE acking the broker delivery. If a concurrent takeover
+        // superseded this connection, abort without acking so the newer session never loses the
+        // message or the pending PUBREL.
+        let pending_tag = match *entry {
+            OutboundQos2State::AwaitPubRec { delivery_tag } => {
+                *entry = OutboundQos2State::AwaitPubComp;
+                Some(delivery_tag)
+            }
+            OutboundQos2State::AwaitPubComp => None,
+        };
+        if let Some(delivery_tag) = pending_tag {
+            if !self.sync_persistent_session_snapshot(true) {
+                return Err(RustMqError::Protocol(
+                    "MQTT session superseded while persisting QoS 2 PUBREL".into(),
+                ));
+            }
+            // Adjust AMQP prefetch/flow BEFORE acking so freeing the AMQP unacked slot cannot
+            // push a new delivery while Receive Maximum quota is still held by AwaitPubComp.
+            self.refresh_receive_maximum_flow();
             if let Some(tag) = delivery_tag {
                 let _ = self.broker.basic_ack(self.conn_id, CHANNEL_ID, tag, false);
             }
-            true
-        } else {
-            false
-        };
-        if transitioned {
-            self.sync_persistent_session_snapshot(true);
         }
         write_packet_out(
             writer,
@@ -2262,9 +2489,11 @@ impl MqttSession {
         out
     }
 
-    fn sync_persistent_session_snapshot(&self, persist_to_kv: bool) {
+    fn sync_persistent_session_snapshot(&self, persist_to_kv: bool) -> bool {
         if !self.persist_session {
-            return;
+            return self
+                .state
+                .is_active_owner(&self.vhost, &self.client_id, self.session_token);
         }
         let outbound_pubrel = self.pending_outbound_pubrels();
         let encoded_meta = persist_to_kv.then(|| {
@@ -2275,7 +2504,7 @@ impl MqttSession {
                 &outbound_pubrel,
             )
         });
-        let still_owner = self.state.update_persistent_session(
+        self.state.update_persistent_session(
             &self.vhost,
             &self.client_id,
             self.session_token,
@@ -2286,16 +2515,16 @@ impl MqttSession {
                 outbound_pubrel,
                 next_packet_id: self.next_packet_id,
             },
-        );
-        // Perform redb KV write strictly AFTER releasing the DashMap shard lock.
-        if still_owner
-            && let Some(ref encoded) = encoded_meta
-            && self.broker.get_vhost(&self.vhost).is_some()
-        {
-            let _ = self
-                .broker
-                .put_mqtt_session_meta(&self.vhost, &self.client_id, encoded);
-        }
+            || {
+                if let Some(ref encoded) = encoded_meta
+                    && self.broker.get_vhost(&self.vhost).is_some()
+                {
+                    let _ = self
+                        .broker
+                        .put_mqtt_session_meta(&self.vhost, &self.client_id, encoded);
+                }
+            },
+        )
     }
 
     fn maybe_unbind_key(&self, amqp_key: &str, is_qos0: bool) -> Result<()> {
@@ -2573,6 +2802,9 @@ impl MqttSession {
             QoS::AtLeastOnce => {
                 let pid = packet_id.expect("QoS 1 has packet_id");
                 self.outbound_qos1.insert(pid, broker_delivery_tag);
+                if broker_delivery_tag.is_none() {
+                    self.refresh_receive_maximum_flow();
+                }
                 write_encoded_out(writer, &encoded).await?;
             }
             QoS::ExactlyOnce => {
@@ -2583,6 +2815,9 @@ impl MqttSession {
                         delivery_tag: broker_delivery_tag,
                     },
                 );
+                if broker_delivery_tag.is_none() {
+                    self.refresh_receive_maximum_flow();
+                }
                 write_encoded_out(writer, &encoded).await?;
             }
         }
@@ -2772,8 +3007,31 @@ mod tests {
     #[test]
     fn clean_session_cleanup_is_skipped_when_superseded_by_newer_connection() {
         let state = MqttServerState::new();
-        let (tok_a, _kick_a, _, _) = state.register_active_client("/", "c1", "alice").unwrap();
-        let (tok_b, _kick_b, _, _) = state.register_active_client("/", "c1", "alice").unwrap();
+        let (tok_a, _kick_a, prev_a) = state.register_active_client("/", "c1", "alice", 101).unwrap();
+        assert_eq!(prev_a, None);
+        let (tok_b, _kick_b, prev_b) = state.register_active_client("/", "c1", "alice", 202).unwrap();
+        assert_eq!(
+            prev_b,
+            Some(101),
+            "takeover must always observe the displaced connection's real broker_conn_id"
+        );
+        let mut stale_kv_written = false;
+        assert!(!state.update_persistent_session(
+            "/",
+            "c1",
+            tok_a,
+            PersistentSession {
+                owner_user: "alice".into(),
+                ..Default::default()
+            },
+            || stale_kv_written = true,
+        ));
+        assert!(
+            !stale_kv_written,
+            "superseded connection must never run KV persistence callback"
+        );
+
+        let mut owner_kv_written = false;
         assert!(state.update_persistent_session(
             "/",
             "c1",
@@ -2782,7 +3040,9 @@ mod tests {
                 owner_user: "alice".into(),
                 ..Default::default()
             },
+            || owner_kv_written = true,
         ));
+        assert!(owner_kv_written);
 
         let mut deleted_by_stale = false;
         let cleared_a = state.clear_persistent_session("/", "c1", tok_a, || {

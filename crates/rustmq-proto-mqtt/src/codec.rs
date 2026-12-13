@@ -911,10 +911,12 @@ pub enum MqttPacket {
 }
 
 /// Error returned specifically when decoding an initial `CONNECT` packet so the server
-/// can respond with `CONNACK` Unacceptable/Unsupported Protocol Version before closing.
+/// can respond with `CONNACK` Unacceptable/Unsupported Protocol Version or Payload Format Invalid
+/// before closing.
 #[derive(Debug)]
 pub enum ConnectDecodeError {
     UnsupportedProtocol { name: String, level: u8 },
+    PayloadFormatInvalid { version: ProtocolVersion, message: String },
     Other(RustMqError),
 }
 
@@ -1424,6 +1426,9 @@ fn decode_frame(header_byte: u8, body: Bytes, version: ProtocolVersion) -> Resul
                 ConnectDecodeError::UnsupportedProtocol { name, level } => RustMqError::Protocol(
                     format!("unsupported MQTT protocol name={name:?} level={level}"),
                 ),
+                ConnectDecodeError::PayloadFormatInvalid { message, .. } => {
+                    RustMqError::Protocol(message)
+                }
                 ConnectDecodeError::Other(err) => err,
             })?;
             Ok(MqttPacket::Connect(Box::new(connect)))
@@ -1770,10 +1775,11 @@ fn decode_connect_body(body: &[u8]) -> std::result::Result<ConnectPacket, Connec
             && will_properties.payload_format_indicator == Some(1)
             && std::str::from_utf8(&payload).is_err()
         {
-            return Err(RustMqError::Protocol(
-                "MQTT 5.0 Will Payload Format Indicator=1 requires valid UTF-8 payload".into(),
-            )
-            .into());
+            return Err(ConnectDecodeError::PayloadFormatInvalid {
+                version,
+                message: "MQTT 5.0 Will Payload Format Indicator=1 requires valid UTF-8 payload"
+                    .into(),
+            });
         }
         Some(LastWill {
             topic,

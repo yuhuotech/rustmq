@@ -3998,3 +3998,142 @@ async fn r3_mqtt_qos2_reconnect_no_dup_overlong_varint_v31_session_present_recv_
     let _ = timeout(IO_TIMEOUT, env.server_task).await;
     let _ = env.broker.shutdown().await;
 }
+
+#[tokio::test]
+async fn r3_self_review_mqtt_receive_maximum_qos2_and_payload_format_invalid() {
+    let env = TestMqttEnv::start().await;
+
+    // 1. MQTT 5.0 CONNECT Will with payload_format_indicator=1 and invalid UTF-8 must return
+    //    CONNACK(PAYLOAD_FORMAT_INVALID = 0x99).
+    let mut will_connect = connect_pkt(ProtocolVersion::V5, "bad-will-utf8", true);
+    will_connect.will = Some(LastWill {
+        topic: "will/utf8".into(),
+        payload: Bytes::from_static(&[0xFF, 0xFE]),
+        qos: QoS::AtMostOnce,
+        retain: false,
+        properties: MqttProperties {
+            payload_format_indicator: Some(1),
+            ..Default::default()
+        },
+    });
+    let (_, will_ack) = MqttTestClient::connect(env.addr, will_connect).await;
+    assert_eq!(
+        will_ack.code,
+        reason_v5::PAYLOAD_FORMAT_INVALID,
+        "v5 CONNECT Will with PFI=1 and invalid UTF-8 must return CONNACK(0x99 PAYLOAD_FORMAT_INVALID)"
+    );
+
+    // 2. MQTT 5.0 PUBLISH with payload_format_indicator=1 and invalid UTF-8 must return
+    //    DISCONNECT(PAYLOAD_FORMAT_INVALID = 0x99).
+    let (mut bad_pub_cli, bad_pub_ack) = MqttTestClient::connect(
+        env.addr,
+        connect_pkt(ProtocolVersion::V5, "bad-pub-utf8", true),
+    )
+    .await;
+    assert_eq!(bad_pub_ack.code, reason_v5::SUCCESS);
+    bad_pub_cli
+        .send(&MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtMostOnce,
+            retain: false,
+            topic: "pub/utf8".into(),
+            packet_id: None,
+            properties: MqttProperties {
+                payload_format_indicator: Some(1),
+                ..Default::default()
+            },
+            payload: Bytes::from_static(&[0xC3, 0x28]),
+        }))
+        .await;
+    assert_eq!(
+        bad_pub_cli.recv().await,
+        MqttPacket::Disconnect(DisconnectPacket {
+            reason_code: reason_v5::PAYLOAD_FORMAT_INVALID,
+            properties: MqttProperties::default(),
+        }),
+        "v5 PUBLISH with PFI=1 and invalid UTF-8 must trigger DISCONNECT(0x99 PAYLOAD_FORMAT_INVALID)"
+    );
+
+    // 3. MQTT 5.0 Receive Maximum = 1 must hold the second QoS 2 PUBLISH even AFTER PUBREC(1)
+    //    until PUBCOMP(1) completes the QoS 2 exchange (MQTT 5.0 §4.9).
+    let mut sub_conn = connect_pkt(ProtocolVersion::V5, "rm1-qos2-sub", true);
+    sub_conn.properties.receive_maximum = Some(1);
+    let (mut sub_cli, sub_ack) = MqttTestClient::connect(env.addr, sub_conn).await;
+    assert_eq!(sub_ack.code, reason_v5::SUCCESS);
+    sub_cli
+        .send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple("rm/qos2", QoS::ExactlyOnce)],
+        }))
+        .await;
+    let _ = sub_cli.recv().await; // SUBACK
+
+    let (mut pub_cli, pub_ack) = MqttTestClient::connect(
+        env.addr,
+        connect_pkt(ProtocolVersion::V5, "rm1-qos2-pub", true),
+    )
+    .await;
+    assert_eq!(pub_ack.code, reason_v5::SUCCESS);
+    for (idx, body) in [b"msg-1".as_slice(), b"msg-2".as_slice()].into_iter().enumerate() {
+        let pid = (idx as u16) + 1;
+        pub_cli
+            .send(&MqttPacket::Publish(PublishPacket {
+                dup: false,
+                qos: QoS::ExactlyOnce,
+                retain: false,
+                topic: "rm/qos2".into(),
+                packet_id: Some(pid),
+                properties: MqttProperties::default(),
+                payload: Bytes::copy_from_slice(body),
+            }))
+            .await;
+        assert!(matches!(pub_cli.recv().await, MqttPacket::PubRec(_)));
+        pub_cli
+            .send(&MqttPacket::PubRel(PubAckLike::success(pid)))
+            .await;
+        assert!(matches!(pub_cli.recv().await, MqttPacket::PubComp(_)));
+    }
+
+    // Receive 1st QoS 2 PUBLISH and reply with PUBREC(pid1) ONLY.
+    let MqttPacket::Publish(p1) = sub_cli.recv().await else {
+        panic!("expected first QoS 2 PUBLISH");
+    };
+    assert_eq!(p1.qos, QoS::ExactlyOnce);
+    assert_eq!(p1.payload.as_ref(), b"msg-1");
+    let pid1 = p1.packet_id.expect("QoS 2 packet_id");
+
+    sub_cli
+        .send(&MqttPacket::PubRec(PubAckLike::success(pid1)))
+        .await;
+    // Server sends PUBREL(pid1), and MUST NOT send msg-2 before PUBCOMP(pid1).
+    let MqttPacket::PubRel(rel1) = sub_cli.recv().await else {
+        panic!("expected PUBREL for first QoS 2 message");
+    };
+    assert_eq!(rel1.packet_id, pid1);
+    assert!(
+        timeout(Duration::from_millis(120), sub_cli.recv())
+            .await
+            .is_err(),
+        "second QoS 2 PUBLISH must NOT be sent while Receive Maximum=1 slot is still awaiting PUBCOMP"
+    );
+
+    // Completing PUBCOMP(pid1) must immediately release Receive Maximum quota and deliver msg-2.
+    sub_cli
+        .send(&MqttPacket::PubComp(PubAckLike::success(pid1)))
+        .await;
+    let MqttPacket::Publish(p2) = timeout(IO_TIMEOUT, sub_cli.recv())
+        .await
+        .expect("second QoS 2 PUBLISH must arrive after PUBCOMP frees Receive Maximum")
+    else {
+        panic!("expected second QoS 2 PUBLISH");
+    };
+    assert_eq!(p2.qos, QoS::ExactlyOnce);
+    assert_eq!(p2.payload.as_ref(), b"msg-2");
+
+    drop(sub_cli);
+    drop(pub_cli);
+    let _ = env.shutdown_tx.send(true);
+    let _ = timeout(IO_TIMEOUT, env.server_task).await;
+    let _ = env.broker.shutdown().await;
+}
