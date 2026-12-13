@@ -23,33 +23,38 @@ env:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - platform: linux-amd64
+            target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
             archive: tar.gz
             bin_ext: ''
             run_smoke: true
-          - target: aarch64-unknown-linux-gnu
+          - platform: linux-arm64
+            target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             archive: tar.gz
             bin_ext: ''
             run_smoke: true
-          - target: aarch64-apple-darwin
+          - platform: darwin-arm64
+            target: aarch64-apple-darwin
             os: macos-latest
             archive: tar.gz
             bin_ext: ''
             run_smoke: true
-          - target: x86_64-apple-darwin
+          - platform: darwin-amd64
+            target: x86_64-apple-darwin
             os: macos-latest
             archive: tar.gz
             bin_ext: ''
             run_smoke: false
-          - target: x86_64-pc-windows-msvc
+          - platform: windows-amd64
+            target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
             bin_ext: '.exe'
@@ -106,7 +111,8 @@ jobs:
           set -euo pipefail
           TAG="${{ steps.meta.outputs.tag }}"
           TARGET="${{ matrix.target }}"
-          PKG="rustmq-${TAG}-${TARGET}"
+          PLATFORM="${{ matrix.platform }}"
+          PKG="rustmq-${TAG}-${PLATFORM}"
           mkdir -p "dist/${PKG}/config"
           cp "target/${TARGET}/release/rustmq" "dist/${PKG}/rustmq"
           chmod +x "dist/${PKG}/rustmq"
@@ -122,7 +128,8 @@ jobs:
           $ErrorActionPreference = "Stop"
           $Tag = "${{ steps.meta.outputs.tag }}"
           $Target = "${{ matrix.target }}"
-          $Pkg = "rustmq-$Tag-$Target"
+          $Platform = "${{ matrix.platform }}"
+          $Pkg = "rustmq-$Tag-$Platform"
           $Stage = "dist/$Pkg"
           New-Item -ItemType Directory -Force -Path "$Stage/config" | Out-Null
           Copy-Item "target/$Target/release/rustmq.exe" "$Stage/rustmq.exe"
@@ -134,7 +141,7 @@ jobs:
       - name: Upload release asset
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
+          name: release-${{ matrix.platform }}
           path: dist/rustmq-*.${{ matrix.archive }}
           retention-days: 1
 
