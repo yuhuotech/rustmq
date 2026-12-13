@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use rustmq_common::{Result, RustMqError, now_millis};
 use rustmq_core_rmq::{
     BasicProperties, ChannelEvent, ConnectionRegistration, ConsumeOptions, DeliveredMessage,
@@ -63,10 +64,41 @@ pub struct RetainedMessage {
     pub properties: MqttProperties,
 }
 
+impl RetainedMessage {
+    fn estimated_bytes(&self) -> usize {
+        self.topic
+            .len()
+            .saturating_add(self.payload.len())
+            .saturating_add(self.properties.estimated_bytes())
+    }
+}
+
 #[derive(Debug, Clone)]
 struct StoredRetained {
     msg: RetainedMessage,
     expires_at: Option<Instant>,
+    size_bytes: usize,
+}
+
+#[derive(Default)]
+struct VhostRetainedBucket {
+    entries: HashMap<String, StoredRetained>,
+    total_bytes: usize,
+}
+
+impl VhostRetainedBucket {
+    fn evict_expired(&mut self, now: Instant) {
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|_, stored| {
+            if stored.expires_at.is_some_and(|exp| exp <= now) {
+                removed_bytes = removed_bytes.saturating_add(stored.size_bytes);
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +115,15 @@ struct PendingInboundQos2 {
     payload: Bytes,
     retain: bool,
     properties: MqttProperties,
+}
+
+impl PendingInboundQos2 {
+    fn estimated_bytes(&self) -> usize {
+        self.topic
+            .len()
+            .saturating_add(self.payload.len())
+            .saturating_add(self.properties.estimated_bytes())
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -115,8 +156,8 @@ struct ClientSlot {
 /// Shared broker-scoped MQTT runtime state (retained messages, persistent sessions, active clients).
 #[derive(Default)]
 pub struct MqttServerState {
-    /// Keyed by `(vhost, mqtt_topic)`.
-    retained: DashMap<(String, String), StoredRetained>,
+    /// Retained messages partitioned by `vhost` with O(1) tracked counts and byte totals.
+    retained_by_vhost: DashMap<String, Arc<Mutex<VhostRetainedBucket>>>,
     /// Keyed by `(vhost, client_id)` — single-shard atomic coordination for active connection
     /// ownership and persistent session state (prevents cross-map races and reconnect delete races).
     clients: DashMap<(String, String), ClientSlot>,
@@ -199,44 +240,61 @@ impl MqttServerState {
         Self::default()
     }
 
+    /// Purges all in-memory retained messages and persistent/active client slots for a deleted vhost.
+    pub fn purge_vhost(&self, vhost: &str) {
+        self.retained_by_vhost.remove(vhost);
+        self.clients.retain(|(v, _), _| v != vhost);
+    }
+
     /// Look up a retained message for `(vhost, topic)`, evicting if expired.
     pub fn get_retained(&self, vhost: &str, topic: &str) -> Option<RetainedMessage> {
-        let key = (vhost.to_owned(), topic.to_owned());
+        let bucket_arc = self.retained_by_vhost.get(vhost)?.value().clone();
         let now = Instant::now();
-        let stored = self.retained.get(&key)?.value().clone();
-        if let Some(exp) = stored.expires_at {
-            if exp <= now {
-                self.retained.remove(&key);
-                return None;
+        let mut bucket = bucket_arc.lock();
+        let expired = bucket
+            .entries
+            .get(topic)
+            .and_then(|s| s.expires_at)
+            .is_some_and(|exp| exp <= now);
+        if expired {
+            if let Some(old) = bucket.entries.remove(topic) {
+                bucket.total_bytes = bucket.total_bytes.saturating_sub(old.size_bytes);
             }
-            let mut msg = stored.msg;
+            return None;
+        }
+        let stored = bucket.entries.get(topic)?;
+        let mut msg = stored.msg.clone();
+        if let Some(exp) = stored.expires_at {
             let rem_secs = exp
                 .saturating_duration_since(now)
                 .as_millis()
                 .div_ceil(1000)
                 .max(1);
             msg.properties.message_expiry_interval = Some(rem_secs.min(u32::MAX as u128) as u32);
-            return Some(msg);
         }
-        Some(stored.msg)
+        Some(msg)
     }
 
     /// Count non-expired retained messages currently stored in `vhost`.
     pub fn retained_count(&self, vhost: &str) -> usize {
+        let Some(bucket_arc) = self.retained_by_vhost.get(vhost).map(|e| e.value().clone()) else {
+            return 0;
+        };
         let now = Instant::now();
-        self.retained
-            .iter()
-            .filter(|entry| {
-                entry.key().0 == vhost
-                    && entry.value().expires_at.is_none_or(|exp| exp > now)
-            })
-            .count()
+        let mut bucket = bucket_arc.lock();
+        bucket.evict_expired(now);
+        bucket.entries.len()
     }
 
-    fn set_retained(&self, vhost: &str, msg: RetainedMessage) {
-        let key = (vhost.to_owned(), msg.topic.clone());
+    fn set_retained(&self, vhost: &str, mut msg: RetainedMessage) {
+        msg.properties = msg.properties.sanitized_for_retain();
         if msg.payload.is_empty() || msg.properties.message_expiry_interval == Some(0) {
-            self.retained.remove(&key);
+            if let Some(bucket_arc) = self.retained_by_vhost.get(vhost).map(|e| e.value().clone()) {
+                let mut bucket = bucket_arc.lock();
+                if let Some(old) = bucket.entries.remove(&msg.topic) {
+                    bucket.total_bytes = bucket.total_bytes.saturating_sub(old.size_bytes);
+                }
+            }
             return;
         }
         let now = Instant::now();
@@ -244,56 +302,76 @@ impl MqttServerState {
             .properties
             .message_expiry_interval
             .map(|secs| now + Duration::from_secs(u64::from(secs)));
-        let existing_len = self.retained.get(&key).map(|e| e.msg.payload.len());
-        let mut count = 0usize;
-        let mut total_bytes = 0usize;
-        let mut expired_keys = Vec::new();
-        for entry in self.retained.iter() {
-            if entry.value().expires_at.is_some_and(|exp| exp <= now) {
-                expired_keys.push(entry.key().clone());
-                continue;
+        let size_bytes = msg.estimated_bytes();
+        let bucket_arc = self
+            .retained_by_vhost
+            .entry(vhost.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(VhostRetainedBucket::default())))
+            .value()
+            .clone();
+        let mut bucket = bucket_arc.lock();
+        let existing_bytes = bucket.entries.get(&msg.topic).map(|e| e.size_bytes);
+        let projected_count = if existing_bytes.is_some() {
+            bucket.entries.len()
+        } else {
+            bucket.entries.len() + 1
+        };
+        let projected_bytes = bucket
+            .total_bytes
+            .saturating_sub(existing_bytes.unwrap_or(0))
+            .saturating_add(size_bytes);
+        // Lazy per-vhost expiry sweep only when approaching quota (O(1) steady-state).
+        if projected_count > MAX_RETAINED_PER_VHOST
+            || projected_bytes > MAX_RETAINED_BYTES_PER_VHOST
+        {
+            bucket.evict_expired(now);
+            let existing_after = bucket.entries.get(&msg.topic).map(|e| e.size_bytes);
+            let new_count = if existing_after.is_some() {
+                bucket.entries.len()
+            } else {
+                bucket.entries.len() + 1
+            };
+            let new_bytes = bucket
+                .total_bytes
+                .saturating_sub(existing_after.unwrap_or(0))
+                .saturating_add(size_bytes);
+            if new_count > MAX_RETAINED_PER_VHOST || new_bytes > MAX_RETAINED_BYTES_PER_VHOST {
+                warn!(
+                    vhost = %vhost,
+                    topic = %msg.topic,
+                    new_count,
+                    new_bytes,
+                    "dropping MQTT retained message: vhost retained quota exceeded"
+                );
+                return;
             }
-            if entry.key().0 == vhost {
-                count += 1;
-                total_bytes = total_bytes.saturating_add(entry.msg.payload.len());
-            }
         }
-        for ek in expired_keys {
-            self.retained.remove(&ek);
+        let topic = msg.topic.clone();
+        if let Some(old) = bucket.entries.insert(
+            topic,
+            StoredRetained {
+                msg,
+                expires_at,
+                size_bytes,
+            },
+        ) {
+            bucket.total_bytes = bucket.total_bytes.saturating_sub(old.size_bytes);
         }
-        let new_count = if existing_len.is_some() { count } else { count + 1 };
-        let new_bytes = total_bytes
-            .saturating_sub(existing_len.unwrap_or(0))
-            .saturating_add(msg.payload.len());
-        if new_count > MAX_RETAINED_PER_VHOST || new_bytes > MAX_RETAINED_BYTES_PER_VHOST {
-            warn!(
-                vhost = %vhost,
-                topic = %msg.topic,
-                new_count,
-                new_bytes,
-                "dropping MQTT retained message: vhost retained quota exceeded"
-            );
-            return;
-        }
-        self.retained.insert(key, StoredRetained { msg, expires_at });
+        bucket.total_bytes = bucket.total_bytes.saturating_add(size_bytes);
     }
 
     fn matching_retained(&self, vhost: &str, filter: &str) -> Vec<RetainedMessage> {
+        let Some(bucket_arc) = self.retained_by_vhost.get(vhost).map(|e| e.value().clone()) else {
+            return Vec::new();
+        };
         let now = Instant::now();
+        let mut bucket = bucket_arc.lock();
+        bucket.evict_expired(now);
         let mut out = Vec::new();
-        let mut expired_keys = Vec::new();
-        for entry in self.retained.iter() {
-            let (entry_vhost, entry_topic) = entry.key();
-            if entry_vhost != vhost {
-                continue;
-            }
-            if entry.value().expires_at.is_some_and(|exp| exp <= now) {
-                expired_keys.push(entry.key().clone());
-                continue;
-            }
+        for (entry_topic, stored) in &bucket.entries {
             if mqtt_topic_matches(filter, entry_topic) {
-                let mut msg = entry.value().msg.clone();
-                if let Some(exp) = entry.value().expires_at {
+                let mut msg = stored.msg.clone();
+                if let Some(exp) = stored.expires_at {
                     let rem_secs = exp
                         .saturating_duration_since(now)
                         .as_millis()
@@ -304,9 +382,6 @@ impl MqttServerState {
                 }
                 out.push(msg);
             }
-        }
-        for ek in expired_keys {
-            self.retained.remove(&ek);
         }
         out.sort_by(|a, b| a.topic.cmp(&b.topic));
         out
@@ -490,6 +565,12 @@ pub async fn start_mqtt_server_with_state(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let local_addr = listener.local_addr()?;
+    let weak_state = Arc::downgrade(&state);
+    broker.register_vhost_deleted_hook(Arc::new(move |deleted_vhost| {
+        if let Some(st) = weak_state.upgrade() {
+            st.purge_vhost(deleted_vhost);
+        }
+    }));
     info!(addr = %local_addr, "MQTT 3.1.1 / 5.0 TCP listener started");
     let mut conns = tokio::task::JoinSet::new();
 
@@ -574,6 +655,19 @@ where
     };
 
     let version = connect.version;
+
+    // MQTT 5.0 §3.1.2.11.9: reject unsupported enhanced authentication methods explicitly.
+    if version.is_v5() && connect.properties.authentication_method.is_some() {
+        let _ = send_connack(
+            &mut stream,
+            version,
+            false,
+            reason_v5::BAD_AUTHENTICATION_METHOD,
+            MqttProperties::default(),
+        )
+        .await;
+        return Ok(());
+    }
 
     // 2. Validate Client Identifier (assign one when empty if allowed).
     let (client_id, assigned_client_id) = if connect.client_id.is_empty() {
@@ -1163,7 +1257,8 @@ where
     cleanup_guard.active = false;
     broker.close_channel(conn_id, CHANNEL_ID);
 
-    let (persist_payload, encoded_meta) = if session.persist_session {
+    let vhost_alive = broker.get_vhost(&vhost).is_some();
+    let (persist_payload, encoded_meta) = if session.persist_session && vhost_alive {
         let encoded_meta = encode_persisted_session_meta(&username, &session.subscriptions);
         (
             Some(PersistentSession {
@@ -1529,6 +1624,22 @@ impl MqttSession {
             ));
         }
 
+        // MQTT 5.0 §3.3.4: Client-to-Server PUBLISH must NOT include Subscription Identifiers.
+        if self.version.is_v5() && !pub_pkt.properties.subscription_identifiers.is_empty() {
+            let _ = write_packet_out(
+                writer,
+                &MqttPacket::Disconnect(DisconnectPacket {
+                    reason_code: reason_v5::PROTOCOL_ERROR,
+                    properties: MqttProperties::default(),
+                }),
+                self.version,
+            )
+            .await;
+            return Err(RustMqError::Protocol(
+                "MQTT 5.0 client PUBLISH must not contain Subscription Identifiers".into(),
+            ));
+        }
+
         if !is_valid_topic_name(&pub_pkt.topic) {
             return Err(RustMqError::Protocol(format!(
                 "invalid MQTT publish topic name: {:?}",
@@ -1619,10 +1730,15 @@ impl MqttSession {
                     let cur_bytes: usize = self
                         .inbound_qos2
                         .values()
-                        .map(|p| p.payload.len())
+                        .map(PendingInboundQos2::estimated_bytes)
                         .sum();
+                    let incoming_bytes = pub_pkt
+                        .topic
+                        .len()
+                        .saturating_add(pub_pkt.payload.len())
+                        .saturating_add(pub_pkt.properties.estimated_bytes());
                     if self.inbound_qos2.len() >= MAX_INBOUND_QOS2_INFLIGHT
-                        || cur_bytes.saturating_add(pub_pkt.payload.len()) > MAX_INBOUND_QOS2_BYTES
+                        || cur_bytes.saturating_add(incoming_bytes) > MAX_INBOUND_QOS2_BYTES
                     {
                         if self.version.is_v5() {
                             write_packet_out(

@@ -3438,3 +3438,286 @@ async fn mqtt_server_qos2_errors_sub_unsub_overlaps_expiry_keepalive_and_disconn
     let _ = timeout(IO_TIMEOUT, env.server_task).await;
     let _ = env.broker.shutdown().await;
 }
+
+#[tokio::test]
+async fn mqtt_v5_rejects_disallowed_packet_properties_multi_sub_id_wildcard_response_topic_invalid_utf8_and_auth_method() {
+    use rustmq_proto_mqtt::decode_packet;
+
+    // 1. SUBSCRIBE with multiple Subscription Identifiers must be rejected (MQTT 5.0 §3.8.2.1.2).
+    let multi_sub_props = MqttProperties {
+        subscription_identifiers: vec![1, 2],
+        ..Default::default()
+    };
+    let raw_multi_sub = encode_packet_to_bytes(
+        &MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: multi_sub_props,
+            filters: vec![SubscribeFilter::simple("a/b", QoS::AtMostOnce)],
+        }),
+        ProtocolVersion::V5,
+    )
+    .unwrap();
+    assert!(
+        decode_packet(&raw_multi_sub, ProtocolVersion::V5).is_err(),
+        "SUBSCRIBE with multiple subscription identifiers must be rejected"
+    );
+
+    // 2. SUBSCRIBE carrying CONNECT-only Session Expiry Interval must be rejected.
+    let illegal_sub_props = MqttProperties {
+        session_expiry_interval: Some(60),
+        ..Default::default()
+    };
+    let raw_illegal_sub = encode_packet_to_bytes(
+        &MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 2,
+            properties: illegal_sub_props,
+            filters: vec![SubscribeFilter::simple("a/b", QoS::AtMostOnce)],
+        }),
+        ProtocolVersion::V5,
+    )
+    .unwrap();
+    assert!(
+        decode_packet(&raw_illegal_sub, ProtocolVersion::V5).is_err(),
+        "SUBSCRIBE with disallowed Session Expiry Interval property must be rejected"
+    );
+
+    // 3. PUBLISH with wildcard Response Topic must be rejected (MQTT 5.0 §3.3.2.3.5).
+    let wild_resp = MqttProperties {
+        response_topic: Some("reply/+/bad".into()),
+        ..Default::default()
+    };
+    let raw_wild_resp = encode_packet_to_bytes(
+        &MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtMostOnce,
+            retain: false,
+            topic: "req/1".into(),
+            packet_id: None,
+            properties: wild_resp,
+            payload: Bytes::from_static(b"hi"),
+        }),
+        ProtocolVersion::V5,
+    )
+    .unwrap();
+    assert!(
+        decode_packet(&raw_wild_resp, ProtocolVersion::V5).is_err(),
+        "PUBLISH with wildcard Response Topic must be rejected"
+    );
+
+    // 4. PUBLISH with payload_format_indicator=1 and invalid UTF-8 payload must be rejected.
+    let utf8_props = MqttProperties {
+        payload_format_indicator: Some(1),
+        ..Default::default()
+    };
+    let raw_bad_utf8 = encode_packet_to_bytes(
+        &MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtMostOnce,
+            retain: false,
+            topic: "utf8/test".into(),
+            packet_id: None,
+            properties: utf8_props,
+            payload: Bytes::from_static(&[0xFF, 0xFE]),
+        }),
+        ProtocolVersion::V5,
+    )
+    .unwrap();
+    assert!(
+        decode_packet(&raw_bad_utf8, ProtocolVersion::V5).is_err(),
+        "PUBLISH with payload_format_indicator=1 and non-UTF-8 bytes must be rejected"
+    );
+
+    // 5. CONNECT with unsupported authentication_method must return CONNACK(BAD_AUTHENTICATION_METHOD = 0x8C).
+    let env = TestMqttEnv::start().await;
+    let mut auth_conn = connect_pkt(ProtocolVersion::V5, "auth-method-cli", true);
+    auth_conn.properties.authentication_method = Some("SCRAM-SHA-256".into());
+    let (_, ack) = MqttTestClient::connect(env.addr, auth_conn).await;
+    assert_eq!(
+        ack.code,
+        reason_v5::BAD_AUTHENTICATION_METHOD,
+        "unsupported CONNECT Authentication Method must return 0x8C BAD_AUTHENTICATION_METHOD"
+    );
+
+    // 6. CONNECT with authentication_data without authentication_method is a protocol error.
+    let mut stray_auth = connect_pkt(ProtocolVersion::V5, "stray-auth-data", true);
+    stray_auth.properties.authentication_data = Some(Bytes::from_static(b"data"));
+    let raw_stray = encode_packet_to_bytes(
+        &MqttPacket::Connect(Box::new(stray_auth)),
+        ProtocolVersion::V5,
+    )
+    .unwrap();
+    assert!(
+        decode_packet(&raw_stray, ProtocolVersion::V5).is_err(),
+        "CONNECT with authentication_data but no authentication_method must be rejected"
+    );
+
+    let _ = env.shutdown_tx.send(true);
+    let _ = timeout(IO_TIMEOUT, env.server_task).await;
+    let _ = env.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn mqtt_quotas_count_properties_and_delete_vhost_purges_retained_and_sessions() {
+    use rustmq_proto_mqtt::{MqttServerState, start_mqtt_server_with_state};
+
+    let dir = tempdir().unwrap();
+    let mut cfg = RustMqConfig::default();
+    cfg.node.data_dir = dir.path().to_path_buf();
+    cfg.storage.segment_size = ByteSize(1024 * 1024);
+    cfg.storage.group_commit_max_batch_bytes = ByteSize(256 * 1024);
+    cfg.rocketmq.enabled = false;
+    cfg.rabbitmq.amqp_listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.rabbitmq.management_listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.observability.admin_listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.validate().unwrap();
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RabbitMqBroker::open(&cfg, storage).unwrap();
+
+    broker
+        .put_vhost(rustmq_core_rmq::VHostMeta {
+            name: "vh-del".into(),
+            description: String::new(),
+            tags: vec![],
+            default_queue_type: "classic".into(),
+            tracing: false,
+        })
+        .unwrap();
+    broker
+        .set_permission(PermissionMeta {
+            user: "guest".into(),
+            vhost: "vh-del".into(),
+            configure: ".*".into(),
+            write: ".*".into(),
+            read: ".*".into(),
+        })
+        .unwrap();
+
+    let state = Arc::new(MqttServerState::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let srv = tokio::spawn(start_mqtt_server_with_state(
+        listener,
+        Arc::clone(&broker),
+        Arc::clone(&state),
+        shutdown_rx,
+    ));
+
+    // 1. Property-bloated QoS 2 inbound messages (tiny payload, ~512 KiB user_properties each)
+    //    must hit MAX_INBOUND_QOS2_BYTES (16 MiB) before 40 packets.
+    {
+        let (mut cli, ack) =
+            MqttTestClient::connect(addr, connect_pkt(ProtocolVersion::V5, "prop-quota-cli", true))
+                .await;
+        assert_eq!(ack.code, reason_v5::SUCCESS);
+        let big_val = "x".repeat(32 * 1024);
+        let mut big_props = MqttProperties::default();
+        for i in 0..16 {
+            big_props
+                .user_properties
+                .push((format!("k{i}"), big_val.clone()));
+        }
+        let mut hit_busy = false;
+        for pid in 1u16..=70 {
+            cli.send(&MqttPacket::Publish(PublishPacket {
+                dup: false,
+                qos: QoS::ExactlyOnce,
+                retain: false,
+                topic: "quota/q2".into(),
+                packet_id: Some(pid),
+                properties: big_props.clone(),
+                payload: Bytes::from_static(b"a"),
+            }))
+            .await;
+            if let MqttPacket::PubRec(rec) = cli.recv().await
+                && rec.reason_code == reason_v5::SERVER_BUSY
+            {
+                hit_busy = true;
+                break;
+            }
+        }
+        assert!(
+            hit_busy,
+            "QoS 2 inflight byte quota must account for user_properties, not just payload.len()"
+        );
+    }
+
+    // 2. Persistent session + retained message in vh-del must be purged when vh-del is deleted,
+    //    and recreated vh-del must not resurrect old session or retained message.
+    {
+        let mut c = connect_pkt(ProtocolVersion::V5, "vh-del-cli", false);
+        c.username = Some("vh-del:guest".into());
+        c.properties.session_expiry_interval = Some(3600);
+        let (mut cli, ack) = MqttTestClient::connect(addr, c).await;
+        assert_eq!(ack.code, reason_v5::SUCCESS);
+        assert!(!ack.session_present);
+
+        cli.send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple("vh/ret", QoS::AtLeastOnce)],
+        }))
+        .await;
+        assert!(matches!(cli.recv().await, MqttPacket::SubAck(_)));
+
+        cli.send(&MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtLeastOnce,
+            retain: true,
+            topic: "vh/ret".into(),
+            packet_id: Some(2),
+            properties: MqttProperties::default(),
+            payload: Bytes::from_static(b"stale-retained"),
+        }))
+        .await;
+        assert!(matches!(cli.recv().await, MqttPacket::PubAck(_)));
+        assert_eq!(state.retained_count("vh-del"), 1);
+
+        // Delete vhost while client is still connected (force-closes client and must NOT write back meta).
+        assert!(broker.delete_vhost("vh-del").unwrap());
+        // Wait briefly for force-closed connection teardown.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            state.retained_count("vh-del"),
+            0,
+            "delete_vhost must purge retained messages for deleted vhost"
+        );
+        assert!(
+            broker.get_mqtt_session_meta("vh-del", "vh-del-cli").is_none(),
+            "disconnecting connection must NOT write MQTT session meta back for deleted vhost"
+        );
+
+        // Recreate vh-del and reconnect same client_id -> must be clean (session_present=false).
+        broker
+            .put_vhost(rustmq_core_rmq::VHostMeta {
+                name: "vh-del".into(),
+                description: String::new(),
+                tags: vec![],
+                default_queue_type: "classic".into(),
+                tracing: false,
+            })
+            .unwrap();
+        broker
+            .set_permission(PermissionMeta {
+                user: "guest".into(),
+                vhost: "vh-del".into(),
+                configure: ".*".into(),
+                write: ".*".into(),
+                read: ".*".into(),
+            })
+            .unwrap();
+        let mut c2 = connect_pkt(ProtocolVersion::V5, "vh-del-cli", false);
+        c2.username = Some("vh-del:guest".into());
+        c2.properties.session_expiry_interval = Some(3600);
+        let (_cli2, ack2) = MqttTestClient::connect(addr, c2).await;
+        assert_eq!(ack2.code, reason_v5::SUCCESS);
+        assert!(
+            !ack2.session_present,
+            "recreated vhost must NOT resurrect old MQTT persistent session"
+        );
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = timeout(IO_TIMEOUT, srv).await;
+    let _ = broker.shutdown().await;
+}

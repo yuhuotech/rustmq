@@ -762,6 +762,8 @@ impl Drop for InFlightDiskGuard<'_> {
     }
 }
 
+type VhostDeletedHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Core RabbitMQ-compatible message broker engine backed by `RedbKvStore` + `SegmentLog`.
 pub struct RabbitMqBroker {
     config: RabbitMqConfig,
@@ -783,6 +785,7 @@ pub struct RabbitMqBroker {
     params_revision: AtomicU64,
     replication_hook: RwLock<Option<RmqReplicationHook>>,
     quorum_commit_hook: RwLock<Option<RmqQuorumCommitHook>>,
+    vhost_deleted_hooks: Mutex<Vec<VhostDeletedHook>>,
     shutdown_tx: watch::Sender<bool>,
     maintenance_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -1042,6 +1045,7 @@ impl RabbitMqBroker {
             params_revision: AtomicU64::new(0),
             replication_hook: RwLock::new(None),
             quorum_commit_hook: RwLock::new(None),
+            vhost_deleted_hooks: Mutex::new(Vec::new()),
             shutdown_tx,
             maintenance_handle: Mutex::new(None),
         });
@@ -1721,13 +1725,27 @@ impl RabbitMqBroker {
             .flatten()
     }
 
+    /// Registers a callback invoked whenever a virtual host is deleted (used by protocol
+    /// adapters such as MQTT to purge in-memory retained messages and persistent sessions).
+    pub fn register_vhost_deleted_hook(&self, hook: Arc<dyn Fn(&str) + Send + Sync>) {
+        self.vhost_deleted_hooks.lock().push(hook);
+    }
+
     /// Persists MQTT session metadata (owner user + subscriptions) durably in `RabbitMqMeta`.
+    /// Serialized against `delete_vhost` so a force-closed connection cannot write metadata back
+    /// after its vhost has been deleted.
     pub fn put_mqtt_session_meta(
         &self,
         vhost: &str,
         client_id: &str,
         value: &[u8],
     ) -> RmqResult<()> {
+        let state = self.state.lock();
+        if !state.vhosts.contains_key(vhost) {
+            return Err(AmqpError::invalid_path(format!(
+                "NOT_ALLOWED - vhost '{vhost}' no longer exists"
+            )));
+        }
         self.kv
             .put(
                 KvNamespace::RabbitMqMeta,
@@ -1957,6 +1975,10 @@ impl RabbitMqBroker {
         };
         for tx in force_close_txs {
             let _ = tx.send_replace(true);
+        }
+        let hooks: Vec<VhostDeletedHook> = self.vhost_deleted_hooks.lock().clone();
+        for hook in hooks {
+            hook(name);
         }
         if removed_params {
             self.params_changed_tx.send_modify(|v| *v = v.wrapping_add(1));

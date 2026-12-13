@@ -9,6 +9,10 @@ pub const MAX_VARINT: u32 = 268_435_455;
 
 /// Defensive maximum MQTT control packet remaining length (64 MiB).
 pub const MAX_PACKET_REMAINING_LEN: usize = 64 * 1024 * 1024;
+/// Maximum MQTT 5.0 User Property pairs permitted in a single control packet.
+pub const MAX_USER_PROPERTIES: usize = 256;
+/// Maximum topic filters permitted in a single `SUBSCRIBE` or `UNSUBSCRIBE` packet.
+pub const MAX_SUBSCRIPTION_FILTERS: usize = 1024;
 
 // Control packet type nibbles (high 4 bits of fixed header byte 0).
 pub const PACKET_CONNECT: u8 = 1;
@@ -55,6 +59,7 @@ pub mod reason_v5 {
     pub const SERVER_BUSY: u8 = 0x89;
     pub const BANNED: u8 = 0x8A;
     pub const SERVER_SHUTTING_DOWN: u8 = 0x8B;
+    pub const BAD_AUTHENTICATION_METHOD: u8 = 0x8C;
     pub const KEEP_ALIVE_TIMEOUT: u8 = 0x8D;
     pub const SESSION_TAKEN_OVER: u8 = 0x8E;
     pub const TOPIC_FILTER_INVALID: u8 = 0x8F;
@@ -64,6 +69,7 @@ pub mod reason_v5 {
     pub const TOPIC_ALIAS_INVALID: u8 = 0x94;
     pub const PACKET_TOO_LARGE: u8 = 0x95;
     pub const ADMINISTRATIVE_ACTION: u8 = 0x98;
+    pub const PAYLOAD_FORMAT_INVALID: u8 = 0x99;
     pub const SHARED_SUBSCRIPTIONS_NOT_SUPPORTED: u8 = 0x9E;
 }
 
@@ -198,7 +204,145 @@ pub struct MqttProperties {
     pub shared_subscription_available: Option<u8>,
 }
 
+/// Control packet context used to enforce MQTT 5.0 §2.2.2.2 per-packet property allowlists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropertyContext {
+    Connect,
+    ConnAck,
+    Will,
+    Publish,
+    PubAckLike,
+    Subscribe,
+    SubAck,
+    Unsubscribe,
+    UnsubAck,
+    Disconnect,
+}
+
+impl PropertyContext {
+    fn allows_property(self, id: u32) -> bool {
+        use prop_id::*;
+        match self {
+            Self::Connect => matches!(
+                id,
+                SESSION_EXPIRY_INTERVAL
+                    | RECEIVE_MAXIMUM
+                    | MAXIMUM_PACKET_SIZE
+                    | TOPIC_ALIAS_MAXIMUM
+                    | REQUEST_RESPONSE_INFORMATION
+                    | REQUEST_PROBLEM_INFORMATION
+                    | USER_PROPERTY
+                    | AUTHENTICATION_METHOD
+                    | AUTHENTICATION_DATA
+            ),
+            Self::ConnAck => matches!(
+                id,
+                SESSION_EXPIRY_INTERVAL
+                    | RECEIVE_MAXIMUM
+                    | MAXIMUM_QOS
+                    | RETAIN_AVAILABLE
+                    | MAXIMUM_PACKET_SIZE
+                    | ASSIGNED_CLIENT_IDENTIFIER
+                    | TOPIC_ALIAS_MAXIMUM
+                    | REASON_STRING
+                    | USER_PROPERTY
+                    | WILDCARD_SUBSCRIPTION_AVAILABLE
+                    | SUBSCRIPTION_IDENTIFIER_AVAILABLE
+                    | SHARED_SUBSCRIPTION_AVAILABLE
+                    | SERVER_KEEP_ALIVE
+                    | RESPONSE_INFORMATION
+                    | SERVER_REFERENCE
+                    | AUTHENTICATION_METHOD
+                    | AUTHENTICATION_DATA
+            ),
+            Self::Will => matches!(
+                id,
+                WILL_DELAY_INTERVAL
+                    | PAYLOAD_FORMAT_INDICATOR
+                    | MESSAGE_EXPIRY_INTERVAL
+                    | CONTENT_TYPE
+                    | RESPONSE_TOPIC
+                    | CORRELATION_DATA
+                    | USER_PROPERTY
+            ),
+            Self::Publish => matches!(
+                id,
+                PAYLOAD_FORMAT_INDICATOR
+                    | MESSAGE_EXPIRY_INTERVAL
+                    | TOPIC_ALIAS
+                    | RESPONSE_TOPIC
+                    | CORRELATION_DATA
+                    | USER_PROPERTY
+                    | SUBSCRIPTION_IDENTIFIER
+                    | CONTENT_TYPE
+            ),
+            Self::PubAckLike | Self::SubAck | Self::UnsubAck => {
+                matches!(id, REASON_STRING | USER_PROPERTY)
+            }
+            Self::Subscribe => matches!(id, SUBSCRIPTION_IDENTIFIER | USER_PROPERTY),
+            Self::Unsubscribe => matches!(id, USER_PROPERTY),
+            Self::Disconnect => matches!(
+                id,
+                SESSION_EXPIRY_INTERVAL | REASON_STRING | USER_PROPERTY | SERVER_REFERENCE
+            ),
+        }
+    }
+}
+
 impl MqttProperties {
+    /// Approximate heap byte footprint of variable-length property values (for quota accounting).
+    pub fn estimated_bytes(&self) -> usize {
+        let mut total = 0usize;
+        if let Some(ref s) = self.content_type {
+            total = total.saturating_add(s.len());
+        }
+        if let Some(ref s) = self.response_topic {
+            total = total.saturating_add(s.len());
+        }
+        if let Some(ref b) = self.correlation_data {
+            total = total.saturating_add(b.len());
+        }
+        if let Some(ref s) = self.assigned_client_identifier {
+            total = total.saturating_add(s.len());
+        }
+        if let Some(ref s) = self.authentication_method {
+            total = total.saturating_add(s.len());
+        }
+        if let Some(ref b) = self.authentication_data {
+            total = total.saturating_add(b.len());
+        }
+        if let Some(ref s) = self.response_information {
+            total = total.saturating_add(s.len());
+        }
+        if let Some(ref s) = self.server_reference {
+            total = total.saturating_add(s.len());
+        }
+        if let Some(ref s) = self.reason_string {
+            total = total.saturating_add(s.len());
+        }
+        for (k, v) in &self.user_properties {
+            total = total
+                .saturating_add(k.len())
+                .saturating_add(v.len());
+        }
+        total = total.saturating_add(self.subscription_identifiers.len() * 4);
+        total
+    }
+
+    /// Returns a copy containing only properties valid to persist and re-deliver on a retained
+    /// `PUBLISH` (strips `topic_alias`, `subscription_identifiers`, `will_delay_interval`, etc.).
+    pub fn sanitized_for_retain(&self) -> Self {
+        Self {
+            payload_format_indicator: self.payload_format_indicator,
+            message_expiry_interval: self.message_expiry_interval,
+            content_type: self.content_type.clone(),
+            response_topic: self.response_topic.clone(),
+            correlation_data: self.correlation_data.clone(),
+            user_properties: self.user_properties.clone(),
+            ..Self::default()
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.payload_format_indicator.is_none()
             && self.message_expiry_interval.is_none()
@@ -359,6 +503,16 @@ impl MqttProperties {
     }
 
     pub fn decode(cur: &mut &[u8]) -> Result<Self> {
+        Self::decode_inner(cur, None)
+    }
+
+    /// Decodes MQTT 5.0 properties enforcing the per-packet allowlist and semantic constraints
+    /// mandated by MQTT 5.0 §2.2.2.2 / §3.x.
+    pub fn decode_for(cur: &mut &[u8], ctx: PropertyContext) -> Result<Self> {
+        Self::decode_inner(cur, Some(ctx))
+    }
+
+    fn decode_inner(cur: &mut &[u8], ctx: Option<PropertyContext>) -> Result<Self> {
         let prop_len = decode_varint(cur)? as usize;
         if cur.len() < prop_len {
             return Err(RustMqError::Protocol(format!(
@@ -392,6 +546,13 @@ impl MqttProperties {
         let mut props = Self::default();
         while !slice.is_empty() {
             let id = decode_varint(&mut slice)?;
+            if let Some(context) = ctx
+                && !context.allows_property(id)
+            {
+                return Err(RustMqError::Protocol(format!(
+                    "MQTT 5.0 property 0x{id:02X} is not allowed in {context:?}"
+                )));
+            }
             match id {
                 prop_id::PAYLOAD_FORMAT_INDICATOR => {
                     let v = read_bool_flag(&mut slice, "Payload Format Indicator")?;
@@ -407,6 +568,12 @@ impl MqttProperties {
                 }
                 prop_id::RESPONSE_TOPIC => {
                     let v = decode_utf8_string(&mut slice)?;
+                    // MQTT 5.0 §3.3.2.3.5: Response Topic MUST NOT contain wildcard characters.
+                    if v.contains('+') || v.contains('#') {
+                        return Err(RustMqError::Protocol(format!(
+                            "MQTT 5.0 Response Topic must not contain wildcards: {v:?}"
+                        )));
+                    }
                     set_once(&mut props.response_topic, v, "Response Topic")?;
                 }
                 prop_id::CORRELATION_DATA => {
@@ -418,6 +585,15 @@ impl MqttProperties {
                     if sub_id == 0 {
                         return Err(RustMqError::Protocol(
                             "MQTT 5.0 subscription identifier must not be 0".into(),
+                        ));
+                    }
+                    // MQTT 5.0 §3.8.2.1.2: SUBSCRIBE MUST NOT contain multiple Subscription Identifiers.
+                    if ctx == Some(PropertyContext::Subscribe)
+                        && !props.subscription_identifiers.is_empty()
+                    {
+                        return Err(RustMqError::Protocol(
+                            "MQTT 5.0 SUBSCRIBE must not contain multiple subscription identifiers"
+                                .into(),
                         ));
                     }
                     props.subscription_identifiers.push(sub_id);
@@ -505,6 +681,11 @@ impl MqttProperties {
                     set_once(&mut props.retain_available, v, "Retain Available")?;
                 }
                 prop_id::USER_PROPERTY => {
+                    if props.user_properties.len() >= MAX_USER_PROPERTIES {
+                        return Err(RustMqError::Protocol(format!(
+                            "MQTT 5.0 user properties exceed maximum of {MAX_USER_PROPERTIES}"
+                        )));
+                    }
                     let key = decode_utf8_string(&mut slice)?;
                     let val = decode_utf8_string(&mut slice)?;
                     props.user_properties.push((key, val));
@@ -548,6 +729,12 @@ impl MqttProperties {
                     )));
                 }
             }
+        }
+        // MQTT 5.0 §3.1.2.11.10: Authentication Data without Authentication Method is a Protocol Error.
+        if props.authentication_data.is_some() && props.authentication_method.is_none() {
+            return Err(RustMqError::Protocol(
+                "MQTT 5.0 Authentication Data present without Authentication Method".into(),
+            ));
         }
         Ok(props)
     }
@@ -1235,7 +1422,7 @@ fn decode_frame(header_byte: u8, body: Bytes, version: ProtocolVersion) -> Resul
             }
             let code = read_u8(&mut cur)?;
             let properties = if version.is_v5() {
-                MqttProperties::decode(&mut cur)?
+                MqttProperties::decode_for(&mut cur, PropertyContext::ConnAck)?
             } else {
                 MqttProperties::default()
             };
@@ -1269,12 +1456,21 @@ fn decode_frame(header_byte: u8, body: Bytes, version: ProtocolVersion) -> Resul
                 None
             };
             let properties = if version.is_v5() {
-                MqttProperties::decode(&mut cur)?
+                MqttProperties::decode_for(&mut cur, PropertyContext::Publish)?
             } else {
                 MqttProperties::default()
             };
             let payload_offset = body.len() - cur.len();
             let payload = body.slice(payload_offset..);
+            if version.is_v5()
+                && properties.payload_format_indicator == Some(1)
+                && std::str::from_utf8(&payload).is_err()
+            {
+                return Err(RustMqError::Protocol(
+                    "MQTT 5.0 PUBLISH Payload Format Indicator=1 requires valid UTF-8 payload"
+                        .into(),
+                ));
+            }
             Ok(MqttPacket::Publish(PublishPacket {
                 dup,
                 qos,
@@ -1321,12 +1517,17 @@ fn decode_frame(header_byte: u8, body: Bytes, version: ProtocolVersion) -> Resul
                 ));
             }
             let properties = if version.is_v5() {
-                MqttProperties::decode(&mut cur)?
+                MqttProperties::decode_for(&mut cur, PropertyContext::Subscribe)?
             } else {
                 MqttProperties::default()
             };
             let mut filters = Vec::new();
             while !cur.is_empty() {
+                if filters.len() >= MAX_SUBSCRIPTION_FILTERS {
+                    return Err(RustMqError::Protocol(format!(
+                        "SUBSCRIBE exceeds maximum of {MAX_SUBSCRIPTION_FILTERS} topic filters"
+                    )));
+                }
                 let topic_filter = decode_utf8_string(&mut cur)?;
                 let opts = read_u8(&mut cur)?;
                 let qos = QoS::from_u8(opts & 0x03)?;
@@ -1375,7 +1576,7 @@ fn decode_frame(header_byte: u8, body: Bytes, version: ProtocolVersion) -> Resul
             let mut cur = body.as_ref();
             let packet_id = read_u16(&mut cur)?;
             let properties = if version.is_v5() {
-                MqttProperties::decode(&mut cur)?
+                MqttProperties::decode_for(&mut cur, PropertyContext::SubAck)?
             } else {
                 MqttProperties::default()
             };
@@ -1401,12 +1602,17 @@ fn decode_frame(header_byte: u8, body: Bytes, version: ProtocolVersion) -> Resul
                 ));
             }
             let properties = if version.is_v5() {
-                MqttProperties::decode(&mut cur)?
+                MqttProperties::decode_for(&mut cur, PropertyContext::Unsubscribe)?
             } else {
                 MqttProperties::default()
             };
             let mut filters = Vec::new();
             while !cur.is_empty() {
+                if filters.len() >= MAX_SUBSCRIPTION_FILTERS {
+                    return Err(RustMqError::Protocol(format!(
+                        "UNSUBSCRIBE exceeds maximum of {MAX_SUBSCRIPTION_FILTERS} topic filters"
+                    )));
+                }
                 filters.push(decode_utf8_string(&mut cur)?);
             }
             if filters.is_empty() {
@@ -1425,7 +1631,7 @@ fn decode_frame(header_byte: u8, body: Bytes, version: ProtocolVersion) -> Resul
             let mut cur = body.as_ref();
             let packet_id = read_u16(&mut cur)?;
             let (properties, reason_codes) = if version.is_v5() {
-                let props = MqttProperties::decode(&mut cur)?;
+                let props = MqttProperties::decode_for(&mut cur, PropertyContext::UnsubAck)?;
                 (props, cur.to_vec())
             } else {
                 ensure_consumed("UNSUBACK", cur)?;
@@ -1461,7 +1667,7 @@ fn decode_frame(header_byte: u8, body: Bytes, version: ProtocolVersion) -> Resul
             let properties = if cur.is_empty() {
                 MqttProperties::default()
             } else {
-                MqttProperties::decode(&mut cur)?
+                MqttProperties::decode_for(&mut cur, PropertyContext::Disconnect)?
             };
             ensure_consumed("DISCONNECT", cur)?;
             Ok(MqttPacket::Disconnect(DisconnectPacket {
@@ -1528,7 +1734,7 @@ fn decode_connect_body(body: &[u8]) -> std::result::Result<ConnectPacket, Connec
 
     let keep_alive = read_u16(&mut cur)?;
     let properties = if version.is_v5() {
-        MqttProperties::decode(&mut cur)?
+        MqttProperties::decode_for(&mut cur, PropertyContext::Connect)?
     } else {
         MqttProperties::default()
     };
@@ -1537,12 +1743,21 @@ fn decode_connect_body(body: &[u8]) -> std::result::Result<ConnectPacket, Connec
 
     let will = if will_flag {
         let will_properties = if version.is_v5() {
-            MqttProperties::decode(&mut cur)?
+            MqttProperties::decode_for(&mut cur, PropertyContext::Will)?
         } else {
             MqttProperties::default()
         };
         let topic = decode_utf8_string(&mut cur)?;
         let payload = decode_binary_data(&mut cur)?;
+        if version.is_v5()
+            && will_properties.payload_format_indicator == Some(1)
+            && std::str::from_utf8(&payload).is_err()
+        {
+            return Err(RustMqError::Protocol(
+                "MQTT 5.0 Will Payload Format Indicator=1 requires valid UTF-8 payload".into(),
+            )
+            .into());
+        }
         Some(LastWill {
             topic,
             payload,
@@ -1603,7 +1818,7 @@ fn decode_puback_like(
     let properties = if cur.is_empty() {
         MqttProperties::default()
     } else {
-        MqttProperties::decode(&mut cur)?
+        MqttProperties::decode_for(&mut cur, PropertyContext::PubAckLike)?
     };
     ensure_consumed(name, cur)?;
     Ok(PubAckLike {
