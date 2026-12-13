@@ -300,11 +300,13 @@ fn stream_command_frame_round_trips_and_wire_invariants() {
                     publishing_id: 0,
                     filter_value: None,
                     data: Bytes::from_static(b"p0"),
+                    sub_entries: Vec::new(),
                 },
                 PublishMessage {
                     publishing_id: 1,
                     filter_value: None,
                     data: Bytes::from_static(b"p1"),
+                    sub_entries: Vec::new(),
                 },
             ],
         },
@@ -316,11 +318,13 @@ fn stream_command_frame_round_trips_and_wire_invariants() {
                     publishing_id: 2,
                     filter_value: Some("us-east".into()),
                     data: Bytes::from_static(b"filtered"),
+                    sub_entries: Vec::new(),
                 },
                 PublishMessage {
                     publishing_id: 3,
                     filter_value: None,
                     data: Bytes::from_static(b"unfiltered"),
+                    sub_entries: Vec::new(),
                 },
             ],
         },
@@ -759,6 +763,7 @@ async fn live_tcp_full_stream_protocol_lifecycle() {
             publishing_id: i + 1,
             filter_value: None,
             data: Bytes::from(format!("event-payload-{i}")),
+            sub_entries: Vec::new(),
         })
         .collect();
     send_cmd(
@@ -788,6 +793,7 @@ async fn live_tcp_full_stream_protocol_lifecycle() {
                 publishing_id: 5,
                 filter_value: None,
                 data: Bytes::from_static(b"duplicate-must-not-append"),
+                sub_entries: Vec::new(),
             }],
         },
     )
@@ -920,11 +926,13 @@ async fn live_tcp_full_stream_protocol_lifecycle() {
                     publishing_id: 6,
                     filter_value: None,
                     data: Bytes::from_static(b"event-payload-5"),
+                    sub_entries: Vec::new(),
                 },
                 PublishMessage {
                     publishing_id: 7,
                     filter_value: None,
                     data: Bytes::from_static(b"event-payload-6"),
+                    sub_entries: Vec::new(),
                 },
             ],
         },
@@ -1076,6 +1084,7 @@ async fn live_tcp_full_stream_protocol_lifecycle() {
                 publishing_id: 8,
                 filter_value: None,
                 data: Bytes::from_static(b"after-delete"),
+                sub_entries: Vec::new(),
             }],
         },
     )
@@ -1331,6 +1340,7 @@ async fn live_tcp_tailing_cross_connection_and_frame_max_chunk_splitting() {
                 publishing_id: 0,
                 filter_value: None,
                 data: Bytes::from_static(b"historical-before-tail"),
+                sub_entries: Vec::new(),
             }],
         },
     )
@@ -1370,6 +1380,7 @@ async fn live_tcp_tailing_cross_connection_and_frame_max_chunk_splitting() {
             publishing_id: i,
             filter_value: None,
             data: Bytes::from(format!("live-message-{i:027}")),
+            sub_entries: Vec::new(),
         })
         .collect();
     send_cmd(
@@ -1539,11 +1550,13 @@ async fn live_tcp_publish_v2_stream_filtering() {
                     publishing_id: 1,
                     filter_value: Some("eu".into()),
                     data: Bytes::from_static(b"eu-order"),
+                    sub_entries: Vec::new(),
                 },
                 PublishMessage {
                     publishing_id: 2,
                     filter_value: Some("us".into()),
                     data: Bytes::from_static(b"us-order"),
+                    sub_entries: Vec::new(),
                 },
             ],
         },
@@ -2380,11 +2393,13 @@ async fn stream_fixes_match_unfiltered_empty_stats_open_close_super_stream_valid
                     publishing_id: 1,
                     filter_value: None,
                     data: Bytes::from_static(b"unfiltered-msg"),
+                    sub_entries: Vec::new(),
                 },
                 rustmq_proto_stream::PublishMessage {
                     publishing_id: 2,
                     filter_value: Some("eu".into()),
                     data: Bytes::from_static(b"eu-msg"),
+                    sub_entries: Vec::new(),
                 },
             ],
         },
@@ -2640,7 +2655,7 @@ fn osiris_chunk_error_paths_and_boundaries() {
         decode_osiris_chunk(&sub_batch)
             .unwrap_err()
             .to_string()
-            .contains("sub-batch")
+            .contains("sub-entry")
     );
 
     // 8. Truncated entry payload (entry claims 20 bytes, only 3 available)
@@ -2987,7 +3002,8 @@ async fn live_tcp_pre_open_access_refused_auth_lockout_and_protocol_errors() {
             }
         );
 
-        for attempt in 1..=5u32 {
+        // Preceding 2 malformed/authzid SASL failures + 3 bad-password attempts = 5 total -> lockout.
+        for attempt in 1..=3u32 {
             send_cmd(
                 &mut tcp,
                 &StreamCommand::SaslAuthenticate {
@@ -3010,7 +3026,7 @@ async fn live_tcp_pre_open_access_refused_auth_lockout_and_protocol_errors() {
             .await
             .unwrap()
             .unwrap();
-        assert!(eof.is_none(), "connection must close after 5 failed auths");
+        assert!(eof.is_none(), "connection must close after 5 total failed auths");
     }
 
     // 3. Authenticated but BEFORE Open (vhost == None): all vhost-scoped commands return AccessRefused.
@@ -3123,6 +3139,7 @@ async fn live_tcp_pre_open_access_refused_auth_lockout_and_protocol_errors() {
                     publishing_id: 1,
                     filter_value: None,
                     data: Bytes::from_static(b"x"),
+                    sub_entries: Vec::new(),
                 }],
             },
         )
@@ -3652,11 +3669,13 @@ async fn live_tcp_stream_edge_cases_arguments_errors_and_permissions() {
                     publishing_id: 1,
                     filter_value: None,
                     data: Bytes::from_static(b"msg-0"),
+                    sub_entries: Vec::new(),
                 },
                 PublishMessage {
                     publishing_id: 2,
                     filter_value: None,
                     data: Bytes::from_static(b"msg-1"),
+                    sub_entries: Vec::new(),
                 },
             ],
         },
@@ -3890,7 +3909,8 @@ async fn live_tcp_stream_edge_cases_arguments_errors_and_permissions() {
         }
     );
 
-    // Delete stream externally, then publish on both named (#1) and unnamed (#2) publishers -> PublishError.
+    // Delete stream externally: paused subscription emits MetadataUpdate(StreamNotAvailable),
+    // and publishing on both named (#1) and unnamed (#2) publishers returns PublishError.
     broker
         .delete_queue(None, None, "/", "args.s", false, false, true)
         .unwrap();
@@ -3903,12 +3923,21 @@ async fn live_tcp_stream_edge_cases_arguments_errors_and_permissions() {
                 publishing_id: 3,
                 filter_value: None,
                 data: Bytes::from_static(b"gone-named"),
+                sub_entries: Vec::new(),
             }],
         },
     )
     .await;
+    let first_reply = recv_cmd(&mut tcp).await;
+    let pub_err_1 = match first_reply {
+        StreamCommand::MetadataUpdate {
+            code: ResponseCode::StreamNotAvailable,
+            stream,
+        } if stream == "args.s" => recv_cmd(&mut tcp).await,
+        other => other,
+    };
     assert_eq!(
-        recv_cmd(&mut tcp).await,
+        pub_err_1,
         StreamCommand::PublishError {
             publisher_id: 1,
             errors: vec![PublishErrorEntry {
@@ -3926,6 +3955,7 @@ async fn live_tcp_stream_edge_cases_arguments_errors_and_permissions() {
                 publishing_id: 4,
                 filter_value: None,
                 data: Bytes::from_static(b"gone-unnamed"),
+                sub_entries: Vec::new(),
             }],
         },
     )
@@ -4117,6 +4147,7 @@ async fn live_tcp_stream_edge_cases_arguments_errors_and_permissions() {
                 publishing_id: 1,
                 filter_value: None,
                 data: Bytes::from_static(b"revoked"),
+                sub_entries: Vec::new(),
             }],
         },
     )
@@ -4371,6 +4402,396 @@ async fn live_tcp_stream_edge_cases_arguments_errors_and_permissions() {
             code: ResponseCode::AccessRefused,
         }
     );
+
+    let _ = shutdown_tx.send(true);
+    server_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn stream_sub_entry_batch_publish_and_osiris_chunk_decode() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    let dir = tempdir().unwrap();
+    let (addr, _storage, broker, shutdown_tx, server_handle) =
+        start_test_server(dir.path(), 1_048_576, 60).await;
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    handshake_and_open(&mut client, "guest", "guest", "/", 1_048_576, 60).await;
+
+    send_cmd(
+        &mut client,
+        &StreamCommand::Create {
+            correlation_id: 1,
+            stream: "sub-batch.s".into(),
+            arguments: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut client).await,
+        StreamCommand::CreateResponse {
+            correlation_id: 1,
+            code: ResponseCode::Ok,
+        }
+    );
+
+    send_cmd(
+        &mut client,
+        &StreamCommand::DeclarePublisher {
+            correlation_id: 2,
+            publisher_id: 1,
+            publisher_reference: "sub-pub".into(),
+            stream: "sub-batch.s".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut client).await,
+        StreamCommand::DeclarePublisherResponse {
+            correlation_id: 2,
+            code: ResponseCode::Ok,
+        }
+    );
+
+    // Helper: build a raw RabbitMQ Stream Publish v1 frame containing one sub-entry batch.
+    fn build_sub_batch_publish(
+        pub_id: u8,
+        publishing_id: u64,
+        codec_id: u8,
+        entries: &[&[u8]],
+    ) -> Bytes {
+        let mut inner = BytesMut::new();
+        for e in entries {
+            inner.put_u32(e.len() as u32);
+            inner.put_slice(e);
+        }
+        let uncompressed_len = inner.len() as u32;
+        let payload: Vec<u8> = match codec_id {
+            0 => inner.to_vec(),
+            1 => {
+                let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(&inner).unwrap();
+                enc.finish().unwrap()
+            }
+            _ => inner.to_vec(),
+        };
+        let mut frame = BytesMut::new();
+        frame.put_u16(command_key::PUBLISH);
+        frame.put_u16(PROTOCOL_VERSION_1);
+        frame.put_u8(pub_id);
+        frame.put_u32(1); // 1 outer publishing_id entry (sub-entry batch)
+        frame.put_u64(publishing_id);
+        // Bit 7 = 1 (sub-entry batch), bits 6..4 = compression codec
+        frame.put_u8(0x80 | ((codec_id & 0x07) << 4));
+        frame.put_u16(entries.len() as u16);
+        frame.put_u32(uncompressed_len);
+        frame.put_u32(payload.len() as u32);
+        frame.put_slice(&payload);
+        frame.freeze()
+    }
+
+    // 1. Uncompressed sub-entry batch (codec 0) with 2 messages under publishing_id=10.
+    let raw_none = build_sub_batch_publish(1, 10, 0, &[b"sub-a", b"sub-b"]);
+    write_frame(&mut client, &raw_none).await.unwrap();
+    assert_eq!(
+        recv_cmd(&mut client).await,
+        StreamCommand::PublishConfirm {
+            publisher_id: 1,
+            publishing_ids: vec![10],
+        }
+    );
+
+    // 2. Gzip-compressed sub-entry batch (codec 1) with 2 messages under publishing_id=11.
+    let raw_gzip = build_sub_batch_publish(1, 11, 1, &[b"gz-1", b"gz-2"]);
+    write_frame(&mut client, &raw_gzip).await.unwrap();
+    assert_eq!(
+        recv_cmd(&mut client).await,
+        StreamCommand::PublishConfirm {
+            publisher_id: 1,
+            publishing_ids: vec![11],
+        }
+    );
+
+    // 3. Re-sending publishing_id=11 must deduplicate without duplicating sub-entries!
+    write_frame(&mut client, &raw_gzip).await.unwrap();
+    assert_eq!(
+        recv_cmd(&mut client).await,
+        StreamCommand::PublishConfirm {
+            publisher_id: 1,
+            publishing_ids: vec![11],
+        }
+    );
+
+    let stored = broker.stream_read_batch("/", "sub-batch.s", 0, 16).unwrap();
+    let bodies: Vec<&[u8]> = stored.iter().map(|e| e.body.as_ref()).collect();
+    assert_eq!(
+        bodies,
+        vec![
+            b"sub-a".as_slice(),
+            b"sub-b".as_slice(),
+            b"gz-1".as_slice(),
+            b"gz-2".as_slice()
+        ]
+    );
+
+    // 4. Unsupported compression codec (2 = Snappy) must decode as clean error.
+    let raw_snappy = build_sub_batch_publish(1, 12, 2, &[b"nope"]);
+    assert!(
+        decode_command(raw_snappy).is_err(),
+        "unsupported sub-entry compression codec must return protocol error"
+    );
+
+    let _ = shutdown_tx.send(true);
+    server_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn stream_hardening_handshake_versions_metadata_superstream_registration_recreate_and_sac() {
+    let dir = tempdir().unwrap();
+    let (addr, _storage, broker, shutdown_tx, server_handle) =
+        start_test_server(dir.path(), 1_048_576, 60).await;
+
+    // 1. Unauthenticated Metadata must NOT leak advertise_host/port in brokers list.
+    {
+        let mut unauth = TcpStream::connect(addr).await.unwrap();
+        send_cmd(
+            &mut unauth,
+            &StreamCommand::Metadata {
+                correlation_id: 1,
+                streams: vec!["any".into()],
+            },
+        )
+        .await;
+        match recv_cmd(&mut unauth).await {
+            StreamCommand::MetadataResponse {
+                brokers, streams, ..
+            } => {
+                assert!(
+                    brokers.is_empty(),
+                    "unauthenticated Metadata must not leak broker endpoints: {brokers:?}"
+                );
+                assert_eq!(streams[0].code, ResponseCode::AccessRefused);
+            }
+            other => panic!("expected MetadataResponse, got {other:?}"),
+        }
+    }
+
+    // 2. ExchangeCommandVersions with disjoint PUBLISH range [9, 10] must NOT advertise PUBLISH.
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    handshake_and_open(&mut client, "guest", "guest", "/", 1_048_576, 60).await;
+    send_cmd(
+        &mut client,
+        &StreamCommand::ExchangeCommandVersions {
+            correlation_id: 10,
+            commands: vec![CommandVersion {
+                key: command_key::PUBLISH,
+                min_version: 9,
+                max_version: 10,
+            }],
+        },
+    )
+    .await;
+    match recv_cmd(&mut client).await {
+        StreamCommand::ExchangeCommandVersionsResponse { commands, .. } => {
+            assert!(
+                commands.iter().all(|c| c.key != command_key::PUBLISH),
+                "disjoint client PUBLISH range must NOT be overridden with server range: {commands:?}"
+            );
+        }
+        other => panic!("expected ExchangeCommandVersionsResponse, got {other:?}"),
+    }
+
+    // 3. Stream connection must be registered in RabbitMqBroker.
+    let stream_conns: Vec<_> = broker
+        .list_connections()
+        .into_iter()
+        .filter(|c| {
+            c.client_properties
+                .get("protocol")
+                .and_then(|v| v.as_str())
+                == Some("RabbitMQ Stream")
+        })
+        .collect();
+    assert_eq!(
+        stream_conns.len(),
+        1,
+        "opened Stream connection must be registered in RabbitMqBroker"
+    );
+
+    // 4. Subscribe with single-active-consumer=true must be rejected explicitly (PreconditionFailed).
+    send_cmd(
+        &mut client,
+        &StreamCommand::Create {
+            correlation_id: 11,
+            stream: "sac.s".into(),
+            arguments: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut client).await,
+        StreamCommand::CreateResponse {
+            correlation_id: 11,
+            code: ResponseCode::Ok,
+        }
+    );
+    send_cmd(
+        &mut client,
+        &StreamCommand::Subscribe {
+            correlation_id: 12,
+            subscription_id: 1,
+            stream: "sac.s".into(),
+            offset: StreamOffsetSpec::First,
+            credit: 1,
+            properties: vec![("single-active-consumer".into(), "true".into())],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut client).await,
+        StreamCommand::SubscribeResponse {
+            correlation_id: 12,
+            code: ResponseCode::PreconditionFailed,
+        }
+    );
+
+    // 5. CreateSuperStream rolls back already-created partitions & exchange on partial failure,
+    //    and never mutates an already-existing super stream.
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "conflict-classic",
+            QueueDeclareOptions::default(),
+        )
+        .unwrap();
+    send_cmd(
+        &mut client,
+        &StreamCommand::CreateSuperStream {
+            correlation_id: 13,
+            name: "partial-ss".into(),
+            partitions: vec!["partial-ss-0".into(), "conflict-classic".into()],
+            binding_keys: vec!["0".into(), "1".into()],
+            arguments: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut client).await,
+        StreamCommand::CreateSuperStreamResponse {
+            correlation_id: 13,
+            code: ResponseCode::PreconditionFailed,
+        }
+    );
+    assert!(
+        broker.get_exchange("/", "partial-ss").is_none(),
+        "failed CreateSuperStream must roll back newly declared exchange"
+    );
+    assert!(
+        broker.get_queue_stats("/", "partial-ss-0").is_none(),
+        "failed CreateSuperStream must roll back already-created partition queues"
+    );
+
+    // Existing super stream must not be mutated by a second CreateSuperStream call.
+    send_cmd(
+        &mut client,
+        &StreamCommand::CreateSuperStream {
+            correlation_id: 14,
+            name: "immut-ss".into(),
+            partitions: vec!["immut-ss-0".into()],
+            binding_keys: vec!["0".into()],
+            arguments: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut client).await,
+        StreamCommand::CreateSuperStreamResponse {
+            correlation_id: 14,
+            code: ResponseCode::Ok,
+        }
+    );
+    send_cmd(
+        &mut client,
+        &StreamCommand::CreateSuperStream {
+            correlation_id: 15,
+            name: "immut-ss".into(),
+            partitions: vec!["immut-ss-0".into(), "immut-ss-injected".into()],
+            binding_keys: vec!["0".into(), "1".into()],
+            arguments: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut client).await,
+        StreamCommand::CreateSuperStreamResponse {
+            correlation_id: 15,
+            code: ResponseCode::StreamAlreadyExists,
+        }
+    );
+    assert!(
+        broker.get_queue_stats("/", "immut-ss-injected").is_none(),
+        "existing super stream must not be mutated by a duplicate CreateSuperStream"
+    );
+
+    // 6. Paused subscription (credit=0) must detect stream delete+recreate and emit MetadataUpdate.
+    send_cmd(
+        &mut client,
+        &StreamCommand::Subscribe {
+            correlation_id: 16,
+            subscription_id: 2,
+            stream: "sac.s".into(),
+            offset: StreamOffsetSpec::First,
+            credit: 0,
+            properties: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut client).await,
+        StreamCommand::SubscribeResponse {
+            correlation_id: 16,
+            code: ResponseCode::Ok,
+        }
+    );
+    // Delete & immediately recreate "sac.s" while subscriber is paused at credit=0.
+    broker
+        .delete_queue(None, Some("guest"), "/", "sac.s", false, false, true)
+        .unwrap();
+    let mut s_args = FieldTable::new();
+    s_args.insert(
+        "x-queue-type".into(),
+        rustmq_core_rmq::FieldValue::LongString("stream".into()),
+    );
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "sac.s",
+            QueueDeclareOptions {
+                durable: true,
+                arguments: s_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let update = recv_cmd(&mut client).await;
+    assert_eq!(
+        update,
+        StreamCommand::MetadataUpdate {
+            code: ResponseCode::StreamNotAvailable,
+            stream: "sac.s".into(),
+        },
+        "paused subscription must detect stream delete+recreate via MetadataUpdate"
+    );
+
+    // 7. Force-closing the registered Stream connection via broker must send Close to client.
+    assert!(broker.force_close_connection_by_name(&stream_conns[0].name));
+    assert!(matches!(recv_cmd(&mut client).await, StreamCommand::Close { .. }));
 
     let _ = shutdown_tx.send(true);
     server_handle.await.unwrap();

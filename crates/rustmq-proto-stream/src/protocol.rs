@@ -142,13 +142,28 @@ pub struct StreamMetadata {
     pub replica_refs: Vec<u16>,
 }
 
-/// Single message entry inside a `Publish (0x0002)` command.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Single message entry (or Osiris sub-entry batch) inside a `Publish (0x0002)` command.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PublishMessage {
     pub publishing_id: u64,
     /// Present only for `Publish` version 2 (stream filtering).
     pub filter_value: Option<String>,
+    /// Payload for a simple single-message entry (bit 31 = 0).
     pub data: Bytes,
+    /// Decoded entries when received as an Osiris sub-entry batch (bit 31 = 1); empty for simple entries.
+    pub sub_entries: Vec<Bytes>,
+}
+
+impl PublishMessage {
+    /// Returns the slice of raw message payloads carried by this publish entry (1 for simple entries,
+    /// N for sub-entry batches).
+    pub fn payload_slice(&self) -> &[Bytes] {
+        if self.sub_entries.is_empty() {
+            std::slice::from_ref(&self.data)
+        } else {
+            &self.sub_entries
+        }
+    }
 }
 
 /// Per-message failure reported in `PublishError (0x0004)`.

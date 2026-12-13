@@ -3,6 +3,7 @@ use rustmq_common::{Result, RustMqError};
 use rustmq_core_rmq::StreamOffsetSpec;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::chunk::decode_sub_entry_batch;
 use crate::protocol::{
     BrokerInfo, CommandVersion, PROTOCOL_VERSION_1, PROTOCOL_VERSION_2, PublishErrorEntry,
     PublishMessage, ResponseCode, StreamCommand, StreamMetadata, command_key, offset_type,
@@ -295,6 +296,25 @@ impl WireReader {
         let out = self.buf.slice(self.pos..end);
         self.pos = end;
         Ok(out)
+    }
+
+    /// Read a `Publish` entry payload: either a simple `[len: u32 BE (bit 31 = 0)][bytes]` or
+    /// an Osiris sub-entry batch `[0x80|(codec<<4)][count:u16][uncompressed:u32][compressed:u32][bytes]`.
+    pub fn read_publish_payload(&mut self) -> Result<(Bytes, Vec<Bytes>)> {
+        if self.remaining() == 0 {
+            return Err(RustMqError::Protocol(
+                "truncated publish entry payload".into(),
+            ));
+        }
+        let first_byte = self.buf[self.pos];
+        if (first_byte & 0x80) != 0 {
+            let (entries, consumed) = decode_sub_entry_batch(first_byte, &self.buf[self.pos + 1..])?;
+            self.pos += 1 + consumed;
+            Ok((Bytes::new(), entries))
+        } else {
+            let data = self.read_u32_bytes()?;
+            Ok((data, Vec::new()))
+        }
     }
 
     pub fn read_kv_pairs(&mut self) -> Result<Vec<(String, String)>> {
@@ -1063,11 +1083,12 @@ pub fn decode_command(payload: Bytes) -> Result<StreamCommand> {
                 } else {
                     None
                 };
-                let data = r.read_u32_bytes()?;
+                let (data, sub_entries) = r.read_publish_payload()?;
                 messages.push(PublishMessage {
                     publishing_id,
                     filter_value,
                     data,
+                    sub_entries,
                 });
             }
             StreamCommand::Publish {

@@ -1,6 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_STREAM_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 use bytes::{BufMut, Bytes, BytesMut};
 use rustmq_common::{Result, RustMqError, now_millis};
@@ -63,6 +66,7 @@ pub struct StreamInfo {
 /// Each 16-byte index slot stores `(log_offset: u64 BE, timestamp_ms: u64 BE)`, enabling
 /// O(1) offset lookup and O(log N) binary search by timestamp without scanning message payloads.
 pub(crate) struct StreamQueueLog {
+    instance_id: u64,
     vhost: String,
     name: String,
     dir: PathBuf,
@@ -72,6 +76,8 @@ pub(crate) struct StreamQueueLog {
     /// Guards log+index appends and stores the last written timestamp so index timestamps
     /// remain monotonically non-decreasing for binary search (`StreamOffsetSpec::Timestamp`).
     write_lock: AsyncMutex<u64>,
+    /// Serializes named-publisher sequence deduplication + append + KV commit on this stream.
+    pub_dedup_lock: AsyncMutex<()>,
     notify: Arc<Notify>,
 }
 
@@ -99,6 +105,7 @@ impl StreamQueueLog {
             0
         };
         Ok(Self {
+            instance_id: NEXT_STREAM_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             vhost: vhost.to_owned(),
             name: name.to_owned(),
             dir,
@@ -106,8 +113,17 @@ impl StreamQueueLog {
             log,
             index,
             write_lock: AsyncMutex::new(last_ts),
+            pub_dedup_lock: AsyncMutex::new(()),
             notify: Arc::new(Notify::new()),
         })
+    }
+
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    pub(crate) fn pub_dedup_lock(&self) -> &AsyncMutex<()> {
+        &self.pub_dedup_lock
     }
 
     pub(crate) fn dir(&self) -> &Path {

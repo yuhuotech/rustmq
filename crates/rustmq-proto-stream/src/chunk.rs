@@ -1,6 +1,12 @@
+use std::io::Read;
+
 use bytes::{BufMut, Bytes, BytesMut};
+use flate2::read::GzDecoder;
 use rustmq_common::{Result, RustMqError};
 use rustmq_core_rmq::StreamEntry;
+
+/// Hard decompression cap for a single Osiris / Stream sub-entry batch (64 MiB) to prevent zip bombs.
+pub const MAX_SUB_ENTRY_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Magic (`5 << 4`) | version (`0`) = `0x50`.
 pub const OSIRIS_MAGIC_VERSION: u8 = 0x50;
@@ -166,6 +172,128 @@ pub fn pack_stream_entries_into_chunk(
     Ok(Some((chunk, packed_count, next_offset)))
 }
 
+/// Decode an Osiris / RabbitMQ Stream sub-entry batch starting at `first_byte` (which has bit 7 set).
+///
+/// `rest` begins immediately after `first_byte` and contains:
+/// `[sub_count: u16 BE][uncompressed_len: u32 BE][compressed_len: u32 BE][payload: compressed_len bytes]`.
+///
+/// Returns `(decoded_entries, bytes_consumed_from_rest)`.
+pub fn decode_sub_entry_batch(first_byte: u8, rest: &[u8]) -> Result<(Vec<Bytes>, usize)> {
+    if (first_byte & 0x80) == 0 {
+        return Err(RustMqError::Protocol(
+            "expected sub-entry batch marker with bit 7 set".into(),
+        ));
+    }
+    if rest.len() < 10 {
+        return Err(RustMqError::Protocol(format!(
+            "truncated stream sub-entry batch header: need 10 bytes, have {}",
+            rest.len()
+        )));
+    }
+    let compression = (first_byte >> 4) & 0x07;
+    let sub_count = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+    let uncompressed_len = u32::from_be_bytes([rest[2], rest[3], rest[4], rest[5]]) as usize;
+    let compressed_len = u32::from_be_bytes([rest[6], rest[7], rest[8], rest[9]]) as usize;
+
+    if sub_count == 0 {
+        return Err(RustMqError::Protocol(
+            "stream sub-entry batch must contain at least 1 entry".into(),
+        ));
+    }
+    if uncompressed_len > MAX_SUB_ENTRY_UNCOMPRESSED_BYTES {
+        return Err(RustMqError::Protocol(format!(
+            "stream sub-entry uncompressed size {uncompressed_len} exceeds limit {MAX_SUB_ENTRY_UNCOMPRESSED_BYTES}"
+        )));
+    }
+    let payload_end = 10usize
+        .checked_add(compressed_len)
+        .ok_or_else(|| RustMqError::Protocol("sub-entry compressed length overflow".into()))?;
+    if payload_end > rest.len() {
+        return Err(RustMqError::Protocol(format!(
+            "truncated stream sub-entry batch payload: need {compressed_len} bytes, have {}",
+            rest.len().saturating_sub(10)
+        )));
+    }
+    let compressed_slice = &rest[10..payload_end];
+
+    let uncompressed: Vec<u8> = match compression {
+        0 => {
+            if compressed_slice.len() != uncompressed_len {
+                return Err(RustMqError::Protocol(format!(
+                    "uncompressed sub-entry length mismatch: header={uncompressed_len}, actual={}",
+                    compressed_slice.len()
+                )));
+            }
+            compressed_slice.to_vec()
+        }
+        1 => {
+            let mut decoder = GzDecoder::new(compressed_slice)
+                .take((MAX_SUB_ENTRY_UNCOMPRESSED_BYTES as u64).saturating_add(1));
+            let mut out = Vec::with_capacity(uncompressed_len.min(64 * 1024));
+            decoder.read_to_end(&mut out).map_err(|e| {
+                RustMqError::Protocol(format!("failed to gunzip stream sub-entry batch: {e}"))
+            })?;
+            if out.len() > MAX_SUB_ENTRY_UNCOMPRESSED_BYTES {
+                return Err(RustMqError::Protocol(format!(
+                    "gunzipped stream sub-entry batch exceeds limit {MAX_SUB_ENTRY_UNCOMPRESSED_BYTES}"
+                )));
+            }
+            if out.len() != uncompressed_len {
+                return Err(RustMqError::Protocol(format!(
+                    "gunzipped sub-entry length mismatch: header={uncompressed_len}, actual={}",
+                    out.len()
+                )));
+            }
+            out
+        }
+        other => {
+            return Err(RustMqError::Protocol(format!(
+                "unsupported stream sub-entry compression codec {other}"
+            )));
+        }
+    };
+
+    let mut entries = Vec::with_capacity(sub_count.min(uncompressed.len() / 4 + 1));
+    let mut pos = 0usize;
+    for _ in 0..sub_count {
+        if pos + 4 > uncompressed.len() {
+            return Err(RustMqError::Protocol(
+                "truncated entry length prefix inside sub-entry batch".into(),
+            ));
+        }
+        let len_raw = u32::from_be_bytes([
+            uncompressed[pos],
+            uncompressed[pos + 1],
+            uncompressed[pos + 2],
+            uncompressed[pos + 3],
+        ]);
+        pos += 4;
+        if (len_raw & OSIRIS_SUB_BATCH_FLAG) != 0 {
+            return Err(RustMqError::Protocol(
+                "nested sub-entry batches are not allowed".into(),
+            ));
+        }
+        let len = len_raw as usize;
+        let end = pos
+            .checked_add(len)
+            .ok_or_else(|| RustMqError::Protocol("sub-entry inner length overflow".into()))?;
+        if end > uncompressed.len() {
+            return Err(RustMqError::Protocol(
+                "truncated entry payload inside sub-entry batch".into(),
+            ));
+        }
+        entries.push(Bytes::copy_from_slice(&uncompressed[pos..end]));
+        pos = end;
+    }
+    if pos != uncompressed.len() {
+        return Err(RustMqError::Protocol(format!(
+            "unexpected {} trailing bytes in sub-entry batch",
+            uncompressed.len() - pos
+        )));
+    }
+    Ok((entries, payload_end))
+}
+
 /// Decode and CRC32-verify an Osiris user-data chunk.
 pub fn decode_osiris_chunk(raw: &[u8]) -> Result<OsirisChunk> {
     if raw.len() < OSIRIS_HEADER_LEN {
@@ -229,6 +357,19 @@ pub fn decode_osiris_chunk(raw: &[u8]) -> Result<OsirisChunk> {
     let mut entries = Vec::with_capacity(usize::from(num_entries));
     let mut pos = 0usize;
     for _ in 0..num_entries {
+        if pos >= data_section.len() {
+            return Err(RustMqError::Protocol(
+                "truncated Osiris entry length prefix".into(),
+            ));
+        }
+        let first_byte = data_section[pos];
+        if (first_byte & 0x80) != 0 {
+            let (sub_entries, consumed) =
+                decode_sub_entry_batch(first_byte, &data_section[pos + 1..])?;
+            pos += 1 + consumed;
+            entries.extend(sub_entries);
+            continue;
+        }
         if pos + 4 > data_section.len() {
             return Err(RustMqError::Protocol(
                 "truncated Osiris entry length prefix".into(),
@@ -241,11 +382,6 @@ pub fn decode_osiris_chunk(raw: &[u8]) -> Result<OsirisChunk> {
             data_section[pos + 3],
         ]);
         pos += 4;
-        if (raw_len & OSIRIS_SUB_BATCH_FLAG) != 0 {
-            return Err(RustMqError::Protocol(
-                "sub-batch entries are not supported by simple Osiris decoder".into(),
-            ));
-        }
         let len = raw_len as usize;
         let end = pos
             .checked_add(len)

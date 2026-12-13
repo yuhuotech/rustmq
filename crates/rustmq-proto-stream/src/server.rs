@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use rustmq_common::{Result, RustMqError};
 use rustmq_core_rmq::{
-    AmqpError, BasicProperties, BindingDestinationType, ExchangeDeclareOptions, FieldTable,
-    FieldValue, PermissionKind, QueueDeclareOptions, QueueType, RabbitMqBroker, StreamEntry,
-    UserMeta, reply_code,
+    AmqpError, BasicProperties, BindingDestinationType, ConnectionRegistration,
+    ExchangeDeclareOptions, FieldTable, FieldValue, PermissionKind, QueueDeclareOptions, QueueType,
+    RabbitMqBroker, StreamEntry, UserMeta, reply_code,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::net::TcpListener;
@@ -39,6 +39,15 @@ const OUTBOUND_QUEUE_CAP: usize = 512;
 
 /// Maximum consecutive failed SASL authentications permitted per connection.
 const MAX_FAILED_AUTH_ATTEMPTS: u8 = 5;
+
+/// Minimum non-zero `frame_max` permitted during `Tune` negotiation (must hold Deliver + Osiris header).
+const MIN_NEGOTIATED_FRAME_MAX: u32 = 128;
+
+/// Maximum time allowed for a single socket write/flush or bounded outbound enqueue.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum time to wait for `writer_task` to flush pending frames on connection teardown before aborting.
+const WRITER_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Configuration for the RabbitMQ Stream Binary Protocol TCP server (default port `5552`).
 #[derive(Debug, Clone)]
@@ -259,10 +268,20 @@ struct ConnectionState {
     authenticated_user: Option<UserMeta>,
     failed_auth_attempts: u8,
     vhost: Option<String>,
+    conn_id: Option<u64>,
+    force_close_rx: Option<watch::Receiver<bool>>,
     negotiated_frame_max: u32,
     negotiated_heartbeat_secs: u32,
     publishers: HashMap<u8, PublisherEntry>,
     subscriptions: HashMap<u8, ActiveSubscription>,
+}
+
+impl Drop for ConnectionState {
+    fn drop(&mut self) {
+        if let Some(cid) = self.conn_id.take() {
+            self.broker.close_connection(cid);
+        }
+    }
 }
 
 impl ConnectionState {
@@ -312,9 +331,14 @@ impl ConnectionState {
     }
     async fn send(&self, cmd: &StreamCommand) -> Result<()> {
         let framed = encode_framed_command(cmd)?;
-        self.outbound_tx
-            .send(framed)
+        tokio::time::timeout(WRITE_TIMEOUT, self.outbound_tx.send(framed))
             .await
+            .map_err(|_| {
+                RustMqError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "stream outbound queue send timed out",
+                ))
+            })?
             .map_err(|_| RustMqError::Shutdown("stream connection writer closed".into()))
     }
 
@@ -373,14 +397,42 @@ where
     let mut writer_guard = TaskAbortGuard(Some(tokio::spawn(async move {
         let mut buf_writer = BufWriter::new(writer);
         while let Some(frame) = outbound_rx.recv().await {
-            buf_writer.write_all(&frame).await?;
+            tokio::time::timeout(WRITE_TIMEOUT, buf_writer.write_all(&frame))
+                .await
+                .map_err(|_| {
+                    RustMqError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "stream socket write timed out",
+                    ))
+                })??;
             // Coalesce immediately queued frames into a single flush without adding latency.
             while let Ok(next_frame) = outbound_rx.try_recv() {
-                buf_writer.write_all(&next_frame).await?;
+                tokio::time::timeout(WRITE_TIMEOUT, buf_writer.write_all(&next_frame))
+                    .await
+                    .map_err(|_| {
+                        RustMqError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "stream socket write timed out",
+                        ))
+                    })??;
             }
-            buf_writer.flush().await?;
+            tokio::time::timeout(WRITE_TIMEOUT, buf_writer.flush())
+                .await
+                .map_err(|_| {
+                    RustMqError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "stream socket flush timed out",
+                    ))
+                })??;
         }
-        buf_writer.flush().await?;
+        tokio::time::timeout(WRITE_TIMEOUT, buf_writer.flush())
+            .await
+            .map_err(|_| {
+                RustMqError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "stream socket final flush timed out",
+                ))
+            })??;
         Ok::<(), RustMqError>(())
     })));
 
@@ -394,6 +446,8 @@ where
         authenticated_user: None,
         failed_auth_attempts: 0,
         vhost: None,
+        conn_id: None,
+        force_close_rx: None,
         negotiated_frame_max: initial_frame_max,
         negotiated_heartbeat_secs: initial_heartbeat,
         publishers: HashMap::new(),
@@ -502,6 +556,17 @@ where
                     break;
                 }
             }
+            forced = wait_stream_force_close(&mut conn.force_close_rx) => {
+                conn.stop_all_subscriptions().await;
+                if forced {
+                    let _ = conn.try_send_control(&StreamCommand::Close {
+                        correlation_id: 0,
+                        closing_code: ResponseCode::Ok.as_u16(),
+                        closing_reason: "Connection force-closed by broker".into(),
+                    });
+                }
+                break;
+            }
             _ = async {
                 if let Some(iv) = heartbeat_interval.as_mut() {
                     iv.tick().await;
@@ -527,16 +592,23 @@ where
     }
 
     conn.stop_all_subscriptions().await;
-    drop(conn.outbound_tx);
+    if let Some(cid) = conn.conn_id.take() {
+        conn.broker.close_connection(cid);
+    }
+    drop(conn);
 
-    if let Some(writer_task) = writer_guard.take() {
-        match writer_task.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) if conn_err.is_none() => conn_err = Some(e),
-            Err(join_err) if conn_err.is_none() => {
+    if let Some(mut writer_task) = writer_guard.take() {
+        match tokio::time::timeout(WRITER_TEARDOWN_TIMEOUT, &mut writer_task).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) if conn_err.is_none() => conn_err = Some(e),
+            Ok(Err(join_err)) if conn_err.is_none() => {
                 conn_err = Some(RustMqError::Protocol(format!(
                     "stream writer task panicked: {join_err}"
                 )));
+            }
+            Err(_) => {
+                writer_task.abort();
+                let _ = writer_task.await;
             }
             _ => {}
         }
@@ -546,6 +618,21 @@ where
         Err(err)
     } else {
         Ok(())
+    }
+}
+
+async fn wait_stream_force_close(rx: &mut Option<watch::Receiver<bool>>) -> bool {
+    match rx {
+        Some(r) => {
+            if *r.borrow() {
+                return true;
+            }
+            match r.changed().await {
+                Ok(()) => *r.borrow(),
+                Err(_) => false,
+            }
+        }
+        None => std::future::pending::<bool>().await,
     }
 }
 
@@ -577,25 +664,42 @@ async fn dispatch_command(conn: &mut ConnectionState, cmd: StreamCommand) -> Res
             mechanism,
             sasl_opaque_data,
         } => {
+            if conn.authenticated_user.is_some() {
+                conn.send(&StreamCommand::SaslAuthenticateResponse {
+                    correlation_id,
+                    code: ResponseCode::PreconditionFailed,
+                    sasl_opaque_data: None,
+                })
+                .await?;
+                return Ok(ContinueAction::Continue);
+            }
             if mechanism != "PLAIN" {
+                conn.failed_auth_attempts = conn.failed_auth_attempts.saturating_add(1);
                 conn.send(&StreamCommand::SaslAuthenticateResponse {
                     correlation_id,
                     code: ResponseCode::SaslMechanismNotSupported,
                     sasl_opaque_data: None,
                 })
                 .await?;
+                if conn.failed_auth_attempts >= MAX_FAILED_AUTH_ATTEMPTS {
+                    return Ok(ContinueAction::Close);
+                }
                 return Ok(ContinueAction::Continue);
             }
 
             let (username, password) = match parse_sasl_plain(&sasl_opaque_data) {
                 Ok(creds) => creds,
                 Err(code) => {
+                    conn.failed_auth_attempts = conn.failed_auth_attempts.saturating_add(1);
                     conn.send(&StreamCommand::SaslAuthenticateResponse {
                         correlation_id,
                         code,
                         sasl_opaque_data: None,
                     })
                     .await?;
+                    if conn.failed_auth_attempts >= MAX_FAILED_AUTH_ATTEMPTS {
+                        return Ok(ContinueAction::Close);
+                    }
                     return Ok(ContinueAction::Continue);
                 }
             };
@@ -636,12 +740,39 @@ async fn dispatch_command(conn: &mut ConnectionState, cmd: StreamCommand) -> Res
             frame_max,
             heartbeat,
         } => {
+            if conn.authenticated_user.is_none() {
+                let _ = conn.try_send_control(&StreamCommand::Close {
+                    correlation_id: 0,
+                    closing_code: ResponseCode::AuthenticationFailure.as_u16(),
+                    closing_reason: "Tune received before authentication".into(),
+                });
+                return Ok(ContinueAction::Close);
+            }
+            if frame_max != 0 && frame_max < MIN_NEGOTIATED_FRAME_MAX {
+                let _ = conn.try_send_control(&StreamCommand::Close {
+                    correlation_id: 0,
+                    closing_code: ResponseCode::FrameTooLarge.as_u16(),
+                    closing_reason: format!(
+                        "frame_max {frame_max} is below minimum {MIN_NEGOTIATED_FRAME_MAX}"
+                    ),
+                });
+                return Ok(ContinueAction::Close);
+            }
             conn.negotiate_tune(frame_max, heartbeat);
         }
         StreamCommand::Open {
             correlation_id,
             virtual_host,
         } => {
+            if conn.vhost.is_some() {
+                conn.send(&StreamCommand::OpenResponse {
+                    correlation_id,
+                    code: ResponseCode::PreconditionFailed,
+                    connection_properties: Vec::new(),
+                })
+                .await?;
+                return Ok(ContinueAction::Continue);
+            }
             let Some(user) = conn.authenticated_user.as_ref() else {
                 conn.send(&StreamCommand::OpenResponse {
                     correlation_id,
@@ -654,6 +785,25 @@ async fn dispatch_command(conn: &mut ConnectionState, cmd: StreamCommand) -> Res
 
             match conn.broker.user_meta_has_vhost_access(user, &virtual_host) {
                 Ok(()) => {
+                    let mut client_props = FieldTable::new();
+                    client_props.insert(
+                        "protocol".into(),
+                        FieldValue::LongString("RabbitMQ Stream".into()),
+                    );
+                    let cid = conn.broker.register_connection_with_jwt(
+                        ConnectionRegistration {
+                            vhost: virtual_host.clone(),
+                            user: user.name.clone(),
+                            peer_host: conn.peer_addr.ip().to_string(),
+                            peer_port: conn.peer_addr.port(),
+                            client_properties: client_props,
+                            frame_max: conn.negotiated_frame_max,
+                            heartbeat: conn.negotiated_heartbeat_secs.min(u32::from(u16::MAX)) as u16,
+                        },
+                        user.jwt.clone(),
+                    );
+                    conn.conn_id = Some(cid);
+                    conn.force_close_rx = conn.broker.subscribe_connection_close(cid);
                     conn.vhost = Some(virtual_host);
                     conn.send(&StreamCommand::OpenResponse {
                         correlation_id,
@@ -686,10 +836,15 @@ async fn dispatch_command(conn: &mut ConnectionState, cmd: StreamCommand) -> Res
             let mut negotiated = Vec::with_capacity(commands.len() + 4);
             let mut seen_keys = HashSet::with_capacity(commands.len() + 4);
             for cv in commands {
+                // Record every key offered by the client even when ranges are disjoint so the
+                // fallback loop below never overrides a disjoint client range with server defaults.
+                if !seen_keys.insert(cv.key) {
+                    continue;
+                }
                 if let Some((srv_min, srv_max)) = server_supported_version_range(cv.key) {
                     let min_v = cv.min_version.max(srv_min);
                     let max_v = cv.max_version.min(srv_max);
-                    if min_v <= max_v && seen_keys.insert(cv.key) {
+                    if min_v <= max_v {
                         negotiated.push(CommandVersion {
                             key: cv.key,
                             min_version: min_v,
@@ -1086,12 +1241,6 @@ fn handle_metadata(
     conn: &ConnectionState,
     requested_streams: &[String],
 ) -> (Vec<BrokerInfo>, Vec<StreamMetadata>) {
-    let brokers = vec![BrokerInfo {
-        reference: 0,
-        host: conn.config.advertise_host.clone(),
-        port: conn.config.advertise_port,
-    }];
-
     let Some(vhost) = conn.vhost.as_deref() else {
         let streams = requested_streams
             .iter()
@@ -1102,8 +1251,14 @@ fn handle_metadata(
                 replica_refs: Vec::new(),
             })
             .collect();
-        return (brokers, streams);
+        return (Vec::new(), streams);
     };
+
+    let brokers = vec![BrokerInfo {
+        reference: 0,
+        host: conn.config.advertise_host.clone(),
+        port: conn.config.advertise_port,
+    }];
 
     let mut out = Vec::with_capacity(requested_streams.len());
     for stream in requested_streams {
@@ -1228,90 +1383,57 @@ async fn handle_publish(
     }
 
     let has_ref = !publisher.reference.is_empty();
-
-    let mut last_seq: Option<u64> = if has_ref {
-        match conn
-            .broker
-            .stream_query_publisher_seq(vhost, &publisher.stream, &publisher.reference)
-        {
-            Ok(seq) => seq,
-            Err(e) => {
-                let code = map_amqp_error(&e);
-                let errors = messages
-                    .into_iter()
-                    .map(|m| PublishErrorEntry {
-                        publishing_id: m.publishing_id,
-                        code,
-                    })
-                    .collect();
-                return conn
-                    .send(&StreamCommand::PublishError {
-                        publisher_id,
-                        errors,
-                    })
-                    .await;
-            }
-        }
-    } else {
-        None
-    };
-
     let mut confirmed: Vec<u64> = Vec::with_capacity(messages.len());
     let mut errors: Vec<PublishErrorEntry> = Vec::new();
-    let mut seq_dirty = false;
-    let mut batch_failed = false;
 
     for msg in messages {
-        // Deduplicate named publishers when `publishing_id <= last_seq`, still confirming receipt.
-        if has_ref && last_seq.is_some_and(|prev| msg.publishing_id <= prev) {
-            confirmed.push(msg.publishing_id);
-            continue;
-        }
-
         let mut props = BasicProperties::default();
-        if let Some(fv) = msg.filter_value {
+        if let Some(fv) = msg.filter_value.clone() {
             let mut headers = FieldTable::new();
             headers.insert("x-stream-filter-value".into(), FieldValue::LongString(fv));
             props.headers = Some(headers);
         }
 
-        match conn
-            .broker
-            .stream_append(vhost, &publisher.stream, props, msg.data)
-            .await
-        {
-            Ok(_offset) => {
-                confirmed.push(msg.publishing_id);
-                if has_ref && !batch_failed {
-                    last_seq = Some(msg.publishing_id);
-                    seq_dirty = true;
-                }
-            }
-            Err(e) => {
-                batch_failed = true;
-                errors.push(PublishErrorEntry {
+        let payloads = msg.payload_slice();
+        if has_ref {
+            match conn
+                .broker
+                .stream_append_dedup(
+                    vhost,
+                    &publisher.stream,
+                    &publisher.reference,
+                    msg.publishing_id,
+                    props,
+                    payloads,
+                )
+                .await
+            {
+                Ok(_) => confirmed.push(msg.publishing_id),
+                Err(e) => errors.push(PublishErrorEntry {
                     publishing_id: msg.publishing_id,
                     code: map_amqp_error(&e),
-                });
+                }),
+            }
+        } else {
+            let mut entry_err = None;
+            for body in payloads {
+                if let Err(e) = conn
+                    .broker
+                    .stream_append(vhost, &publisher.stream, props.clone(), body.clone())
+                    .await
+                {
+                    entry_err = Some(e);
+                    break;
+                }
+            }
+            match entry_err {
+                None => confirmed.push(msg.publishing_id),
+                Some(e) => errors.push(PublishErrorEntry {
+                    publishing_id: msg.publishing_id,
+                    code: map_amqp_error(&e),
+                }),
             }
         }
-    }
-
-    if seq_dirty
-        && let Some(seq) = last_seq
-        && let Err(e) = conn.broker.stream_store_publisher_seq(
-            vhost,
-            &publisher.stream,
-            &publisher.reference,
-            seq,
-        )
-    {
-        warn!(
-            peer = %conn.peer_addr,
-            stream = %publisher.stream,
-            error = %e,
-            "failed to persist publisher sequence"
-        );
     }
 
     if !confirmed.is_empty() {
@@ -1387,6 +1509,17 @@ async fn handle_subscribe(
             .await;
     }
 
+    if properties.iter().any(|(k, v)| {
+        k == "single-active-consumer" && v.eq_ignore_ascii_case("true")
+    }) {
+        return conn
+            .send(&StreamCommand::SubscribeResponse {
+                correlation_id,
+                code: ResponseCode::PreconditionFailed,
+            })
+            .await;
+    }
+
     conn.prune_finished_subscriptions();
     if conn.subscriptions.contains_key(&subscription_id) {
         return conn
@@ -1420,6 +1553,14 @@ async fn handle_subscribe(
                 .await;
         }
     };
+    let Some(stream_instance_id) = conn.broker.stream_instance_id(&vhost, &stream) else {
+        return conn
+            .send(&StreamCommand::SubscribeResponse {
+                correlation_id,
+                code: ResponseCode::StreamDoesNotExist,
+            })
+            .await;
+    };
 
     // Enqueue SubscribeResponse(OK) BEFORE spawning the delivery task so FIFO ordering guarantees
     // the client always receives SubscribeResponse ahead of the first Deliver chunk.
@@ -1440,6 +1581,7 @@ async fn handle_subscribe(
         subscription_id,
         vhost,
         stream,
+        stream_instance_id,
         start_offset,
         max_chunk_bytes,
         filter,
@@ -1460,6 +1602,7 @@ async fn run_subscription_task(
     subscription_id: u8,
     vhost: String,
     stream: String,
+    expected_instance_id: u64,
     mut next_offset: u64,
     max_chunk_bytes: Option<usize>,
     filter: Option<SubscriptionFilter>,
@@ -1468,29 +1611,71 @@ async fn run_subscription_task(
     ctrl: Arc<SubscriptionControl>,
     outbound_tx: mpsc::Sender<Bytes>,
 ) {
+    let mut consecutive_filter_skips: u32 = 0;
+
     loop {
         if ctrl.is_cancelled() {
             break;
         }
 
-        // Wait until at least 1 chunk credit is available.
+        // Wait until at least 1 chunk credit is available, while still reacting promptly to
+        // cancellation or stream deletion/recreation.
         if ctrl.credit.load(Ordering::Acquire) == 0 {
             let credit_notified = ctrl.credit_notify.notified();
             tokio::pin!(credit_notified);
             credit_notified.as_mut().enable();
+            let stream_event = stream_notify.notified();
+            tokio::pin!(stream_event);
+            stream_event.as_mut().enable();
+
             if ctrl.is_cancelled() {
                 break;
             }
+            if broker.stream_instance_id(&vhost, &stream) != Some(expected_instance_id) {
+                if let Ok(frame) = encode_framed_command(&StreamCommand::MetadataUpdate {
+                    code: ResponseCode::StreamNotAvailable,
+                    stream: stream.clone(),
+                }) {
+                    let _ = outbound_tx.try_send(frame);
+                }
+                break;
+            }
             if ctrl.credit.load(Ordering::Acquire) == 0 {
-                credit_notified.await;
-                continue;
+                let cancel_fut = ctrl.wait_cancelled();
+                tokio::select! {
+                    biased;
+                    _ = cancel_fut => break,
+                    _ = &mut credit_notified => continue,
+                    _ = &mut stream_event => {
+                        if broker.stream_instance_id(&vhost, &stream) != Some(expected_instance_id) {
+                            if let Ok(frame) = encode_framed_command(&StreamCommand::MetadataUpdate {
+                                code: ResponseCode::StreamNotAvailable,
+                                stream: stream.clone(),
+                            }) {
+                                let _ = outbound_tx.try_send(frame);
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+                }
             }
         }
 
-        // Register notification BEFORE reading the stream to avoid missed-wakeup races at tail.
+        // Register notification BEFORE checking instance ID and reading to avoid missed wakeups.
         let data_notified = stream_notify.notified();
         tokio::pin!(data_notified);
         data_notified.as_mut().enable();
+
+        if broker.stream_instance_id(&vhost, &stream) != Some(expected_instance_id) {
+            if let Ok(frame) = encode_framed_command(&StreamCommand::MetadataUpdate {
+                code: ResponseCode::StreamNotAvailable,
+                stream: stream.clone(),
+            }) {
+                let _ = outbound_tx.try_send(frame);
+            }
+            break;
+        }
 
         let entries = match broker.stream_read_batch(
             &vhost,
@@ -1531,8 +1716,13 @@ async fn run_subscription_task(
         if let Some(ref f) = filter
             && !f.chunk_matches(&entries[..packed_count])
         {
+            consecutive_filter_skips = consecutive_filter_skips.wrapping_add(1);
+            if consecutive_filter_skips.is_multiple_of(16) {
+                tokio::task::yield_now().await;
+            }
             continue;
         }
+        consecutive_filter_skips = 0;
 
         let packed = match pack_stream_entries_into_chunk(&entries[..packed_count], max_chunk_bytes)
         {
@@ -1742,7 +1932,11 @@ fn handle_create_super_stream(
         Err(code) => return code,
     };
 
-    let already_exists = conn.broker.get_exchange(vhost, name).is_some();
+    // Never mutate an already-existing super stream exchange.
+    if conn.broker.get_exchange(vhost, name).is_some() {
+        return ResponseCode::StreamAlreadyExists;
+    }
+
     if let Err(e) = conn.broker.declare_exchange(
         None,
         vhost,
@@ -1759,7 +1953,9 @@ fn handle_create_super_stream(
         return map_amqp_error(&e);
     }
 
+    let mut created_partitions: Vec<String> = Vec::with_capacity(partitions.len());
     for (idx, (part, key)) in partitions.iter().zip(binding_keys.iter()).enumerate() {
+        let existed_before = conn.broker.get_queue_stats(vhost, part).is_some();
         let q_opts = QueueDeclareOptions {
             passive: false,
             durable: true,
@@ -1768,7 +1964,16 @@ fn handle_create_super_stream(
             arguments: field_args.clone(),
         };
         if let Err(e) = conn.broker.declare_queue(None, None, vhost, part, q_opts) {
+            for created in created_partitions.into_iter().rev() {
+                let _ = conn
+                    .broker
+                    .delete_queue(None, None, vhost, &created, false, false, false);
+            }
+            let _ = conn.broker.delete_exchange(None, vhost, name, false);
             return map_amqp_error(&e);
+        }
+        if !existed_before {
+            created_partitions.push(part.clone());
         }
         let mut bind_args = FieldTable::new();
         bind_args.insert(
@@ -1779,15 +1984,17 @@ fn handle_create_super_stream(
             .broker
             .bind_queue(None, None, vhost, part, name, key, bind_args)
         {
+            for created in created_partitions.into_iter().rev() {
+                let _ = conn
+                    .broker
+                    .delete_queue(None, None, vhost, &created, false, false, false);
+            }
+            let _ = conn.broker.delete_exchange(None, vhost, name, false);
             return map_amqp_error(&e);
         }
     }
 
-    if already_exists {
-        ResponseCode::StreamAlreadyExists
-    } else {
-        ResponseCode::Ok
-    }
+    ResponseCode::Ok
 }
 
 fn handle_delete_super_stream(conn: &ConnectionState, name: &str) -> ResponseCode {

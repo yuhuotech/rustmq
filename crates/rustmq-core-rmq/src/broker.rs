@@ -3755,9 +3755,72 @@ impl RabbitMqBroker {
         Ok(Some(seq))
     }
 
+    /// Atomically deduplicates a named stream publisher entry (or sub-entry batch) by
+    /// `publishing_id`, appends all payloads if unseen, and monotonically persists `last_seq`
+    /// under the stream's per-stream dedup lock. Returns `Ok(true)` if newly appended, `Ok(false)`
+    /// if deduplicated (`publishing_id <= last_seq`), or `Err` if append or KV commit fails.
+    pub async fn stream_append_dedup(
+        &self,
+        vhost: &str,
+        queue: &str,
+        publisher_ref: &str,
+        publishing_id: u64,
+        properties: BasicProperties,
+        entries: &[Bytes],
+    ) -> RmqResult<bool> {
+        validate_no_nul("vhost name", vhost, 60, 40)?;
+        validate_no_nul("stream name", queue, 60, 40)?;
+        validate_no_nul("publisher reference", publisher_ref, 60, 40)?;
+        let stream = self.get_stream_log(vhost, queue, 60, 40)?;
+        let _dedup_guard = stream.pub_dedup_lock().lock().await;
+
+        let key = key_stream_pub_seq(vhost, queue, publisher_ref);
+        let prev_seq = self
+            .kv
+            .get(KvNamespace::RabbitMqQueueState, &key)?
+            .filter(|raw| raw.len() == 8)
+            .map(|raw| {
+                u64::from_be_bytes([
+                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                ])
+            });
+        if prev_seq.is_some_and(|prev| publishing_id <= prev) {
+            return Ok(false);
+        }
+
+        for body in entries {
+            stream.append("", queue, &properties, body).await?;
+        }
+
+        let next_seq = prev_seq.map_or(publishing_id, |prev| prev.max(publishing_id));
+        self.kv
+            .put(KvNamespace::RabbitMqQueueState, &key, &next_seq.to_be_bytes())?;
+
+        let mut events = Vec::new();
+        {
+            let mut state = self.state.lock();
+            if let Some(q) = state.queues.get_mut(&(vhost.to_owned(), queue.to_owned())) {
+                q.messages_published += entries.len() as u64;
+                q.touch();
+            }
+            self.dispatch_stream_queue_locked(&mut state, vhost, queue, &stream, &mut events);
+        }
+        flush_events(events);
+        Ok(true)
+    }
+
     pub fn stream_subscribe_notify(&self, vhost: &str, queue: &str) -> RmqResult<Arc<Notify>> {
         let stream = self.get_stream_log(vhost, queue, 60, 20)?;
         Ok(stream.notify_handle())
+    }
+
+    /// Returns the monotonic instance ID of the currently live `StreamQueueLog` for `(vhost, queue)`,
+    /// allowing subscribers to detect delete-and-recreate races reliably.
+    pub fn stream_instance_id(&self, vhost: &str, queue: &str) -> Option<u64> {
+        self.streams
+            .read()
+            .get(&(vhost.to_owned(), queue.to_owned()))
+            .map(|s| s.instance_id())
     }
 
     pub fn stream_info(&self, vhost: &str, queue: &str) -> RmqResult<StreamInfo> {
