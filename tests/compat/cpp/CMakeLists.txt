@@ -6,11 +6,30 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(RABBITMQ REQUIRED IMPORTED_TARGET librabbitmq)
-pkg_check_modules(PROTON IMPORTED_TARGET libqpid-proton-proactor libqpid-proton-core)
+pkg_check_modules(PROTON libqpid-proton-proactor libqpid-proton-core)
 if(PROTON_FOUND)
-    set(PROTON_LINK_TARGETS PkgConfig::PROTON)
+    # Ubuntu's libqpid-proton11-dev .pc file sets prefix=${pcfiledir}/../.. under multiarch
+    # pkgconfig, which expands to non-existent /usr/lib/include and breaks IMPORTED_TARGET.
+    set(PROTON_VALID_INCLUDE_DIRS "")
+    foreach(_dir IN LISTS PROTON_INCLUDE_DIRS)
+        if(EXISTS "${_dir}")
+            list(APPEND PROTON_VALID_INCLUDE_DIRS "${_dir}")
+        endif()
+    endforeach()
+    find_path(PROTON_FALLBACK_INCLUDE_DIR proton/proactor.h
+        HINTS ${PROTON_VALID_INCLUDE_DIRS} /opt/homebrew/include /usr/local/include /usr/include)
+    if(PROTON_FALLBACK_INCLUDE_DIR)
+        list(APPEND PROTON_VALID_INCLUDE_DIRS "${PROTON_FALLBACK_INCLUDE_DIR}")
+    endif()
+    list(REMOVE_DUPLICATES PROTON_VALID_INCLUDE_DIRS)
+    if(PROTON_LINK_LIBRARIES)
+        set(PROTON_LINK_TARGETS ${PROTON_LINK_LIBRARIES})
+    else()
+        set(PROTON_LINK_TARGETS ${PROTON_LIBRARIES})
+    endif()
 else()
     find_package(Proton REQUIRED COMPONENTS Core Proactor)
+    set(PROTON_VALID_INCLUDE_DIRS "")
     set(PROTON_LINK_TARGETS Proton::proactor Proton::core)
 endif()
 pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
@@ -33,7 +52,10 @@ add_executable(rustmq_compat_cpp
     test_management.cpp
 )
 target_compile_options(rustmq_compat_cpp PRIVATE -Wall -Wextra)
-target_include_directories(rustmq_compat_cpp PRIVATE ${PAHO_MQTT_INCLUDE_DIR})
+target_include_directories(rustmq_compat_cpp PRIVATE
+    ${PAHO_MQTT_INCLUDE_DIR}
+    ${PROTON_VALID_INCLUDE_DIRS}
+)
 target_link_libraries(rustmq_compat_cpp PRIVATE
     PkgConfig::RABBITMQ
     ${PROTON_LINK_TARGETS}
