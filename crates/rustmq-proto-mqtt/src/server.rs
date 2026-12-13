@@ -1218,6 +1218,7 @@ where
         outbound_qos1: HashMap::new(),
         outbound_qos2,
         pending_retained: VecDeque::new(),
+        pending_broker_deliveries: VecDeque::new(),
         next_packet_id: restored_next_packet_id,
         will: connect.will,
         broker: Arc::clone(&broker),
@@ -1761,6 +1762,7 @@ struct MqttSession {
     outbound_qos1: HashMap<u16, Option<u64>>,
     outbound_qos2: HashMap<u16, OutboundQos2State>,
     pending_retained: VecDeque<(RetainedMessage, QoS, Option<u32>)>,
+    pending_broker_deliveries: VecDeque<DeliveredMessage>,
     next_packet_id: u16,
     will: Option<LastWill>,
     broker: Arc<RabbitMqBroker>,
@@ -1768,14 +1770,21 @@ struct MqttSession {
 }
 
 impl MqttSession {
+    fn receive_maximum_reached(&self) -> bool {
+        self.client_receive_maximum.is_some_and(|rm| {
+            self.outbound_qos1.len() + self.outbound_qos2.len() >= usize::from(rm)
+        })
+    }
+
     /// Synchronizes the underlying AMQP channel global prefetch & flow gate with MQTT 5.0 §4.9
     /// Receive Maximum accounting.
     ///
     /// Channel `global_prefetch_count` (`set_qos(..., global = true)`) dynamically governs the
     /// active `QOS1_CONSUMER_TAG` on every dispatch (`QOS0_CONSUMER_TAG` is `no_ack = true` and
     /// never enters `ch.unacked`). Subtracting non-broker in-flight items (`AwaitPubComp` and
-    /// retained QoS 1/2 publishes) — and pausing broker dispatch while `pending_retained` is
-    /// queued — ensures total outbound QoS 1+2 in-flight packets never exceed `Receive Maximum`.
+    /// retained QoS 1/2 publishes) — and pausing broker dispatch while `pending_retained` or
+    /// `pending_broker_deliveries` is queued — ensures total outbound QoS 1+2 in-flight packets
+    /// never exceed `Receive Maximum`.
     fn refresh_receive_maximum_flow(&mut self) {
         let Some(rm) = self.client_receive_maximum else {
             return;
@@ -1796,11 +1805,12 @@ impl MqttSession {
                     )
                 })
                 .count();
-        let remaining_broker_quota = if !self.pending_retained.is_empty() {
-            0
-        } else {
-            usize::from(rm).saturating_sub(non_broker_inflight)
-        };
+        let remaining_broker_quota =
+            if !self.pending_retained.is_empty() || !self.pending_broker_deliveries.is_empty() {
+                0
+            } else {
+                usize::from(rm).saturating_sub(non_broker_inflight)
+            };
         if remaining_broker_quota == 0 {
             if !self.channel_flow_paused
                 && self
@@ -1831,13 +1841,11 @@ impl MqttSession {
         }
     }
 
-    /// Delivers queued retained messages while respecting MQTT 5.0 `Receive Maximum` for QoS 1/2.
-    async fn drain_pending_retained<W: AsyncWrite + Unpin>(&mut self, writer: &mut W) -> Result<()> {
+    /// Delivers queued retained messages and deferred broker deliveries while strictly enforcing
+    /// MQTT 5.0 `Receive Maximum` for every QoS 1/2 outbound PUBLISH.
+    async fn drain_pending_outbound<W: AsyncWrite + Unpin>(&mut self, writer: &mut W) -> Result<()> {
         while let Some((_, deliver_qos, _)) = self.pending_retained.front() {
-            if *deliver_qos >= QoS::AtLeastOnce
-                && let Some(rm) = self.client_receive_maximum
-                && self.outbound_qos1.len() + self.outbound_qos2.len() >= usize::from(rm)
-            {
+            if *deliver_qos >= QoS::AtLeastOnce && self.receive_maximum_reached() {
                 break;
             }
             let (retained_msg, deliver_qos, matched_sub_id) =
@@ -1863,6 +1871,13 @@ impl MqttSession {
                 None,
             )
             .await?;
+        }
+        while !self.receive_maximum_reached() {
+            let Some(delivered) = self.pending_broker_deliveries.pop_front() else {
+                break;
+            };
+            self.deliver_broker_message(delivered, writer, false)
+                .await?;
         }
         self.refresh_receive_maximum_flow();
         Ok(())
@@ -2026,8 +2041,10 @@ impl MqttSession {
                             .broker
                             .basic_ack(self.conn_id, CHANNEL_ID, delivery_tag, false);
                     }
-                    if !self.pending_retained.is_empty() {
-                        self.drain_pending_retained(writer).await?;
+                    if !self.pending_retained.is_empty()
+                        || !self.pending_broker_deliveries.is_empty()
+                    {
+                        self.drain_pending_outbound(writer).await?;
                     }
                 }
                 Ok(ClientAction::Continue)
@@ -2048,7 +2065,7 @@ impl MqttSession {
                 ) {
                     self.outbound_qos2.remove(&comp.packet_id);
                     let _ = self.sync_persistent_session_snapshot(true);
-                    self.drain_pending_retained(writer).await?;
+                    self.drain_pending_outbound(writer).await?;
                 }
                 Ok(ClientAction::Continue)
             }
@@ -2324,8 +2341,8 @@ impl MqttSession {
                 {
                     let _ = self.broker.basic_ack(self.conn_id, CHANNEL_ID, tag, false);
                 }
-                if !self.pending_retained.is_empty() {
-                    self.drain_pending_retained(writer).await?;
+                if !self.pending_retained.is_empty() || !self.pending_broker_deliveries.is_empty() {
+                    self.drain_pending_outbound(writer).await?;
                 }
             }
             return Ok(());
@@ -2503,7 +2520,7 @@ impl MqttSession {
         .await?;
 
         self.pending_retained.extend(retained_to_deliver);
-        self.drain_pending_retained(writer).await?;
+        self.drain_pending_outbound(writer).await?;
 
         Ok(())
     }
@@ -2694,6 +2711,15 @@ impl MqttSession {
         delivered: DeliveredMessage,
         writer: &mut W,
     ) -> Result<()> {
+        self.deliver_broker_message(delivered, writer, true).await
+    }
+
+    async fn deliver_broker_message<W: AsyncWrite + Unpin>(
+        &mut self,
+        delivered: DeliveredMessage,
+        writer: &mut W,
+        allow_defer: bool,
+    ) -> Result<()> {
         let needs_broker_ack = delivered.consumer_tag == QOS1_CONSUMER_TAG;
         let headers = delivered.properties.headers.as_ref();
 
@@ -2805,6 +2831,18 @@ impl MqttSession {
             .unwrap_or(QoS::ExactlyOnce);
 
         let effective_qos = publish_qos.min(sub_qos);
+
+        // Enforce MQTT 5.0 §4.9 Receive Maximum strictly at the wire egress boundary even when
+        // deliveries were already buffered in `event_rx` before channel flow was paused (e.g.
+        // pipelined SUBSCRIBE with retained QoS 1/2 messages alongside queued offline deliveries).
+        if allow_defer
+            && effective_qos >= QoS::AtLeastOnce
+            && (self.receive_maximum_reached() || !self.pending_broker_deliveries.is_empty())
+        {
+            self.pending_broker_deliveries.push_back(delivered);
+            self.refresh_receive_maximum_flow();
+            return Ok(());
+        }
 
         let orig_retain = headers
             .and_then(|h| h.get(HDR_MQTT_RETAIN))

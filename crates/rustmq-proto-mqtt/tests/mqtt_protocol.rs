@@ -4264,6 +4264,127 @@ async fn r3_self_review_mqtt_receive_maximum_qos2_and_payload_format_invalid() {
     };
     assert_eq!(r2.payload.as_ref(), b"ret-2");
 
+    // 6. Pipelined CONNECT + SUBSCRIBE(retained QoS 1) while an offline QoS 1 message is already
+    //    queued in the persistent session must NEVER exceed Receive Maximum = 1.
+    let mut pipe_conn = connect_pkt(ProtocolVersion::V5, "rm1-pipe-offline", false);
+    pipe_conn.properties.session_expiry_interval = Some(3600);
+    pipe_conn.properties.receive_maximum = Some(1);
+    let (mut p_sub1, p_ack1) = MqttTestClient::connect(env.addr, pipe_conn.clone()).await;
+    assert_eq!(p_ack1.code, reason_v5::SUCCESS);
+    p_sub1
+        .send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple("pipe/offline", QoS::AtLeastOnce)],
+        }))
+        .await;
+    let _ = p_sub1.recv().await; // SUBACK
+    p_sub1
+        .send(&MqttPacket::Disconnect(DisconnectPacket::default()))
+        .await;
+    drop(p_sub1);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Queue 1 offline QoS 1 message while client is offline, plus 1 retained QoS 1 message on another topic.
+    pub_cli
+        .send(&MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            topic: "pipe/offline".into(),
+            packet_id: Some(41),
+            properties: MqttProperties::default(),
+            payload: Bytes::from_static(b"offline-msg"),
+        }))
+        .await;
+    assert!(matches!(pub_cli.recv().await, MqttPacket::PubAck(_)));
+    pub_cli
+        .send(&MqttPacket::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtLeastOnce,
+            retain: true,
+            topic: "pipe/ret".into(),
+            packet_id: Some(42),
+            properties: MqttProperties::default(),
+            payload: Bytes::from_static(b"pipe-ret-msg"),
+        }))
+        .await;
+    assert!(matches!(pub_cli.recv().await, MqttPacket::PubAck(_)));
+
+    // Reconnect and pipeline CONNECT + SUBSCRIBE("pipe/ret", QoS 1) in a single TCP write!
+    let mut raw_stream = TcpStream::connect(env.addr).await.unwrap();
+    let mut pipelined = Vec::new();
+    pipelined.extend_from_slice(
+        &encode_packet_to_bytes(&MqttPacket::Connect(Box::new(pipe_conn)), ProtocolVersion::V5)
+            .unwrap(),
+    );
+    pipelined.extend_from_slice(
+        &encode_packet_to_bytes(
+            &MqttPacket::Subscribe(SubscribePacket {
+                packet_id: 2,
+                properties: MqttProperties::default(),
+                filters: vec![SubscribeFilter::simple("pipe/ret", QoS::AtLeastOnce)],
+            }),
+            ProtocolVersion::V5,
+        )
+        .unwrap(),
+    );
+    raw_stream.write_all(&pipelined).await.unwrap();
+    let mut pipe_cli = MqttTestClient {
+        stream: raw_stream,
+        buf: BytesMut::new(),
+        version: ProtocolVersion::V5,
+    };
+    let MqttPacket::ConnAck(pa2) = pipe_cli.recv().await else {
+        panic!("expected CONNACK on pipelined reconnect");
+    };
+    assert_eq!(pa2.code, reason_v5::SUCCESS);
+
+    // Collect packets until we see the 1st QoS 1 PUBLISH (SUBACK may arrive before or after depending on order).
+    let mut first_pub = None;
+    let mut saw_suback = false;
+    while first_pub.is_none() || !saw_suback {
+        match pipe_cli.recv().await {
+            MqttPacket::SubAck(_) => saw_suback = true,
+            MqttPacket::Publish(p) => {
+                assert!(
+                    first_pub.is_none(),
+                    "must NOT receive a 2nd unacked QoS 1 PUBLISH while Receive Maximum=1!"
+                );
+                first_pub = Some(p);
+            }
+            other => panic!("unexpected packet during pipelined Receive Maximum=1 test: {other:?}"),
+        }
+    }
+    let first_pub = first_pub.unwrap();
+    assert!(
+        timeout(Duration::from_millis(120), pipe_cli.recv())
+            .await
+            .is_err(),
+        "2nd QoS 1 PUBLISH (offline vs retained) must wait until PUBACK frees Receive Maximum=1"
+    );
+    pipe_cli
+        .send(&MqttPacket::PubAck(PubAckLike::success(
+            first_pub.packet_id.unwrap(),
+        )))
+        .await;
+    let MqttPacket::Publish(second_pub) = timeout(IO_TIMEOUT, pipe_cli.recv())
+        .await
+        .expect("2nd QoS 1 PUBLISH must arrive after PUBACK")
+    else {
+        panic!("expected 2nd QoS 1 PUBLISH");
+    };
+    let mut got = vec![first_pub.payload, second_pub.payload];
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            Bytes::from_static(b"offline-msg"),
+            Bytes::from_static(b"pipe-ret-msg")
+        ]
+    );
+
+    drop(pipe_cli);
     drop(ret_cli);
     drop(sub2_cli);
     drop(sub_cli);
