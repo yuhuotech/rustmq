@@ -1169,7 +1169,10 @@ where
                 break 'session_loop;
             }
             res = kick_rx.changed() => {
-                if res.is_ok() && *kick_rx.borrow() {
+                if res.is_err() {
+                    break 'session_loop;
+                }
+                if *kick_rx.borrow() {
                     debug!(client_id = %client_id, "MQTT client taken over by newer connection");
                     if version.is_v5() {
                         let _ = write_packet_out(
@@ -1190,7 +1193,10 @@ where
                     None => std::future::pending().await,
                 }
             } => {
-                if res.is_ok() && force_close_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                if res.is_err() {
+                    break 'session_loop;
+                }
+                if force_close_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
                     debug!(client_id = %client_id, "MQTT connection force-closed by broker");
                     if version.is_v5() {
                         let _ = write_packet_out(

@@ -1719,8 +1719,9 @@ async fn stomp_fixes_temp_queue_explicit_sub_tx_side_effects_in_tx_conflict_tx_c
         assert_eq!(err.command, StompCommand::Error);
         assert!(
             h.broker
-                .get_queue_stats("/", "stomp-subscription-leak-sub")
-                .is_none(),
+                .list_queues(Some("/"))
+                .iter()
+                .all(|q| !q.meta.name.starts_with("stomp-subscription-")),
             "failed bind_queue must delete newly declared durable subscription queue"
         );
     }
@@ -2796,6 +2797,241 @@ async fn stomp_blocks_cross_version_content_length_smuggling_and_empty_sanitized
             .await;
         let err = pub12.read_frame().await;
         assert_eq!(err.command, StompCommand::Error);
+    }
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn stomp_durable_topic_subs_isolate_destinations_headers_exchange_binds_and_send_queue_args_apply() {
+    let h = TestHarness::start().await;
+
+    // 1. Two durable /topic/ subscriptions using the SAME id="dup-id" on different topics
+    //    must get distinct backing queues so /topic/alpha never leaks to /topic/beta.
+    {
+        let (mut sub_a, _) = StompTestClient::connect_v12(h.addr).await;
+        let (mut sub_b, _) = StompTestClient::connect_v12(h.addr).await;
+        sub_a
+            .send_frame(
+                &StompFrame::new(StompCommand::Subscribe)
+                    .with_header("id", "dup-id")
+                    .with_header("destination", "/topic/alpha")
+                    .with_header("durable", "true")
+                    .with_header("auto-delete", "false")
+                    .with_header("receipt", "ra"),
+            )
+            .await;
+        assert_eq!(sub_a.read_frame().await.command, StompCommand::Receipt);
+
+        sub_b
+            .send_frame(
+                &StompFrame::new(StompCommand::Subscribe)
+                    .with_header("id", "dup-id")
+                    .with_header("destination", "/topic/beta")
+                    .with_header("durable", "true")
+                    .with_header("auto-delete", "false")
+                    .with_header("receipt", "rb"),
+            )
+            .await;
+        assert_eq!(sub_b.read_frame().await.command, StompCommand::Receipt);
+
+        let (mut pub_c, _) = StompTestClient::connect_v12(h.addr).await;
+        for body in [b"only-for-alpha-1".as_slice(), b"only-for-alpha-2".as_slice()] {
+            pub_c
+                .send_frame(
+                    &StompFrame::new(StompCommand::Send)
+                        .with_header("destination", "/topic/alpha")
+                        .with_header("receipt", "rpub")
+                        .with_body(Bytes::copy_from_slice(body)),
+                )
+                .await;
+            assert_eq!(pub_c.read_frame().await.command, StompCommand::Receipt);
+        }
+
+        let msg_a1 = sub_a.read_frame().await;
+        let msg_a2 = sub_a.read_frame().await;
+        assert_eq!(msg_a1.command, StompCommand::Message);
+        assert_eq!(msg_a2.command, StompCommand::Message);
+        assert_eq!(msg_a1.body, Bytes::from_static(b"only-for-alpha-1"));
+        assert_eq!(msg_a2.body, Bytes::from_static(b"only-for-alpha-2"));
+        assert!(
+            sub_b.try_read_frame(Duration::from_millis(200)).await.is_none(),
+            "durable /topic/beta subscriber with same id must NOT receive /topic/alpha messages"
+        );
+    }
+
+    // 2. SUBSCRIBE to headers exchange (amq.headers) must pass x-match and custom binding headers.
+    {
+        let (mut sub_h, _) = StompTestClient::connect_v12(h.addr).await;
+        sub_h
+            .send_frame(
+                &StompFrame::new(StompCommand::Subscribe)
+                    .with_header("id", "hdr-sub")
+                    .with_header("destination", "/exchange/amq.headers")
+                    .with_header("x-match", "all")
+                    .with_header("format", "pdf")
+                    .with_header("receipt", "rh"),
+            )
+            .await;
+        assert_eq!(sub_h.read_frame().await.command, StompCommand::Receipt);
+
+        let (mut pub_h, _) = StompTestClient::connect_v12(h.addr).await;
+        pub_h
+            .send_frame(
+                &StompFrame::new(StompCommand::Send)
+                    .with_header("destination", "/exchange/amq.headers")
+                    .with_header("format", "csv")
+                    .with_body(Bytes::from_static(b"wrong-format")),
+            )
+            .await;
+        pub_h
+            .send_frame(
+                &StompFrame::new(StompCommand::Send)
+                    .with_header("destination", "/exchange/amq.headers")
+                    .with_header("format", "pdf")
+                    .with_header("receipt", "rpdf")
+                    .with_body(Bytes::from_static(b"right-pdf")),
+            )
+            .await;
+        assert_eq!(pub_h.read_frame().await.command, StompCommand::Receipt);
+
+        let got = sub_h.read_frame().await;
+        assert_eq!(got.command, StompCommand::Message);
+        assert_eq!(
+            got.body,
+            Bytes::from_static(b"right-pdf"),
+            "headers exchange binding must filter by x-match/format headers"
+        );
+    }
+
+    // 3. SEND to /queue/<name> with x-max-length=1 must apply queue declaration arguments.
+    {
+        let (mut pub_q, _) = StompTestClient::connect_v12(h.addr).await;
+        for payload in [b"first".as_slice(), b"second".as_slice()] {
+            pub_q
+                .send_frame(
+                    &StompFrame::new(StompCommand::Send)
+                        .with_header("destination", "/queue/send.args.max1")
+                        .with_header("x-max-length", "1")
+                        .with_header("receipt", "rq")
+                        .with_body(Bytes::copy_from_slice(payload)),
+                )
+                .await;
+            assert_eq!(pub_q.read_frame().await.command, StompCommand::Receipt);
+        }
+        let stats = h
+            .broker
+            .get_queue_stats("/", "send.args.max1")
+            .expect("queue created");
+        assert_eq!(
+            stats.messages_ready, 1,
+            "SEND x-max-length=1 must be passed into queue declaration arguments"
+        );
+    }
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn stomp_tx_memory_cap_counts_headers_temp_queue_regex_perm_and_force_close_drop() {
+    let h = TestHarness::start().await;
+
+    // 1. User whose configure/read/write regex only allows standard 32-hex amq.gen- names and req.q
+    //    must succeed when committing a TX SEND with reply-to:/temp-queue/r1.
+    h.broker
+        .put_user("strict_temp", Some("pass"), None, vec![])
+        .unwrap();
+    h.broker
+        .set_permission(rustmq_core_rmq::PermissionMeta {
+            user: "strict_temp".into(),
+            vhost: "/".into(),
+            configure: r"^(req\.q|amq\.gen-[0-9a-f]+)$".into(),
+            write: r"^(req\.q|amq\.gen-[0-9a-f]+)$".into(),
+            read: r"^(req\.q|amq\.gen-[0-9a-f]+)$".into(),
+        })
+        .unwrap();
+    {
+        let mut c = StompTestClient::connect_raw(h.addr).await;
+        c.send_frame(
+            &StompFrame::new(StompCommand::Connect)
+                .with_header("accept-version", "1.2")
+                .with_header("host", "/")
+                .with_header("login", "strict_temp")
+                .with_header("passcode", "pass")
+                .with_header("heart-beat", "0,0"),
+        )
+        .await;
+        let connected = c.read_frame().await;
+        assert_eq!(connected.command, StompCommand::Connected);
+        c.send_frame(&StompFrame::new(StompCommand::Begin).with_header("transaction", "tx-r"))
+            .await;
+        c.send_frame(
+            &StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/queue/req.q")
+                .with_header("reply-to", "/temp-queue/r1")
+                .with_header("transaction", "tx-r")
+                .with_body(Bytes::from_static(b"req-body")),
+        )
+        .await;
+        c.send_frame(
+            &StompFrame::new(StompCommand::Commit)
+                .with_header("transaction", "tx-r")
+                .with_header("receipt", "rc"),
+        )
+        .await;
+        let resp = c.read_frame().await;
+        assert_eq!(
+            resp.command,
+            StompCommand::Receipt,
+            "strict 32-hex amq.gen regex permission must allow TX temp-queue pre-validation: {resp:?}"
+        );
+    }
+
+    // 2. TX memory cap must count custom headers (not just body.len()): 1200 frames x 60 KiB header > 64 MiB.
+    {
+        let (mut c, _) = StompTestClient::connect_v12(h.addr).await;
+        c.send_frame(&StompFrame::new(StompCommand::Begin).with_header("transaction", "tx-hdr"))
+            .await;
+        let big_hdr = "h".repeat(60 * 1024);
+        let mut hit_error = false;
+        for i in 0..1200 {
+            let f = StompFrame::new(StompCommand::Send)
+                .with_header("destination", "/queue/tx.hdr.cap")
+                .with_header("transaction", "tx-hdr")
+                .with_header("x-bloat", big_hdr.clone())
+                .with_header("receipt", format!("rh-{i}"))
+                .with_body(Bytes::from_static(b"x"));
+            c.send_frame(&f).await;
+            let reply = c.read_frame().await;
+            if reply.command == StompCommand::Error {
+                hit_error = true;
+                break;
+            }
+        }
+        assert!(
+            hit_error,
+            "STOMP transaction byte cap must include header/property bytes, not just body.len()"
+        );
+    }
+
+    // 3. Dropping broker connection entry (closing force_close_tx without sending true) must
+    //    terminate the STOMP connection loop cleanly instead of busy-spinning.
+    {
+        let (mut c, _) = StompTestClient::connect_v12(h.addr).await;
+        let conn_id = h
+            .broker
+            .list_connections()
+            .into_iter()
+            .last()
+            .expect("active stomp connection")
+            .id;
+        h.broker.close_connection(conn_id);
+        let mut eof_buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(2), c.stream.read(&mut eof_buf))
+            .await
+            .expect("STOMP session must exit cleanly when force_close_tx is dropped (no busy-spin)")
+            .unwrap();
+        assert_eq!(n, 0, "expected clean TCP EOF after broker dropped connection");
     }
 
     h.shutdown().await;

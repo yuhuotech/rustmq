@@ -7,8 +7,8 @@ use bytes::{Bytes, BytesMut};
 use rustmq_common::Result;
 use rustmq_core_rmq::{
     BasicProperties, ChannelEvent, ConnectionRegistration, ConsumeOptions, DeliveredMessage,
-    FieldTable, FieldValue, PermissionKind, PublishRequest, QueueDeclareOptions, RabbitMqBroker,
-    RmqResult, reply_code,
+    ExchangeType, FieldTable, FieldValue, PermissionKind, PublishRequest, QueueDeclareOptions,
+    RabbitMqBroker, RmqResult, reply_code,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::net::TcpListener;
@@ -35,6 +35,10 @@ const READ_BUF_CAPACITY: usize = 16 * 1024;
 
 /// Maximum time to wait for the initial `CONNECT` / `STOMP` frame after TCP accept.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum time allowed for a single STOMP socket write/flush before disconnecting a stalled peer.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Representative `amq.gen-<32hex>` queue name used when pre-validating temp-queue permissions.
+const TEMP_QUEUE_PERM_SAMPLE: &str = "amq.gen-00000000000000000000000000000000";
 /// Maximum concurrent open transactions per STOMP connection.
 const MAX_STOMP_TRANSACTIONS: usize = 64;
 /// Maximum buffered actions per STOMP transaction.
@@ -275,6 +279,7 @@ struct SendQueueOverride {
     durable: bool,
     auto_delete: bool,
     exclusive: bool,
+    arguments: FieldTable,
 }
 
 #[derive(Debug, Clone)]
@@ -284,6 +289,66 @@ struct PreparedSend {
     reply_to_temp_queue: Option<String>,
     body: Bytes,
     queue_override: SendQueueOverride,
+}
+
+impl PreparedSend {
+    fn estimated_bytes(&self) -> usize {
+        let mut total = self.body.len();
+        total = total.saturating_add(match &self.destination {
+            StompDestination::Queue(s)
+            | StompDestination::AmqQueue(s)
+            | StompDestination::Topic(s)
+            | StompDestination::TempQueue(s)
+            | StompDestination::ReplyQueue(s) => s.len(),
+            StompDestination::Exchange {
+                exchange,
+                routing_key,
+            } => exchange.len().saturating_add(routing_key.len()),
+        });
+        if let Some(ref rq) = self.reply_to_temp_queue {
+            total = total.saturating_add(rq.len());
+        }
+        total = total.saturating_add(estimated_properties_bytes(&self.properties));
+        total = total.saturating_add(estimated_field_table_bytes(&self.queue_override.arguments));
+        total
+    }
+}
+
+fn estimated_field_table_bytes(table: &FieldTable) -> usize {
+    table.iter().fold(0usize, |acc, (k, v)| {
+        let vlen = match v {
+            FieldValue::LongString(s) => s.len(),
+            FieldValue::ByteArray(b) => b.len(),
+            FieldValue::FieldTable(sub) => estimated_field_table_bytes(sub),
+            _ => 8,
+        };
+        acc.saturating_add(k.len()).saturating_add(vlen)
+    })
+}
+
+fn estimated_properties_bytes(props: &BasicProperties) -> usize {
+    let mut total = 0usize;
+    for s in [
+        &props.content_type,
+        &props.content_encoding,
+        &props.correlation_id,
+        &props.reply_to,
+        &props.expiration,
+        &props.message_id,
+        &props.kind,
+        &props.user_id,
+        &props.app_id,
+        &props.cluster_id,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        total = total.saturating_add(s.len());
+    }
+    if let Some(ref hdrs) = props.headers {
+        total = total.saturating_add(estimated_field_table_bytes(hdrs));
+    }
+    total
 }
 
 #[derive(Debug, Clone)]
@@ -566,6 +631,8 @@ impl StompSession {
         let mut props = BasicProperties::default();
         let mut reply_to_temp_queue: Option<String> = None;
         let mut custom_headers = FieldTable::new();
+        let mut queue_args = FieldTable::new();
+        let is_queue_dest = matches!(destination, StompDestination::Queue(_));
         let mut seen_keys: HashSet<&str> = HashSet::new();
 
         let mut explicit_durable: Option<bool> = None;
@@ -575,6 +642,9 @@ impl StompSession {
         for (k, v) in &frame.headers {
             // STOMP 1.1/1.2: only the first occurrence of repeated headers is used.
             if !seen_keys.insert(k.as_str()) {
+                continue;
+            }
+            if is_queue_dest && try_parse_queue_argument(k, v, &mut queue_args)? {
                 continue;
             }
             match k.as_str() {
@@ -678,12 +748,14 @@ impl StompSession {
 
         let has_explicit_flags = explicit_durable.is_some()
             || explicit_auto_delete.is_some()
-            || explicit_exclusive.is_some();
+            || explicit_exclusive.is_some()
+            || !queue_args.is_empty();
         let queue_override = SendQueueOverride {
             has_explicit_flags,
             durable: explicit_durable.unwrap_or(true),
             auto_delete: explicit_auto_delete.unwrap_or(false),
             exclusive: explicit_exclusive.unwrap_or(false),
+            arguments: queue_args,
         };
 
         Ok(PreparedSend {
@@ -714,7 +786,7 @@ impl StompSession {
                                 durable: prepared.queue_override.durable,
                                 exclusive: prepared.queue_override.exclusive,
                                 auto_delete: prepared.queue_override.auto_delete,
-                                arguments: FieldTable::new(),
+                                arguments: prepared.queue_override.arguments.clone(),
                             },
                         )
                         .map_err(|e| e.text)?;
@@ -798,7 +870,7 @@ impl StompSession {
     fn validate_send_destination(
         &self,
         prepared: &PreparedSend,
-        simulated_queues: &mut HashMap<String, (bool, bool, bool)>,
+        simulated_queues: &mut HashMap<String, (bool, bool, bool, FieldTable)>,
     ) -> std::result::Result<(), String> {
         if let Some(temp_name) = prepared.reply_to_temp_queue.as_deref() {
             let has_live_temp = self.temp_queues.get(temp_name).is_some_and(|e| {
@@ -812,7 +884,7 @@ impl StompSession {
                         Some(self.conn_id),
                         Some(&self.user),
                         &self.vhost,
-                        "amq.gen-",
+                        TEMP_QUEUE_PERM_SAMPLE,
                         PermissionKind::Configure,
                         (50, 10),
                     )
@@ -822,7 +894,7 @@ impl StompSession {
                         Some(self.conn_id),
                         Some(&self.user),
                         &self.vhost,
-                        "amq.gen-",
+                        TEMP_QUEUE_PERM_SAMPLE,
                         PermissionKind::Read,
                         (60, 20),
                     )
@@ -831,13 +903,14 @@ impl StompSession {
         }
         match &prepared.destination {
             StompDestination::Queue(name) => {
-                if let Some(&(sim_durable, sim_exclusive, sim_auto_delete)) =
+                if let Some((sim_durable, sim_exclusive, sim_auto_delete, sim_args)) =
                     simulated_queues.get(name)
                 {
                     if prepared.queue_override.has_explicit_flags
-                        && (prepared.queue_override.durable != sim_durable
-                            || prepared.queue_override.exclusive != sim_exclusive
-                            || prepared.queue_override.auto_delete != sim_auto_delete)
+                        && (prepared.queue_override.durable != *sim_durable
+                            || prepared.queue_override.exclusive != *sim_exclusive
+                            || prepared.queue_override.auto_delete != *sim_auto_delete
+                            || prepared.queue_override.arguments != *sim_args)
                     {
                         return Err(format!(
                             "PRECONDITION_FAILED - inequivalent queue declaration for '{name}' within transaction"
@@ -861,7 +934,7 @@ impl StompSession {
                         durable: prepared.queue_override.durable,
                         exclusive: prepared.queue_override.exclusive,
                         auto_delete: prepared.queue_override.auto_delete,
-                        arguments: FieldTable::new(),
+                        arguments: prepared.queue_override.arguments.clone(),
                     }
                 } else if exists {
                     QueueDeclareOptions {
@@ -889,7 +962,12 @@ impl StompSession {
                 if !exists {
                     simulated_queues.insert(
                         name.clone(),
-                        (decl_opts.durable, decl_opts.exclusive, decl_opts.auto_delete),
+                        (
+                            decl_opts.durable,
+                            decl_opts.exclusive,
+                            decl_opts.auto_delete,
+                            decl_opts.arguments,
+                        ),
                     );
                 }
                 self.broker
@@ -972,7 +1050,7 @@ impl StompSession {
                             Some(self.conn_id),
                             Some(&self.user),
                             &self.vhost,
-                            "amq.gen-",
+                            TEMP_QUEUE_PERM_SAMPLE,
                             PermissionKind::Configure,
                             (50, 10),
                         )
@@ -982,7 +1060,7 @@ impl StompSession {
                             self.conn_id,
                             CONTROL_CHANNEL_ID,
                             "",
-                            "amq.gen-",
+                            TEMP_QUEUE_PERM_SAMPLE,
                             &prepared.properties,
                         )
                         .map_err(|e| e.text)
@@ -1004,8 +1082,8 @@ impl StompSession {
     async fn handle_send(&mut self, frame: &StompFrame) -> std::result::Result<(), String> {
         let prepared = self.prepare_send(frame)?;
         if let Some(tx_id) = frame.header("transaction") {
-            let body_len = prepared.body.len();
-            if self.tx_buffered_bytes.saturating_add(body_len) > MAX_STOMP_TX_BYTES {
+            let entry_bytes = prepared.estimated_bytes();
+            if self.tx_buffered_bytes.saturating_add(entry_bytes) > MAX_STOMP_TX_BYTES {
                 return Err("transaction buffer byte limit exceeded".to_owned());
             }
             let Some(actions) = self.transactions.get_mut(tx_id) else {
@@ -1014,7 +1092,7 @@ impl StompSession {
             if actions.len() >= MAX_STOMP_TX_ACTIONS {
                 return Err(format!("transaction '{tx_id}' action limit exceeded"));
             }
-            self.tx_buffered_bytes = self.tx_buffered_bytes.saturating_add(body_len);
+            self.tx_buffered_bytes = self.tx_buffered_bytes.saturating_add(entry_bytes);
             actions.push(StompTxAction::Send(Box::new(prepared)));
             return Ok(());
         }
@@ -1150,6 +1228,7 @@ impl StompSession {
                     "amq.topic",
                     &routing_key,
                     &sub_id,
+                    frame,
                     frame.header("x-queue-name"),
                     explicit_durable,
                     explicit_auto_delete,
@@ -1167,6 +1246,7 @@ impl StompSession {
                     &exchange,
                     &routing_key,
                     &sub_id,
+                    frame,
                     frame.header("x-queue-name"),
                     explicit_durable,
                     explicit_auto_delete,
@@ -1302,6 +1382,7 @@ impl StompSession {
         exchange: &str,
         routing_key: &str,
         sub_id: &str,
+        frame: &StompFrame,
         explicit_queue_name: Option<&str>,
         explicit_durable: Option<bool>,
         explicit_auto_delete: Option<bool>,
@@ -1315,9 +1396,19 @@ impl StompSession {
         let queue_name = if let Some(name) = explicit_queue_name.filter(|s| !s.is_empty()) {
             name.to_owned()
         } else if durable && !auto_delete {
-            format!("stomp-subscription-{sub_id}")
+            durable_subscription_queue_name(exchange, routing_key, sub_id)
         } else {
             String::new()
+        };
+
+        let binding_args = if self
+            .broker
+            .get_exchange(&self.vhost, exchange)
+            .is_some_and(|ex| ex.exchange_type == ExchangeType::Headers)
+        {
+            extract_headers_binding_arguments(frame)
+        } else {
+            FieldTable::new()
         };
 
         let existed_before = !queue_name.is_empty()
@@ -1350,7 +1441,7 @@ impl StompSession {
             &decl.queue,
             exchange,
             routing_key,
-            FieldTable::new(),
+            binding_args,
         ) {
             if !existed_before {
                 let _ = self.broker.delete_queue(
@@ -1515,7 +1606,7 @@ impl StompSession {
         let tx_bytes: usize = actions
             .iter()
             .map(|a| match a {
-                StompTxAction::Send(p) => p.body.len(),
+                StompTxAction::Send(p) => p.estimated_bytes(),
                 _ => 0,
             })
             .sum();
@@ -1523,7 +1614,7 @@ impl StompSession {
 
         // Pre-validate all buffered actions so failures are caught before mutating broker state.
         let mut simulated_resolved: HashSet<(u16, u64)> = HashSet::new();
-        let mut simulated_queues: HashMap<String, (bool, bool, bool)> = HashMap::new();
+        let mut simulated_queues: HashMap<String, (bool, bool, bool, FieldTable)> = HashMap::new();
         for action in &actions {
             match action {
                 StompTxAction::Send(prepared) => {
@@ -1599,7 +1690,7 @@ impl StompSession {
         let tx_bytes: usize = actions
             .iter()
             .map(|a| match a {
-                StompTxAction::Send(p) => p.body.len(),
+                StompTxAction::Send(p) => p.estimated_bytes(),
                 _ => 0,
             })
             .sum();
@@ -1983,13 +2074,24 @@ where
             }
         };
 
+        enum ForceCloseSignal {
+            Forced,
+            Closed,
+            Idle,
+        }
         let force_close_fut = async {
             match &mut force_close_rx {
-                Some(rx) => {
-                    let _ = rx.changed().await;
-                    *rx.borrow()
-                }
-                None => std::future::pending::<bool>().await,
+                Some(rx) => match rx.changed().await {
+                    Ok(()) => {
+                        if *rx.borrow() {
+                            ForceCloseSignal::Forced
+                        } else {
+                            ForceCloseSignal::Idle
+                        }
+                    }
+                    Err(_) => ForceCloseSignal::Closed,
+                },
+                None => std::future::pending::<ForceCloseSignal>().await,
             }
         };
 
@@ -2029,7 +2131,7 @@ where
                             }
                         }
                         if wrote_any {
-                            writer.flush().await?;
+                            flush_writer(&mut writer).await?;
                             last_sent = Instant::now();
                         }
                     }
@@ -2060,8 +2162,8 @@ where
             }
 
             _ = server_hb_sleep => {
-                writer.write_all(b"\n").await?;
-                writer.flush().await?;
+                write_raw_timed(&mut writer, b"\n").await?;
+                flush_writer(&mut writer).await?;
                 last_sent = Instant::now();
             }
 
@@ -2076,15 +2178,19 @@ where
                 break;
             }
 
-            forced = force_close_fut => {
-                if forced {
-                    let err = StompCommandError::new(
-                        "Connection forced closed",
-                        "Connection closed by broker administrator",
-                        None,
-                    );
-                    let _ = write_frame(&mut writer, &err.into_frame(), session.version).await;
-                    break;
+            signal = force_close_fut => {
+                match signal {
+                    ForceCloseSignal::Forced => {
+                        let err = StompCommandError::new(
+                            "Connection forced closed",
+                            "Connection closed by broker administrator",
+                            None,
+                        );
+                        let _ = write_frame(&mut writer, &err.into_frame(), session.version).await;
+                        break;
+                    }
+                    ForceCloseSignal::Closed => break,
+                    ForceCloseSignal::Idle => {}
                 }
             }
 
@@ -2212,13 +2318,32 @@ async fn read_connect_frame<R: AsyncRead + Unpin>(
     }
 }
 
+async fn write_raw_timed<W: AsyncWrite + Unpin>(
+    writer: &mut BufWriter<W>,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(bytes))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "STOMP socket write timed out")
+        })?
+}
+
+async fn flush_writer<W: AsyncWrite + Unpin>(writer: &mut BufWriter<W>) -> std::io::Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, writer.flush())
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "STOMP socket flush timed out")
+        })?
+}
+
 async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut BufWriter<W>,
     frame: &StompFrame,
     version: StompVersion,
 ) -> std::io::Result<()> {
     write_frame_unflushed(writer, frame, version).await?;
-    writer.flush().await
+    flush_writer(writer).await
 }
 
 async fn write_frame_unflushed<W: AsyncWrite + Unpin>(
@@ -2227,7 +2352,7 @@ async fn write_frame_unflushed<W: AsyncWrite + Unpin>(
     version: StompVersion,
 ) -> std::io::Result<()> {
     let encoded = serialize_frame(frame, version);
-    writer.write_all(&encoded).await
+    write_raw_timed(writer, &encoded).await
 }
 
 /// Negotiate STOMP heart-beat intervals matching RabbitMQ's STOMP plugin (`sx = cy`, `sy = cx`).
@@ -2287,6 +2412,98 @@ fn parse_bool_header(name: &str, value: &str) -> std::result::Result<bool, Strin
     }
 }
 
+fn try_parse_queue_argument(
+    k: &str,
+    v: &str,
+    queue_args: &mut FieldTable,
+) -> std::result::Result<bool, String> {
+    match k {
+        "x-message-ttl"
+        | "x-expires"
+        | "x-max-length"
+        | "x-max-length-bytes"
+        | "x-max-priority"
+        | "x-delivery-limit" => {
+            let parsed = v
+                .parse::<i64>()
+                .map_err(|_| format!("invalid integer value '{v}' for header '{k}'"))?;
+            queue_args.insert(k.to_owned(), FieldValue::LongLongInt(parsed));
+            Ok(true)
+        }
+        "x-dead-letter-exchange"
+        | "x-dead-letter-routing-key"
+        | "x-overflow"
+        | "x-queue-type" => {
+            queue_args.insert(k.to_owned(), FieldValue::LongString(v.to_owned()));
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn durable_subscription_queue_name(exchange: &str, routing_key: &str, sub_id: &str) -> String {
+    // Scope durable subscription queues by destination so identical client subscription IDs
+    // targeting different /topic/ or /exchange/ destinations never collide.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [exchange.as_bytes(), b"\0", routing_key.as_bytes()] {
+        for &b in part {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    let candidate = format!("stomp-subscription-{hash:016x}-{sub_id}");
+    if candidate.len() <= 255 {
+        candidate
+    } else {
+        let mut sub_hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in sub_id.as_bytes() {
+            sub_hash ^= u64::from(b);
+            sub_hash = sub_hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        format!("stomp-subscription-{hash:016x}-{sub_hash:016x}")
+    }
+}
+
+fn extract_headers_binding_arguments(frame: &StompFrame) -> FieldTable {
+    let mut args = FieldTable::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (k, v) in &frame.headers {
+        if !seen.insert(k.as_str()) {
+            continue;
+        }
+        if matches!(
+            k.as_str(),
+            "destination"
+                | "id"
+                | "ack"
+                | "receipt"
+                | "prefetch-count"
+                | "durable"
+                | "auto-delete"
+                | "exclusive"
+                | "x-queue-name"
+                | "x-priority"
+                | "x-message-ttl"
+                | "x-expires"
+                | "x-max-length"
+                | "x-max-length-bytes"
+                | "x-max-priority"
+                | "x-delivery-limit"
+                | "x-dead-letter-exchange"
+                | "x-dead-letter-routing-key"
+                | "x-overflow"
+                | "x-queue-type"
+                | "content-length"
+                | "content-type"
+                | "transaction"
+        ) {
+            continue;
+        }
+        args.insert(k.clone(), FieldValue::LongString(v.clone()));
+    }
+    args
+}
+
 fn extract_subscribe_arguments(
     frame: &StompFrame,
 ) -> std::result::Result<(FieldTable, FieldTable), String> {
@@ -2298,31 +2515,14 @@ fn extract_subscribe_arguments(
         if !seen.insert(k.as_str()) {
             continue;
         }
-        match k.as_str() {
-            "x-message-ttl"
-            | "x-expires"
-            | "x-max-length"
-            | "x-max-length-bytes"
-            | "x-max-priority"
-            | "x-delivery-limit" => {
-                let parsed = v
-                    .parse::<i64>()
-                    .map_err(|_| format!("invalid integer value '{v}' for header '{k}'"))?;
-                queue_args.insert(k.clone(), FieldValue::LongLongInt(parsed));
-            }
-            "x-dead-letter-exchange"
-            | "x-dead-letter-routing-key"
-            | "x-overflow"
-            | "x-queue-type" => {
-                queue_args.insert(k.clone(), FieldValue::LongString(v.clone()));
-            }
-            "x-priority" => {
-                let parsed = v
-                    .parse::<i64>()
-                    .map_err(|_| format!("invalid integer value '{v}' for header '{k}'"))?;
-                consumer_args.insert(k.clone(), FieldValue::LongLongInt(parsed));
-            }
-            _ => {}
+        if try_parse_queue_argument(k, v, &mut queue_args)? {
+            continue;
+        }
+        if k == "x-priority" {
+            let parsed = v
+                .parse::<i64>()
+                .map_err(|_| format!("invalid integer value '{v}' for header '{k}'"))?;
+            consumer_args.insert(k.clone(), FieldValue::LongLongInt(parsed));
         }
     }
 
