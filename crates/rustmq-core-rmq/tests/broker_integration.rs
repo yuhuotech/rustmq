@@ -2633,6 +2633,169 @@ async fn r3_self_review_rmq_cyclic_e2e_linear_time_and_quorum_zero_ttl_slow_comm
     }
     broker.set_quorum_commit_hook(None);
 
+    // 3) Cyclic E2E graph with sibling entry into a cycle MUST NOT spuriously fire alternate-exchange
+    //    when another path out of the cycle reaches a queue:
+    //    S -> {A, C}, A -> {B, D}, B -> A, C -> B, D -> Q1, C has AE_C -> Q_ae.
+    for ex in ["cyc-S", "cyc-A", "cyc-B", "cyc-D", "cyc-AE"] {
+        broker
+            .declare_exchange(
+                Some("guest"),
+                "/",
+                ex,
+                ExchangeDeclareOptions {
+                    exchange_type: "fanout".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let mut c_args = FieldTable::new();
+    c_args.insert(
+        "alternate-exchange".into(),
+        FieldValue::LongString("cyc-AE".into()),
+    );
+    broker
+        .declare_exchange(
+            Some("guest"),
+            "/",
+            "cyc-C",
+            ExchangeDeclareOptions {
+                exchange_type: "fanout".into(),
+                arguments: c_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for q in ["cyc-Q1", "cyc-Qae"] {
+        broker
+            .declare_queue(None, Some("guest"), "/", q, QueueDeclareOptions::default())
+            .unwrap();
+    }
+    for (dst, src) in [
+        ("cyc-A", "cyc-S"),
+        ("cyc-C", "cyc-S"),
+        ("cyc-B", "cyc-A"),
+        ("cyc-D", "cyc-A"),
+        ("cyc-A", "cyc-B"),
+        ("cyc-B", "cyc-C"),
+    ] {
+        broker
+            .bind_exchange(Some("guest"), "/", dst, src, "", FieldTable::new())
+            .unwrap();
+    }
+    broker
+        .bind_queue(None, Some("guest"), "/", "cyc-Q1", "cyc-D", "", FieldTable::new())
+        .unwrap();
+    broker
+        .bind_queue(None, Some("guest"), "/", "cyc-Qae", "cyc-AE", "", FieldTable::new())
+        .unwrap();
+
+    let cyc_res = broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: "cyc-S".into(),
+                routing_key: String::new(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"no-spurious-ae"),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(cyc_res.routed);
+    assert_eq!(
+        broker.get_queue_stats("/", "cyc-Q1").unwrap().messages_ready,
+        1,
+        "cyclic E2E graph must deliver to Q1"
+    );
+    assert_eq!(
+        broker.get_queue_stats("/", "cyc-Qae").unwrap().messages_ready,
+        0,
+        "sibling branch C -> B -> A -> D -> Q1 reaches Q1 and MUST NOT spuriously fire AE_C"
+    );
+
+    // 4) Pure dead cycle (no queue reachable from SCC) MUST still trigger alternate-exchange once.
+    for ex in ["dead-U", "dead-AE"] {
+        broker
+            .declare_exchange(
+                Some("guest"),
+                "/",
+                ex,
+                ExchangeDeclareOptions {
+                    exchange_type: "fanout".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let mut v_args = FieldTable::new();
+    v_args.insert(
+        "alternate-exchange".into(),
+        FieldValue::LongString("dead-AE".into()),
+    );
+    broker
+        .declare_exchange(
+            Some("guest"),
+            "/",
+            "dead-V",
+            ExchangeDeclareOptions {
+                exchange_type: "fanout".into(),
+                arguments: v_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "dead-Qae",
+            QueueDeclareOptions::default(),
+        )
+        .unwrap();
+    broker
+        .bind_exchange(Some("guest"), "/", "dead-V", "dead-U", "", FieldTable::new())
+        .unwrap();
+    broker
+        .bind_exchange(Some("guest"), "/", "dead-U", "dead-V", "", FieldTable::new())
+        .unwrap();
+    broker
+        .bind_queue(
+            None,
+            Some("guest"),
+            "/",
+            "dead-Qae",
+            "dead-AE",
+            "",
+            FieldTable::new(),
+        )
+        .unwrap();
+    let dead_res = broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: "dead-U".into(),
+                routing_key: String::new(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"dead-cycle-ae"),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(dead_res.routed);
+    assert_eq!(
+        broker.get_queue_stats("/", "dead-Qae").unwrap().messages_ready,
+        1,
+        "dead cycle with no reachable queue must trigger alternate-exchange"
+    );
+
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }

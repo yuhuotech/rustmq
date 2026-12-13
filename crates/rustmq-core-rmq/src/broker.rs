@@ -604,66 +604,56 @@ impl BrokerState {
             });
         }
 
-        let mut target_queues: Vec<String> = Vec::new();
-        let mut target_set: HashSet<String> = HashSet::new();
-        let mut visiting: HashSet<String> = HashSet::new();
-        let mut memo: HashMap<String, bool> = HashMap::new();
-
-        self.traverse_exchange(
-            vhost,
-            exchange_name,
-            routing_keys,
-            headers,
-            &mut visiting,
-            &mut memo,
-            &mut target_set,
-            &mut target_queues,
-        );
-
-        Ok(RouteResolution::Queues(target_queues))
+        let mut ts = E2eTarjanState::default();
+        self.tarjan_visit_exchange(vhost, exchange_name, routing_keys, headers, 0, &mut ts);
+        Ok(RouteResolution::Queues(ts.target_queues))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn traverse_exchange(
+    /// O(V + E) Tarjan SCC exchange-to-exchange router with exact `alternate-exchange` semantics.
+    ///
+    /// Nodes inside a directed E2E cycle remain unsettled on the Tarjan stack until their SCC root
+    /// finishes exploring all outgoing edges. Only then is the entire SCC's true reachability
+    /// settled into `ts.memo`, guaranteeing both linear time on dense cyclic graphs (e.g. `K_n`)
+    /// and zero spurious `alternate-exchange` triggers on sibling branches entering a cycle.
+    fn tarjan_visit_exchange(
         &mut self,
         vhost: &str,
         exchange_name: &str,
         routing_keys: &[String],
         headers: Option<&FieldTable>,
-        visiting: &mut HashSet<String>,
-        memo: &mut HashMap<String, bool>,
-        target_set: &mut HashSet<String>,
-        target_queues: &mut Vec<String>,
-    ) -> bool {
-        if let Some(&cached_matched) = memo.get(exchange_name) {
-            // Already fully explored (including via another branch of a diamond E2E graph):
-            // reuse its match outcome in O(1) so sibling branches do not spuriously fire
-            // alternate-exchange AND cyclic graphs stay strictly O(V + E).
-            return cached_matched;
-        }
-        if !visiting.insert(exchange_name.to_owned()) {
-            // True cycle in Exchange-to-Exchange bindings or alternate-exchange chain.
-            return false;
+        barrier_dfn: u32,
+        ts: &mut E2eTarjanState,
+    ) {
+        if ts.memo.contains_key(exchange_name) || ts.dfn.contains_key(exchange_name) {
+            return;
         }
         let Some(ex_meta) = self
             .exchanges
             .get(&(vhost.to_owned(), exchange_name.to_owned()))
             .map(|e| e.meta.clone())
         else {
-            visiting.remove(exchange_name);
-            memo.insert(exchange_name.to_owned(), false);
-            return false;
+            ts.memo.insert(exchange_name.to_owned(), false);
+            return;
         };
 
-        let mut matched_any = false;
+        let idx = ts.next_index;
+        ts.next_index += 1;
+        let ex_key = exchange_name.to_owned();
+        ts.dfn.insert(ex_key.clone(), idx);
+        ts.low.insert(ex_key.clone(), idx);
+        ts.stack.push(ex_key.clone());
+        ts.on_stack.insert(ex_key.clone());
+
+        let mut direct_matched = false;
+        let mut matched_exchanges: Vec<String> = Vec::new();
 
         // Default exchange "" routes directly to the queue whose name equals any routing key.
         if exchange_name.is_empty() {
             for rk in routing_keys {
                 if self.queues.contains_key(&(vhost.to_owned(), rk.clone())) {
-                    matched_any = true;
-                    if target_set.insert(rk.clone()) {
-                        target_queues.push(rk.clone());
+                    direct_matched = true;
+                    if ts.target_set.insert(rk.clone()) {
+                        ts.target_queues.push(rk.clone());
                     }
                 }
             }
@@ -678,10 +668,9 @@ impl BrokerState {
                 other => other,
             };
 
-            let mut matched_exchanges: Vec<String> = Vec::new();
             let binding_range_start = (
                 vhost.to_owned(),
-                exchange_name.to_owned(),
+                ex_key.clone(),
                 BindingDestinationType::Queue,
                 String::new(),
                 String::new(),
@@ -706,9 +695,9 @@ impl BrokerState {
                                             .queues
                                             .contains_key(&(vhost.to_owned(), dest.to_owned()))
                                         {
-                                            matched_any = true;
-                                            if target_set.insert(dest.to_owned()) {
-                                                target_queues.push(dest.to_owned());
+                                            direct_matched = true;
+                                            if ts.target_set.insert(dest.to_owned()) {
+                                                ts.target_queues.push(dest.to_owned());
                                             }
                                         }
                                     }
@@ -734,9 +723,9 @@ impl BrokerState {
                                     .queues
                                     .contains_key(&(vhost.to_owned(), binding.destination.clone()))
                                 {
-                                    matched_any = true;
-                                    if target_set.insert(binding.destination.clone()) {
-                                        target_queues.push(binding.destination.clone());
+                                    direct_matched = true;
+                                    if ts.target_set.insert(binding.destination.clone()) {
+                                        ts.target_queues.push(binding.destination.clone());
                                     }
                                 }
                             }
@@ -774,9 +763,9 @@ impl BrokerState {
                                     .queues
                                     .contains_key(&(vhost.to_owned(), binding.destination.clone()))
                                 {
-                                    matched_any = true;
-                                    if target_set.insert(binding.destination.clone()) {
-                                        target_queues.push(binding.destination.clone());
+                                    direct_matched = true;
+                                    if ts.target_set.insert(binding.destination.clone()) {
+                                        ts.target_queues.push(binding.destination.clone());
                                     }
                                 }
                             }
@@ -787,45 +776,119 @@ impl BrokerState {
                     }
                 }
             }
+        }
 
-            for next_ex in matched_exchanges {
-                if self.traverse_exchange(
+        ts.node_matched.insert(ex_key.clone(), direct_matched);
+        ts.node_ae
+            .insert(ex_key.clone(), self.alternate_exchange(vhost, &ex_meta));
+
+        for next_ex in matched_exchanges {
+            if let Some(&cached) = ts.memo.get(&next_ex) {
+                if cached {
+                    ts.node_matched.insert(ex_key.clone(), true);
+                }
+            } else if ts.on_stack.contains(&next_ex) {
+                let next_dfn = ts.dfn[&next_ex];
+                if next_dfn >= barrier_dfn {
+                    let cur_low = ts.low[&ex_key];
+                    if next_dfn < cur_low {
+                        ts.low.insert(ex_key.clone(), next_dfn);
+                    }
+                }
+            } else {
+                self.tarjan_visit_exchange(
                     vhost,
                     &next_ex,
                     routing_keys,
                     headers,
-                    visiting,
-                    memo,
-                    target_set,
-                    target_queues,
-                ) {
-                    matched_any = true;
+                    barrier_dfn,
+                    ts,
+                );
+                if ts.on_stack.contains(&next_ex) {
+                    let next_low = ts.low[&next_ex];
+                    let cur_low = ts.low[&ex_key];
+                    if next_low < cur_low {
+                        ts.low.insert(ex_key.clone(), next_low);
+                    }
+                } else if ts.memo.get(&next_ex).copied().unwrap_or(false) {
+                    ts.node_matched.insert(ex_key.clone(), true);
                 }
             }
         }
 
-        // Alternate exchange fallback ONLY if this exchange matched zero queues (even deduplicated ones).
-        if !matched_any
-            && let Some(ae) = self.alternate_exchange(vhost, &ex_meta)
-            && self.traverse_exchange(
-                vhost,
-                &ae,
-                routing_keys,
-                headers,
-                visiting,
-                memo,
-                target_set,
-                target_queues,
-            )
-        {
-            matched_any = true;
+        // Settle the entire SCC once its root completes all outgoing edges.
+        if ts.low[&ex_key] == ts.dfn[&ex_key] {
+            let mut scc_nodes = Vec::new();
+            while let Some(node) = ts.stack.pop() {
+                ts.on_stack.remove(&node);
+                let is_root = node == ex_key;
+                scc_nodes.push(node);
+                if is_root {
+                    break;
+                }
+            }
+
+            let mut scc_matched = scc_nodes
+                .iter()
+                .any(|n| ts.node_matched.get(n).copied().unwrap_or(false));
+            // Pre-insert into `memo` before exploring alternate exchanges so any AE chain cycling
+            // back into this SCC terminates immediately in O(1).
+            for n in &scc_nodes {
+                ts.memo.insert(n.clone(), scc_matched);
+            }
+
+            if !scc_matched {
+                // Evaluate alternate exchanges in deterministic discovery order (root first).
+                let aes: Vec<String> = scc_nodes
+                    .iter()
+                    .rev()
+                    .filter_map(|n| ts.node_ae.remove(n).flatten())
+                    .collect();
+                for ae in aes {
+                    if let Some(&cached) = ts.memo.get(&ae) {
+                        if cached {
+                            scc_matched = true;
+                        }
+                        continue;
+                    }
+                    if ts.on_stack.contains(&ae) {
+                        continue;
+                    }
+                    let ae_barrier = ts.next_index;
+                    self.tarjan_visit_exchange(
+                        vhost,
+                        &ae,
+                        routing_keys,
+                        headers,
+                        ae_barrier,
+                        ts,
+                    );
+                    if ts.memo.get(&ae).copied().unwrap_or(false) {
+                        scc_matched = true;
+                    }
+                }
+                if scc_matched {
+                    for n in &scc_nodes {
+                        ts.memo.insert(n.clone(), true);
+                    }
+                }
+            }
         }
-        visiting.remove(exchange_name);
-        // Unconditionally memoize each completed exchange so every exchange is expanded at most
-        // once (strict O(V + E), immune to exponential/factorial blowup on cyclic E2E graphs).
-        memo.insert(exchange_name.to_owned(), matched_any);
-        matched_any
     }
+}
+
+#[derive(Default)]
+struct E2eTarjanState {
+    next_index: u32,
+    dfn: HashMap<String, u32>,
+    low: HashMap<String, u32>,
+    stack: Vec<String>,
+    on_stack: HashSet<String>,
+    node_matched: HashMap<String, bool>,
+    node_ae: HashMap<String, Option<String>>,
+    memo: HashMap<String, bool>,
+    target_set: HashSet<String>,
+    target_queues: Vec<String>,
 }
 
 enum RouteResolution {
@@ -4038,32 +4101,35 @@ impl RabbitMqBroker {
         let stream = self.get_stream_log(vhost, queue, 60, 40)?;
         let _dedup_guard = stream.pub_dedup_lock().lock().await;
 
-        // Verify this stream instance is still live BEFORE reading KV sequence state so a
-        // deleted stream can never observe a recreated stream's newer sequence and return Ok(false).
-        let still_live_pre = !stream.is_deleted()
-            && self
-                .streams
-                .read()
-                .get(&(vhost.to_owned(), queue.to_owned()))
-                .is_some_and(|cur| cur.instance_id() == stream.instance_id());
-        if !still_live_pre {
-            return Err(AmqpError::not_found(
-                60,
-                40,
-                format!("NOT_FOUND - stream queue '{queue}' in vhost '{vhost}' was deleted"),
-            ));
-        }
-
         let key = key_stream_pub_seq(vhost, queue, publisher_ref);
-        let prev_seq = self
-            .kv
-            .get(KvNamespace::RabbitMqQueueState, &key)?
-            .filter(|raw| raw.len() == 8)
-            .map(|raw| {
-                u64::from_be_bytes([
-                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-                ])
-            });
+        // Read persisted sequence AND verify this stream instance is still live under `self.state`
+        // so a concurrent delete-and-recreate cannot interleave between the liveness check and the
+        // KV read (which would let a stale instance observe the new stream's sequence and falsely
+        // confirm `Ok(false)`).
+        let prev_seq = {
+            let _state = self.state.lock();
+            let still_live_pre = !stream.is_deleted()
+                && self
+                    .streams
+                    .read()
+                    .get(&(vhost.to_owned(), queue.to_owned()))
+                    .is_some_and(|cur| cur.instance_id() == stream.instance_id());
+            if !still_live_pre {
+                return Err(AmqpError::not_found(
+                    60,
+                    40,
+                    format!("NOT_FOUND - stream queue '{queue}' in vhost '{vhost}' was deleted"),
+                ));
+            }
+            self.kv
+                .get(KvNamespace::RabbitMqQueueState, &key)?
+                .filter(|raw| raw.len() == 8)
+                .map(|raw| {
+                    u64::from_be_bytes([
+                        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                    ])
+                })
+        };
         if prev_seq.is_some_and(|prev| publishing_id <= prev) {
             return Ok(false);
         }
@@ -6283,7 +6349,14 @@ impl RabbitMqBroker {
                 .get(&(vhost.to_owned(), queue.to_owned()))
                 .cloned();
             if let Some(slog) = slog_opt {
-                let _ = slog.append(exchange, routing_key, &properties, &body).await?;
+                match slog.append(exchange, routing_key, &properties, &body).await {
+                    Ok(_) => {}
+                    // Benign concurrent delete of this stream queue (matches Classic/Quorum
+                    // concurrent-delete behavior below and avoids misclassifying a deleted
+                    // stream as a fatal AMQP 541 error in ClusterBridge).
+                    Err(RustMqError::Shutdown(_)) if slog.is_deleted() => return Ok(()),
+                    Err(e) => return Err(e.into()),
+                }
                 let mut events = Vec::new();
                 {
                     let mut state = self.state.lock();
