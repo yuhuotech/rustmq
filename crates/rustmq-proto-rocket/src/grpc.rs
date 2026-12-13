@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -93,6 +94,8 @@ pub async fn start_grpc_proxy(
         broker,
         listen_addr: local_addr,
         fifo_groups: Arc::new(DashMap::new()),
+        stream_seq: Arc::new(AtomicU64::new(1)),
+        shutdown: shutdown.clone(),
     };
 
     Server::builder()
@@ -135,6 +138,8 @@ pub async fn start_grpc_proxy_tls(
         broker,
         listen_addr: local_addr,
         fifo_groups: Arc::new(DashMap::new()),
+        stream_seq: Arc::new(AtomicU64::new(1)),
+        shutdown: shutdown.clone(),
     };
 
     Server::builder()
@@ -154,10 +159,20 @@ pub async fn start_grpc_proxy_tls(
     Ok(())
 }
 
+const MAX_GRPC_SEND_BATCH_SIZE: usize = 256;
+const MAX_GRPC_BODY_SIZE: usize = 4 * 1024 * 1024;
+const MAX_GRPC_FIFO_GROUPS_PER_STREAM: usize = 256;
+const PROPERTY_TRACE_CONTEXT: &str = "TRACE_CONTEXT";
+
 struct RocketMqGrpcService {
     broker: Arc<RocketMqBroker>,
     listen_addr: SocketAddr,
-    fifo_groups: Arc<DashMap<String, bool>>,
+    /// Per-group active Telemetry stream FIFO preferences (`stream_id -> fifo`).
+    /// Removing a stream on disconnect guarantees stale `fifo=false` never permanently shadows
+    /// broker-configured orderly groups or topics.
+    fifo_groups: Arc<DashMap<String, HashMap<u64, bool>>>,
+    stream_seq: Arc<AtomicU64>,
+    shutdown: watch::Receiver<bool>,
 }
 
 impl RocketMqGrpcService {
@@ -217,8 +232,10 @@ impl RocketMqGrpcService {
     }
 
     fn is_fifo_consumption(&self, qualified_group: &str, qualified_topic: &str) -> bool {
-        if let Some(flag) = self.fifo_groups.get(qualified_group) {
-            return *flag;
+        if let Some(streams) = self.fifo_groups.get(qualified_group)
+            && streams.values().any(|&fifo| fifo)
+        {
+            return true;
         }
         if self
             .broker
@@ -403,6 +420,18 @@ impl MessagingService for RocketMqGrpcService {
                 entries: Vec::new(),
             }));
         }
+        if req.messages.len() > MAX_GRPC_SEND_BATCH_SIZE {
+            return Ok(Response::new(SendMessageResponse {
+                status: Some(status(
+                    Code::BadRequest,
+                    format!(
+                        "messages batch size {} exceeds maximum {MAX_GRPC_SEND_BATCH_SIZE}",
+                        req.messages.len()
+                    ),
+                )),
+                entries: Vec::new(),
+            }));
+        }
 
         let mut entries = Vec::with_capacity(req.messages.len());
         let mut first_err: Option<ProtoStatus> = None;
@@ -452,12 +481,52 @@ impl MessagingService for RocketMqGrpcService {
                 );
             }
 
+            if let Some(tc) = sys.trace_context.filter(|s| !s.is_empty()) {
+                props.insert(PROPERTY_TRACE_CONTEXT.to_string(), tc);
+            }
+
             let mut sys_flag = 0i32;
             let body_bytes = if sys.body_encoding == Encoding::Gzip as i32 {
-                match rustmq_core_rocket::message::gzip_to_zlib(&msg.body) {
+                if msg.body.len() > MAX_GRPC_BODY_SIZE {
+                    let st = status(
+                        Code::MessageBodyTooLarge,
+                        format!(
+                            "message body size {} exceeds maximum {MAX_GRPC_BODY_SIZE}",
+                            msg.body.len()
+                        ),
+                    );
+                    first_err.get_or_insert_with(|| st.clone());
+                    entries.push(SendResultEntry {
+                        status: Some(st),
+                        message_id: String::new(),
+                        transaction_id: String::new(),
+                        offset: 0,
+                    });
+                    continue;
+                }
+                match rustmq_core_rocket::message::gzip_to_zlib_bounded(
+                    &msg.body,
+                    MAX_GRPC_BODY_SIZE,
+                ) {
                     Ok(zlib_bytes) => {
                         sys_flag |= SYS_FLAG_COMPRESSED;
                         Bytes::from(zlib_bytes)
+                    }
+                    Err(RustMqError::RecordTooLarge { size, max_size }) => {
+                        let st = status(
+                            Code::MessageBodyTooLarge,
+                            format!(
+                                "decompressed GZIP body size {size} exceeds maximum {max_size}"
+                            ),
+                        );
+                        first_err.get_or_insert_with(|| st.clone());
+                        entries.push(SendResultEntry {
+                            status: Some(st),
+                            message_id: String::new(),
+                            transaction_id: String::new(),
+                            offset: 0,
+                        });
+                        continue;
                     }
                     Err(e) => {
                         let st = status(
@@ -475,6 +544,23 @@ impl MessagingService for RocketMqGrpcService {
                     }
                 }
             } else {
+                if msg.body.len() > MAX_GRPC_BODY_SIZE {
+                    let st = status(
+                        Code::MessageBodyTooLarge,
+                        format!(
+                            "message body size {} exceeds maximum {MAX_GRPC_BODY_SIZE}",
+                            msg.body.len()
+                        ),
+                    );
+                    first_err.get_or_insert_with(|| st.clone());
+                    entries.push(SendResultEntry {
+                        status: Some(st),
+                        message_id: String::new(),
+                        transaction_id: String::new(),
+                        offset: 0,
+                    });
+                    continue;
+                }
                 Bytes::from(msg.body)
             };
             if sys.message_type == MessageType::Transaction as i32 {
@@ -494,7 +580,9 @@ impl MessagingService for RocketMqGrpcService {
                 }
             }
 
-            let mut queue_id = if sys.queue_id >= 0 {
+            // In Protobuf v3, `SystemProperties.queue_id` defaults to 0 when unset by SDKs.
+            // Treat `queue_id <= 0` as unspecified so normal messages round-robin across queues.
+            let mut queue_id = if sys.queue_id > 0 {
                 Some(sys.queue_id)
             } else {
                 None
@@ -647,12 +735,24 @@ impl MessagingService for RocketMqGrpcService {
         }
         let order = self.is_fifo_consumption(&group, &topic);
         let batch_size = req.batch_size.clamp(1, 256) as u32;
-        let invisible_ms = req
-            .invisible_duration
-            .as_ref()
-            .map(proto_duration_to_millis)
-            .filter(|&ms| ms > 0)
-            .unwrap_or(60_000);
+        let invisible_ms = match req.invisible_duration.as_ref() {
+            None => 60_000,
+            Some(d) => match validate_positive_duration_ms(d) {
+                Some(ms) => ms,
+                None => {
+                    let (tx, rx) = mpsc::channel(1);
+                    let _ = tx
+                        .send(Ok(ReceiveMessageResponse {
+                            content: Some(receive_message_response::Content::Status(status(
+                                Code::IllegalInvisibleTime,
+                                "invisible_duration must be strictly positive",
+                            ))),
+                        }))
+                        .await;
+                    return Ok(Response::new(ReceiverStream::new(rx)));
+                }
+            },
+        };
         let poll_time_ms = req
             .long_polling_timeout
             .as_ref()
@@ -674,6 +774,7 @@ impl MessagingService for RocketMqGrpcService {
         let (tx, rx) = mpsc::channel(batch_size as usize + 4);
         let broker = Arc::clone(&self.broker);
         let ns_isolated = broker.namespace_isolation();
+        let mut shutdown = self.shutdown.clone();
 
         tokio::spawn(async move {
             if group.is_empty() || topic.is_empty() {
@@ -687,7 +788,7 @@ impl MessagingService for RocketMqGrpcService {
                     .await;
                 return;
             }
-            if tx.is_closed() {
+            if tx.is_closed() || *shutdown.borrow() {
                 return;
             }
 
@@ -741,11 +842,17 @@ impl MessagingService for RocketMqGrpcService {
                 }
             };
 
-            // Abort long-polling immediately if the gRPC stream is cancelled by the client,
+            // Abort long-polling immediately if the gRPC stream is cancelled or server shuts down,
             // preventing a disconnected receiver from popping & stranding messages.
             let pop_res = tokio::select! {
                 biased;
                 () = tx.closed() => return,
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
+                        return;
+                    }
+                    return;
+                }
                 res = pop_fut => res,
             };
 
@@ -954,11 +1061,19 @@ impl MessagingService for RocketMqGrpcService {
                 receipt_handle: String::new(),
             }));
         }
-        let new_ms = req
+        let Some(new_ms) = req
             .invisible_duration
             .as_ref()
-            .map(proto_duration_to_millis)
-            .unwrap_or(60_000);
+            .and_then(validate_positive_duration_ms)
+        else {
+            return Ok(Response::new(ChangeInvisibleDurationResponse {
+                status: Some(status(
+                    Code::IllegalInvisibleTime,
+                    "invisible_duration must be strictly positive",
+                )),
+                receipt_handle: String::new(),
+            }));
+        };
 
         match self
             .broker
@@ -1043,12 +1158,6 @@ impl MessagingService for RocketMqGrpcService {
 
         self.broker
             .unregister_client(&client_id, prod_group, cons_group);
-        if let Some(g) = cons_group
-            && self.broker.consumer_ids_by_group(g).is_empty()
-            && self.broker.get_subscription_group(g).is_none()
-        {
-            self.fifo_groups.remove(g);
-        }
         Ok(Response::new(NotifyClientTerminationResponse {
             status: Some(ok_status()),
         }))
@@ -1080,6 +1189,8 @@ impl MessagingService for RocketMqGrpcService {
         let (outbound_tx, outbound_rx) = mpsc::channel(64);
         let broker = Arc::clone(&self.broker);
         let fifo_groups = Arc::clone(&self.fifo_groups);
+        let stream_id = self.stream_seq.fetch_add(1, Ordering::Relaxed);
+        let mut shutdown = self.shutdown.clone();
 
         tokio::spawn(async move {
             let mut registered_tx_listeners: Vec<(String, u64, tokio::task::JoinHandle<()>)> =
@@ -1096,7 +1207,23 @@ impl MessagingService for RocketMqGrpcService {
                 &mut registered_tx_listeners,
             );
 
-            while let Some(item) = inbound.next().await {
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                let item = tokio::select! {
+                    biased;
+                    res = shutdown.changed() => {
+                        if res.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    next = inbound.next() => match next {
+                        Some(it) => it,
+                        None => break,
+                    },
+                };
                 let Ok(cmd) = item else {
                     break;
                 };
@@ -1159,12 +1286,29 @@ impl MessagingService for RocketMqGrpcService {
                                     None => !broker.acl_enabled(),
                                 };
                                 if allowed {
-                                    if fifo_groups.len() >= 4096 && !fifo_groups.contains_key(&q_group) {
-                                        fifo_groups.retain(|g, _| broker.get_subscription_group(g).is_some());
-                                    }
-                                    fifo_groups.insert(q_group.clone(), fifo);
-                                    if !registered_fifo_groups.contains(&q_group) {
-                                        registered_fifo_groups.push(q_group);
+                                    if !registered_fifo_groups.contains(&q_group)
+                                        && registered_fifo_groups.len()
+                                            < MAX_GRPC_FIFO_GROUPS_PER_STREAM
+                                    {
+                                        if fifo_groups.len() >= 4096
+                                            && !fifo_groups.contains_key(&q_group)
+                                        {
+                                            fifo_groups.retain(|_, m| !m.is_empty());
+                                        }
+                                        if fifo_groups.len() < 4096
+                                            || fifo_groups.contains_key(&q_group)
+                                        {
+                                            fifo_groups
+                                                .entry(q_group.clone())
+                                                .or_default()
+                                                .insert(stream_id, fifo);
+                                            registered_fifo_groups.push(q_group);
+                                        }
+                                    } else if registered_fifo_groups.contains(&q_group) {
+                                        fifo_groups
+                                            .entry(q_group)
+                                            .or_default()
+                                            .insert(stream_id, fifo);
                                     }
                                 }
                             }
@@ -1226,10 +1370,13 @@ impl MessagingService for RocketMqGrpcService {
                 handle.abort();
             }
             for q_group in registered_fifo_groups {
-                if broker.consumer_ids_by_group(&q_group).is_empty()
-                    && broker.get_subscription_group(&q_group).is_none()
-                {
-                    fifo_groups.remove(&q_group);
+                let mut empty = false;
+                if let Some(mut streams) = fifo_groups.get_mut(&q_group) {
+                    streams.remove(&stream_id);
+                    empty = streams.is_empty();
+                }
+                if empty {
+                    fifo_groups.remove_if(&q_group, |_, m| m.is_empty());
                 }
             }
         });
@@ -1376,6 +1523,29 @@ fn message_ext_to_proto(
         (String::new(), msg.topic.clone())
     };
 
+    let delivery_timestamp = msg
+        .properties
+        .get(PROPERTY_TIMER_DELIVER_MS)
+        .or_else(|| msg.properties.get(PROPERTY_TIMER_DEQUEUE_MS))
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(millis_to_proto_timestamp);
+    let trace_context = msg.properties.get(PROPERTY_TRACE_CONTEXT).cloned();
+    let dead_letter_queue = match (
+        msg.properties.get(PROPERTY_DLQ_ORIGIN_TOPIC),
+        msg.properties.get(PROPERTY_DLQ_ORIGIN_MESSAGE_ID),
+    ) {
+        (Some(orig_topic), Some(orig_msg_id))
+            if !orig_topic.is_empty() || !orig_msg_id.is_empty() =>
+        {
+            Some(proto::DeadLetterQueue {
+                topic: orig_topic.clone(),
+                message_id: orig_msg_id.clone(),
+            })
+        }
+        _ => None,
+    };
+
     ProtoMessage {
         topic: Some(Resource {
             resource_namespace,
@@ -1396,16 +1566,16 @@ fn message_ext_to_proto(
             born_host: msg.born_host.ip().to_string(),
             store_timestamp: Some(millis_to_proto_timestamp(msg.store_timestamp)),
             store_host: msg.store_host.ip().to_string(),
-            delivery_timestamp: None,
+            delivery_timestamp,
             receipt_handle,
             queue_id: msg.queue_id,
             queue_offset: Some(msg.queue_offset),
             invisible_duration: invisible_ms.map(millis_to_proto_duration),
             delivery_attempt: msg.reconsume_times.max(0).saturating_add(1),
             message_group,
-            trace_context: None,
+            trace_context,
             orphaned_transaction_recovery_duration: None,
-            dead_letter_queue: None,
+            dead_letter_queue,
         }),
         body: wire_body,
     }
@@ -1483,6 +1653,15 @@ fn proto_duration_to_millis(d: &ProtoDuration) -> u64 {
     secs_ms.saturating_add(nanos_ms)
 }
 
+fn validate_positive_duration_ms(d: &ProtoDuration) -> Option<u64> {
+    if d.seconds < 0 || d.nanos < 0 || (d.seconds == 0 && d.nanos == 0) {
+        return None;
+    }
+    let ms = proto_duration_to_millis(d);
+    // Treat sub-millisecond strictly-positive durations (e.g. nanos > 0) as 1ms.
+    Some(ms.max(1))
+}
+
 fn millis_to_proto_duration(ms: u64) -> ProtoDuration {
     ProtoDuration {
         seconds: (ms / 1000) as i64,
@@ -1518,6 +1697,7 @@ fn is_reserved_system_property(key: &str) -> bool {
             | PROPERTY_TIMER_DELAY_SEC
             | PROPERTY_TIMER_DELAY_MS
             | PROPERTY_TIMER_ENQUEUE_MS
+            | PROPERTY_TRACE_CONTEXT
             | PROPERTY_TIMER_DEQUEUE_MS
             | PROPERTY_RETRY_TOPIC
             | PROPERTY_ORIGIN_MESSAGE_ID

@@ -28,7 +28,7 @@ use rustmq_core_rocket::{
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
@@ -74,6 +74,8 @@ async fn start_broker_remoting_inner(
         "RocketMQ Broker Remoting server listening"
     );
     let mut conns = tokio::task::JoinSet::new();
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let tls_hs_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TLS_HANDSHAKES));
 
     loop {
         while conns.try_join_next().is_some() {}
@@ -84,17 +86,33 @@ async fn start_broker_remoting_inner(
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok((stream, peer)) => {
+                        let Ok(conn_permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                            warn!(peer = %peer, "Broker Remoting max concurrent connections reached; dropping connection");
+                            drop(stream);
+                            continue;
+                        };
                         let _ = stream.set_nodelay(true);
                         let broker_ref = Arc::clone(&broker);
                         let mut conn_shutdown = shutdown.clone();
                         let tls_ref = tls.clone();
+                        let hs_sem = Arc::clone(&tls_hs_sem);
                         conns.spawn(async move {
+                            let _conn_permit = conn_permit;
                             let res = match tls_ref {
                                 Some(acceptor) => {
+                                    let hs_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                                    let hs_permit = tokio::select! {
+                                        res = tokio::time::timeout_at(hs_deadline, hs_sem.acquire_owned()) => match res {
+                                            Ok(Ok(p)) => p,
+                                            _ => return,
+                                        },
+                                        _ = conn_shutdown.changed() => return,
+                                    };
                                     let hs = tokio::select! {
-                                        res = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)) => Some(res),
+                                        res = tokio::time::timeout_at(hs_deadline, acceptor.accept(stream)) => Some(res),
                                         _ = conn_shutdown.changed() => None,
                                     };
+                                    drop(hs_permit);
                                     match hs {
                                         Some(Ok(Ok(tls_stream))) => {
                                             handle_broker_connection(tls_stream, peer, broker_ref, conn_shutdown).await
@@ -147,15 +165,22 @@ async fn start_broker_remoting_inner(
 const MAX_TX_LISTENERS_PER_CONN: usize = 1024;
 const MAX_CLIENT_PUSH_PER_CONN: usize = 256;
 const MAX_INFLIGHT_REQUESTS_PER_CONN: usize = 256;
+const OUTBOUND_CHANNEL_CAP: usize = 256;
+const MAX_CONCURRENT_CONNECTIONS: usize = 4096;
+const MAX_CONCURRENT_TLS_HANDSHAKES: usize = 256;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITER_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Cap encoded Remoting response bodies at 16 MiB (strictly below the 32 MiB frame ceiling).
+const MAX_REMOTING_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 struct ConnectionTxContext {
-    outbound: mpsc::UnboundedSender<RemotingCommand>,
+    outbound: mpsc::Sender<RemotingCommand>,
     registered_groups: Mutex<HashMap<String, (u64, JoinHandle<()>)>>,
     registered_clients: Mutex<HashMap<String, (u64, JoinHandle<()>)>>,
 }
 
 impl ConnectionTxContext {
-    fn new(outbound: mpsc::UnboundedSender<RemotingCommand>) -> Self {
+    fn new(outbound: mpsc::Sender<RemotingCommand>) -> Self {
         Self {
             outbound,
             registered_groups: Mutex::new(HashMap::new()),
@@ -222,7 +247,7 @@ impl ConnectionTxContext {
                 .with_ext("transactionId", ev.transaction_id)
                 .with_ext("offsetMsgId", ev.offset_msg_id)
                 .with_body(body);
-                if outbound.send(check_cmd).is_err() {
+                if outbound.send(check_cmd).await.is_err() {
                     break;
                 }
             }
@@ -315,7 +340,7 @@ impl ConnectionTxContext {
                 .with_ext("storeHost", msg.store_host.to_string())
                 .with_ext("storeTimestamp", msg.store_timestamp.to_string())
                 .with_body(msg.body.clone());
-                if outbound.send(push_cmd).is_err() {
+                if outbound.send(push_cmd).await.is_err() {
                     break;
                 }
             }
@@ -361,12 +386,13 @@ async fn handle_broker_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<RemotingCommand>();
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<RemotingCommand>(OUTBOUND_CHANNEL_CAP);
 
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         while let Some(cmd) = outbound_rx.recv().await {
-            if write_command(&mut writer, &cmd).await.is_err() {
-                break;
+            match tokio::time::timeout(WRITE_TIMEOUT, write_command(&mut writer, &cmd)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => break,
             }
         }
     });
@@ -444,7 +470,7 @@ async fn handle_broker_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
             let _permit = permit;
             let resp = dispatch_broker_command(&broker_ref, peer, &tx_ctx_ref, cmd).await;
             if !is_oneway {
-                let _ = outbound.send(resp);
+                let _ = tokio::time::timeout(WRITE_TIMEOUT, outbound.send(resp)).await;
             }
         });
         if is_long_poll {
@@ -474,7 +500,13 @@ async fn handle_broker_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
     tx_ctx.cleanup(&broker).await;
     drop(tx_ctx);
     drop(outbound_tx);
-    let _ = writer_task.await;
+    if tokio::time::timeout(WRITER_TEARDOWN_TIMEOUT, &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+        let _ = writer_task.await;
+    }
     if let Some(e) = conn_err {
         Err(e)
     } else {
@@ -497,9 +529,11 @@ fn authorize_broker_command(broker: &RocketMqBroker, cmd: &RemotingCommand) -> B
         | request_code::UPDATE_AND_CREATE_SUBSCRIPTIONGROUP
         | request_code::DELETE_SUBSCRIPTIONGROUP
         | request_code::RESET_CONSUMER_CLIENT_OFFSET
+        | request_code::INVOKE_BROKER_TO_RESET_OFFSET
         | request_code::CLONE_GROUP_OFFSET
         | request_code::CONSUME_MESSAGE_DIRECTLY
         | request_code::GET_ALL_TOPIC_CONFIG
+        | request_code::GET_TOPIC_NAME_LIST
         | request_code::GET_ALL_SUBSCRIPTIONGROUP_CONFIG
         | request_code::GET_ALL_CONSUMER_OFFSET
         | request_code::GET_ALL_DELAY_OFFSET
@@ -722,16 +756,21 @@ async fn dispatch_broker_command(
         request_code::DELETE_SUBSCRIPTIONGROUP => handle_delete_sub_group(broker, &cmd),
         request_code::GET_CONSUME_STATS => handle_get_consume_stats(broker, &cmd),
         request_code::DELETE_TOPIC_IN_BROKER => handle_delete_topic(broker, &cmd),
-        request_code::RESET_CONSUMER_CLIENT_OFFSET => handle_reset_consumer_offset(broker, &cmd),
+        request_code::RESET_CONSUMER_CLIENT_OFFSET
+        | request_code::INVOKE_BROKER_TO_RESET_OFFSET => {
+            handle_reset_consumer_offset(broker, &cmd)
+        }
         request_code::QUERY_TOPIC_CONSUME_BY_WHO => handle_query_topic_consume_by_who(broker, &cmd),
         request_code::QUERY_CONSUME_TIME_SPAN => handle_query_consume_time_span(broker, &cmd),
         request_code::GET_SYSTEM_TOPIC_LIST_FROM_BROKER => {
             handle_get_system_topic_list(broker, &cmd)
         }
         request_code::GET_CONSUMER_RUNNING_INFO => handle_get_consumer_running_info(broker, &cmd),
-        request_code::CONSUME_MESSAGE_DIRECTLY => handle_consume_message_directly(broker, &cmd),
+        request_code::CONSUME_MESSAGE_DIRECTLY => handle_consume_message_directly(&cmd),
         request_code::CLONE_GROUP_OFFSET => handle_clone_group_offset(broker, &cmd),
-        request_code::GET_TOPIC_LIST_FROM_BROKER => handle_get_topic_list_from_broker(broker, &cmd),
+        request_code::GET_TOPIC_LIST_FROM_BROKER | request_code::GET_TOPIC_NAME_LIST => {
+            handle_get_topic_list_from_broker(broker, &cmd)
+        }
         other => RemotingCommand::create_response(
             &cmd,
             response_code::REQUEST_CODE_NOT_SUPPORTED,
@@ -1049,14 +1088,22 @@ async fn handle_pull_message(broker: &Arc<RocketMqBroker>, cmd: &RemotingCommand
                 PullStatus::OffsetIllegal => response_code::PULL_OFFSET_MOVED,
             };
             let mut body = BytesMut::new();
+            let mut next_begin_offset = res.next_begin_offset;
             for msg in &res.messages {
                 if let Ok(encoded) = msg.encode() {
+                    if !body.is_empty()
+                        && body.len().saturating_add(encoded.len())
+                            > MAX_REMOTING_RESPONSE_BODY_BYTES
+                    {
+                        next_begin_offset = msg.queue_offset;
+                        break;
+                    }
                     body.extend_from_slice(&encoded);
                 }
             }
             RemotingCommand::create_response(cmd, code, None)
                 .with_ext("suggestWhichBrokerId", "0")
-                .with_ext("nextBeginOffset", res.next_begin_offset.to_string())
+                .with_ext("nextBeginOffset", next_begin_offset.to_string())
                 .with_ext("minOffset", res.min_offset.to_string())
                 .with_ext("maxOffset", res.max_offset.to_string())
                 .with_body(body.freeze())
@@ -1087,6 +1134,11 @@ fn handle_query_message(broker: &RocketMqBroker, cmd: &RemotingCommand) -> Remot
             let mut body = BytesMut::new();
             for m in &msgs {
                 if let Ok(raw) = m.encode() {
+                    if !body.is_empty()
+                        && body.len().saturating_add(raw.len()) > MAX_REMOTING_RESPONSE_BODY_BYTES
+                    {
+                        break;
+                    }
                     body.extend_from_slice(&raw);
                 }
             }
@@ -1705,9 +1757,24 @@ async fn handle_pop_message(broker: &Arc<RocketMqBroker>, cmd: &RemotingCommand)
         }
         Ok(res) => {
             let mut body = BytesMut::new();
-            for item in &res.items {
+            let mut overflow_start = None;
+            for (idx, item) in res.items.iter().enumerate() {
                 if let Ok(encoded) = item.message.encode() {
+                    if !body.is_empty()
+                        && body.len().saturating_add(encoded.len())
+                            > MAX_REMOTING_RESPONSE_BODY_BYTES
+                    {
+                        overflow_start = Some(idx);
+                        break;
+                    }
                     body.extend_from_slice(&encoded);
+                }
+            }
+            if let Some(start) = overflow_start {
+                let grp = ext.get("consumerGroup").map(String::as_str).unwrap_or("");
+                let top = ext.get("topic").map(String::as_str).unwrap_or("");
+                for dropped in &res.items[start..] {
+                    let _ = broker.change_invisible_duration(grp, top, &dropped.receipt_handle, 50);
                 }
             }
             RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
@@ -1746,9 +1813,18 @@ fn handle_change_invisible_time(
         .unwrap_or(60_000);
 
     match broker.change_invisible_duration(group, topic, receipt_handle, invisible_ms) {
-        Ok(new_handle) => RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
-            .with_ext("extraInfo", new_handle)
-            .with_ext("invisibleTime", invisible_ms.to_string()),
+        Ok(new_handle) => {
+            let pop_time = new_handle
+                .split_whitespace()
+                .next()
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| rustmq_common::now_millis().to_string());
+            RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+                .with_ext("extraInfo", new_handle)
+                .with_ext("popTime", pop_time)
+                .with_ext("reviveQid", "0")
+                .with_ext("invisibleTime", invisible_ms.to_string())
+        }
         Err(e) => error_response(cmd, e),
     }
 }
@@ -2548,27 +2624,12 @@ fn handle_get_consumer_running_info(
     RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
 }
 
-fn handle_consume_message_directly(
-    broker: &RocketMqBroker,
-    cmd: &RemotingCommand,
-) -> RemotingCommand {
-    let ext = &cmd.ext_fields;
-    let msg_id = ext.get("msgId").map(String::as_str).unwrap_or("");
-    let topic = ext.get("topic").map(String::as_str);
-    match broker.view_message_by_id(topic, msg_id) {
-        Ok(msg) => {
-            let payload = serde_json::json!({
-                "order": false,
-                "autoCommit": true,
-                "consumeResult": "CR_SUCCESS",
-                "remark": format!("consumed msgId={} topic={}", msg.msg_id(), msg.topic),
-                "spentTimeMills": 0,
-            });
-            let body = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
-            RemotingCommand::create_response(cmd, response_code::SUCCESS, None).with_body(body)
-        }
-        Err(e) => error_response(cmd, e),
-    }
+fn handle_consume_message_directly(cmd: &RemotingCommand) -> RemotingCommand {
+    RemotingCommand::create_response(
+        cmd,
+        response_code::REQUEST_CODE_NOT_SUPPORTED,
+        Some("CONSUME_MESSAGE_DIRECTLY is not supported".into()),
+    )
 }
 
 fn handle_clone_group_offset(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {

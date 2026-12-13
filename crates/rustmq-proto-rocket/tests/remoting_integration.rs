@@ -1280,9 +1280,7 @@ async fn live_tcp_dynamic_acl_fine_grained_and_all_mqadmin_rpcs() {
         .with_ext("msgId", &msg_id),
     );
     let direct_resp = rpc(&mut conn, &direct).await;
-    assert_eq!(direct_resp.code, response_code::SUCCESS);
-    let direct_json: serde_json::Value = serde_json::from_slice(&direct_resp.body).unwrap();
-    assert_eq!(direct_json["consumeResult"], "CR_SUCCESS");
+    assert_eq!(direct_resp.code, response_code::REQUEST_CODE_NOT_SUPPORTED);
 
     let broker_topics = sign_as(
         "root-admin",

@@ -10,7 +10,7 @@ use rustmq_core_rocket::{ClusterBrokerEndpoint, RocketMqBroker, TopicConfig};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
@@ -78,6 +78,10 @@ pub async fn start_namesrv_tls(
     start_namesrv_inner(listener, Some(tls), broker, shutdown).await
 }
 
+const MAX_NAMESRV_CONNECTIONS: usize = 4096;
+const MAX_NAMESRV_TLS_HANDSHAKES: usize = 256;
+const NAMESRV_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 async fn start_namesrv_inner(
     listener: TcpListener,
     tls: Option<TlsAcceptor>,
@@ -91,6 +95,8 @@ async fn start_namesrv_inner(
         "RocketMQ Embedded NameServer listening"
     );
     let mut conns = tokio::task::JoinSet::new();
+    let conn_sem = Arc::new(Semaphore::new(MAX_NAMESRV_CONNECTIONS));
+    let tls_hs_sem = Arc::new(Semaphore::new(MAX_NAMESRV_TLS_HANDSHAKES));
 
     loop {
         while conns.try_join_next().is_some() {}
@@ -101,17 +107,33 @@ async fn start_namesrv_inner(
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok((stream, peer)) => {
+                        let Ok(conn_permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                            warn!(peer = %peer, "NameServer max concurrent connections reached; dropping connection");
+                            drop(stream);
+                            continue;
+                        };
                         let _ = stream.set_nodelay(true);
                         let broker_ref = Arc::clone(&broker);
                         let mut conn_shutdown = shutdown.clone();
                         let tls_ref = tls.clone();
+                        let hs_sem = Arc::clone(&tls_hs_sem);
                         conns.spawn(async move {
+                            let _conn_permit = conn_permit;
                             let res = match tls_ref {
                                 Some(acceptor) => {
+                                    let hs_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                                    let hs_permit = tokio::select! {
+                                        res = tokio::time::timeout_at(hs_deadline, hs_sem.acquire_owned()) => match res {
+                                            Ok(Ok(p)) => p,
+                                            _ => return,
+                                        },
+                                        _ = conn_shutdown.changed() => return,
+                                    };
                                     let hs = tokio::select! {
-                                        res = tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(stream)) => Some(res),
+                                        res = tokio::time::timeout_at(hs_deadline, acceptor.accept(stream)) => Some(res),
                                         _ = conn_shutdown.changed() => None,
                                     };
+                                    drop(hs_permit);
                                     match hs {
                                         Some(Ok(Ok(tls_stream))) => {
                                             handle_namesrv_connection(tls_stream, broker_ref, conn_shutdown).await
@@ -181,7 +203,14 @@ async fn handle_namesrv_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 's
         };
         let resp = dispatch_namesrv_command(&broker, &cmd);
         if !cmd.is_oneway() {
-            write_command(&mut stream, &resp).await?;
+            tokio::time::timeout(NAMESRV_WRITE_TIMEOUT, write_command(&mut stream, &resp))
+                .await
+                .map_err(|_| {
+                    rustmq_common::RustMqError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "NameServer response write timed out",
+                    ))
+                })??;
         }
     }
 }

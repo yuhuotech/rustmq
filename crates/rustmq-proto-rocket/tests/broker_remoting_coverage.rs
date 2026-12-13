@@ -743,7 +743,7 @@ async fn broker_remoting_all_admin_stats_client_and_error_paths() {
     .with_ext("msgId", "deadbeef");
     assert_eq!(
         rpc(&mut conn, &direct_miss).await.code,
-        response_code::QUERY_NOT_FOUND
+        response_code::REQUEST_CODE_NOT_SUPPORTED
     );
 
     let clone_err =
@@ -1814,6 +1814,119 @@ async fn update_topic_preserves_existing_attributes() {
         updated.attributes.get("message.type").map(String::as_str),
         Some("FIFO"),
         "UPDATE_AND_CREATE_TOPIC must preserve existing topic attributes"
+    );
+
+    let _ = shutdown_tx.send(true);
+    br_task.await.unwrap().unwrap();
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn remoting_official_request_codes_change_invisible_headers_and_consume_directly_unsupported() {
+    // 1. Official Apache RocketMQ RequestCodes (no collision with DELETE_SUBSCRIPTIONGROUP=207 or PEEK_MESSAGE=200052).
+    assert_eq!(request_code::GET_TOPICS_BY_CLUSTER, 224);
+    assert_eq!(request_code::CHANGE_MESSAGE_INVISIBILITY_TIME, 200_053);
+
+    let dir = tempdir().unwrap();
+    let cfg = make_cfg(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+    broker
+        .upsert_topic(TopicConfig::new("rc-check-t", 1, 1))
+        .unwrap();
+    let put = broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-rc".into(),
+            topic: "rc-check-t".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: "127.0.0.1:10000".parse().unwrap(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"rc-body"),
+            properties: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let br_task = tokio::spawn(start_broker_remoting(
+        listener,
+        Arc::clone(&broker),
+        shutdown_rx,
+    ));
+
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+
+    // 2. CONSUME_MESSAGE_DIRECTLY must NOT return fake CR_SUCCESS; must return REQUEST_CODE_NOT_SUPPORTED.
+    let direct = RemotingCommand::new_request(
+        request_code::CONSUME_MESSAGE_DIRECTLY,
+        1,
+        SerializeType::Json,
+    )
+    .with_ext("consumerGroup", "cg-rc")
+    .with_ext("topic", "rc-check-t")
+    .with_ext("msgId", put.msg_id.clone());
+    let direct_resp = rpc(&mut conn, &direct).await;
+    assert_eq!(
+        direct_resp.code,
+        response_code::REQUEST_CODE_NOT_SUPPORTED,
+        "CONSUME_MESSAGE_DIRECTLY must fail with REQUEST_CODE_NOT_SUPPORTED instead of fake CR_SUCCESS"
+    );
+
+    // 3. INVOKE_BROKER_TO_RESET_OFFSET (222) and GET_TOPIC_NAME_LIST (23) must be supported.
+    let reset_222 = RemotingCommand::new_request(222, 2, SerializeType::Json)
+        .with_ext("topic", "rc-check-t")
+        .with_ext("group", "cg-rc")
+        .with_ext("timestamp", "0");
+    assert_eq!(rpc(&mut conn, &reset_222).await.code, response_code::SUCCESS);
+
+    let list_23 = RemotingCommand::new_request(23, 3, SerializeType::Json);
+    let list_resp = rpc(&mut conn, &list_23).await;
+    assert_eq!(list_resp.code, response_code::SUCCESS);
+    assert!(String::from_utf8_lossy(&list_resp.body).contains("rc-check-t"));
+
+    // 4. CHANGE_MESSAGE_INVISIBILITY_TIME (200053) response must include popTime and reviveQid.
+    let pop = RemotingCommand::new_request(request_code::POP_MESSAGE, 4, SerializeType::Json)
+        .with_ext("consumerGroup", "cg-rc")
+        .with_ext("topic", "rc-check-t")
+        .with_ext("queueId", "0")
+        .with_ext("maxMsgNums", "1")
+        .with_ext("invisibleTime", "30000")
+        .with_ext("pollTime", "0");
+    let pop_resp = rpc(&mut conn, &pop).await;
+    assert_eq!(pop_resp.code, response_code::SUCCESS);
+    let (popped_msg, _) = MessageExt::decode(&pop_resp.body).unwrap();
+    let handle = popped_msg
+        .properties
+        .get(rustmq_core_rocket::constants::PROPERTY_POP_CK)
+        .unwrap()
+        .clone();
+
+    let chg = RemotingCommand::new_request(
+        request_code::CHANGE_MESSAGE_INVISIBILITY_TIME,
+        5,
+        SerializeType::Json,
+    )
+    .with_ext("consumerGroup", "cg-rc")
+    .with_ext("topic", "rc-check-t")
+    .with_ext("extraInfo", handle)
+    .with_ext("invisibleTime", "15000");
+    let chg_resp = rpc(&mut conn, &chg).await;
+    assert_eq!(chg_resp.code, response_code::SUCCESS);
+    assert!(
+        chg_resp.ext_fields.contains_key("popTime"),
+        "CHANGE_MESSAGE_INVISIBILITY_TIME must return popTime header"
+    );
+    assert!(
+        chg_resp.ext_fields.contains_key("reviveQid"),
+        "CHANGE_MESSAGE_INVISIBILITY_TIME must return reviveQid header"
     );
 
     let _ = shutdown_tx.send(true);

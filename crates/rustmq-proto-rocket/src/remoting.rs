@@ -25,6 +25,7 @@ pub mod request_code {
     pub const UPDATE_CONSUMER_OFFSET: i32 = 15;
     pub const UPDATE_AND_CREATE_TOPIC: i32 = 17;
     pub const GET_ALL_TOPIC_CONFIG: i32 = 21;
+    pub const GET_TOPIC_NAME_LIST: i32 = 23;
     pub const UPDATE_BROKER_CONFIG: i32 = 25;
     pub const GET_BROKER_CONFIG: i32 = 26;
     pub const GET_BROKER_RUNTIME_INFO: i32 = 28;
@@ -65,12 +66,13 @@ pub mod request_code {
     pub const GET_PRODUCER_CONNECTION_LIST: i32 = 204;
     pub const WIPE_WRITE_PERM_OF_BROKER: i32 = 205;
     pub const GET_ALL_TOPIC_LIST_FROM_NAMESERVER: i32 = 206;
-    pub const GET_TOPICS_BY_CLUSTER: i32 = 207;
     pub const DELETE_SUBSCRIPTIONGROUP: i32 = 207;
     pub const GET_CONSUME_STATS: i32 = 208;
     pub const DELETE_TOPIC_IN_BROKER: i32 = 215;
     pub const DELETE_TOPIC_IN_NAMESRV: i32 = 216;
     pub const RESET_CONSUMER_CLIENT_OFFSET: i32 = 220;
+    pub const INVOKE_BROKER_TO_RESET_OFFSET: i32 = 222;
+    pub const GET_TOPICS_BY_CLUSTER: i32 = 224;
 
     // Extended mqadmin / runtime query codes
     pub const QUERY_TOPIC_CONSUME_BY_WHO: i32 = 300;
@@ -92,7 +94,7 @@ pub mod request_code {
     // RocketMQ 5.x Pop Remoting codes
     pub const POP_MESSAGE: i32 = 200_050;
     pub const ACK_MESSAGE: i32 = 200_051;
-    pub const CHANGE_MESSAGE_INVISIBILITY_TIME: i32 = 200_052;
+    pub const CHANGE_MESSAGE_INVISIBILITY_TIME: i32 = 200_053;
 }
 
 /// RocketMQ Remoting ResponseCodes.

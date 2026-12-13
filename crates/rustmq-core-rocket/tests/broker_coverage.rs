@@ -1688,9 +1688,15 @@ async fn admin_stats_time_span_clone_reset_restart_recovery_and_delayed_cleanup(
             .unwrap()
     });
     tokio::time::sleep(Duration::from_millis(25)).await;
+    let t_del = std::time::Instant::now();
     assert!(broker.delete_topic("del-wake-t").unwrap());
     let woke = waiter.await.unwrap();
     assert_eq!(woke.status, PullStatus::NoNewMsg);
+    assert!(
+        t_del.elapsed() < Duration::from_millis(500),
+        "delete_topic must wake long-polling puller immediately instead of waiting full suspend timeout (elapsed={:?})",
+        t_del.elapsed()
+    );
 
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
@@ -2376,6 +2382,80 @@ async fn reset_clears_pop_fifo_locks_clone_and_replicated_offset_sync_pop_and_tx
         .expect("expected_topic must disambiguate colliding transaction_id across topics");
     assert_eq!(broker.get_max_offset("tx-iso-b", 0), 1);
     assert_eq!(broker.get_max_offset("tx-iso-a", 0), 0);
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pull_empty_cq_stale_offset_returns_illegal_and_lmq_keys_caps_enforced() {
+    let dir = tempdir().unwrap();
+    let cfg = make_cfg(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    // 1. Existing topic with empty CQ (0 messages): stale offset > 0 must return OffsetIllegal -> 0.
+    broker
+        .upsert_topic(TopicConfig::new("empty-stale-t", 1, 1))
+        .unwrap();
+    let stale_pull = broker
+        .pull_message(PullMessageRequest {
+            consumer_group: "cg-stale-empty".into(),
+            topic: "empty-stale-t".into(),
+            queue_id: 0,
+            queue_offset: 5,
+            max_msg_nums: 4,
+            sys_flag: 0,
+            commit_offset: -1,
+            suspend_timeout_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        stale_pull.status,
+        PullStatus::OffsetIllegal,
+        "stale offset > 0 on empty CQ must return OffsetIllegal, not NoNewMsg"
+    );
+    assert_eq!(stale_pull.next_begin_offset, 0);
+
+    // 2. LMQ multi-dispatch targets & indexed KEYS must both be capped at 64 per message.
+    let lmq_list = (0..80)
+        .map(|i| format!("%LMQ%cap-{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let key_list = (0..80)
+        .map(|i| format!("key-{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut cap_req = put_req("empty-stale-t", Some(0), b"capped-payload");
+    cap_req
+        .properties
+        .insert(PROPERTY_INNER_MULTI_DISPATCH.into(), lmq_list);
+    cap_req.properties.insert(PROPERTY_KEYS.into(), key_list);
+    broker.put_message(cap_req).await.unwrap();
+
+    assert_eq!(broker.get_max_offset("%LMQ%cap-0", 0), 1);
+    assert_eq!(broker.get_max_offset("%LMQ%cap-63", 0), 1);
+    assert_eq!(
+        broker.get_max_offset("%LMQ%cap-64", 0),
+        0,
+        "LMQ fanout must be capped at 64 targets per message"
+    );
+    assert_eq!(
+        broker
+            .query_messages_by_key("empty-stale-t", "key-0", 4, 0, i64::MAX)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        broker
+            .query_messages_by_key("empty-stale-t", "key-79", 4, 0, i64::MAX)
+            .unwrap()
+            .is_empty(),
+        "indexed KEYS must be capped at 64 tokens per message"
+    );
 
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();

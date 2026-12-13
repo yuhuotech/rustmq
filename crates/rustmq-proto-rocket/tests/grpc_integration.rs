@@ -254,7 +254,7 @@ async fn live_grpc_5x_proxy_full_lifecycle() {
     assert_eq!(chg_resp.status.as_ref().unwrap().code, Code::Ok as i32);
     assert!(!chg_resp.receipt_handle.is_empty());
 
-    // Long-poll ReceiveMessage receives revived message with delivery_attempt == 2
+    // Long-poll ReceiveMessage receives revived gold message with delivery_attempt == 2
     let mut revive_stream = client
         .receive_message(with_client_id(
             ReceiveMessageRequest {
@@ -262,7 +262,7 @@ async fn live_grpc_5x_proxy_full_lifecycle() {
                 message_queue: Some(mq0.clone()),
                 filter_expression: Some(FilterExpression {
                     r#type: FilterType::Tag as i32,
-                    expression: "*".to_string(),
+                    expression: "TagGold".to_string(),
                 }),
                 batch_size: 4,
                 invisible_duration: Some(ProtoDuration {
@@ -417,7 +417,10 @@ async fn live_grpc_5x_proxy_full_lifecycle() {
         .unwrap()
         .into_inner();
     assert_eq!(end_tx_resp.status.as_ref().unwrap().code, Code::Ok as i32);
-    assert_eq!(broker.get_max_offset("grpc-tx-topic", 0), 1);
+    let tx_total: i64 = (0..8)
+        .map(|qid| broker.get_max_offset("grpc-tx-topic", qid))
+        .sum();
+    assert_eq!(tx_total, 1);
 
     // 7. ForwardMessageToDeadLetterQueue & NotifyClientTermination & clean shutdown
     let dlq_seed = client
@@ -2454,6 +2457,263 @@ async fn grpc_producer_heartbeat_enforces_group_pub_acl() {
         .unwrap()
         .into_inner();
     assert_eq!(allowed.status.unwrap().code, Code::Ok as i32);
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn grpc_round_robin_queue0_gzip_body_cap_dlq_trace_fields_and_illegal_invisible_time() {
+    use rustmq_core_rocket::TopicConfig;
+    use rustmq_proto_rocket::grpc::proto::{
+        Encoding, ForwardMessageToDeadLetterQueueRequest, Message as ProtoMessage,
+        MessageQueue as ProtoQueue,
+    };
+
+    let dir = tempdir().unwrap();
+    let cfg = make_cfg(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+    broker
+        .upsert_topic(TopicConfig::new("rr-grpc-t", 4, 4))
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(start_grpc_proxy(listener, Arc::clone(&broker), shutdown_rx));
+    let mut client = MessagingServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    let topic_res = Resource {
+        resource_namespace: String::new(),
+        name: "rr-grpc-t".into(),
+    };
+    let group_res = Resource {
+        resource_namespace: String::new(),
+        name: "cg-grpc-rr".into(),
+    };
+
+    // 1. Default proto3 sys.queue_id == 0 must round-robin across queues, NOT pin all traffic to queue 0!
+    for i in 0..8 {
+        let resp = client
+            .send_message(with_client_id(
+                SendMessageRequest {
+                    messages: vec![ProtoMessage {
+                        topic: Some(topic_res.clone()),
+                        user_properties: HashMap::new(),
+                        system_properties: Some(SystemProperties {
+                            message_type: MessageType::Normal as i32,
+                            queue_id: 0,
+                            trace_context: Some(format!("trace-ctx-{i}")),
+                            ..Default::default()
+                        }),
+                        body: format!("msg-{i}").into_bytes(),
+                    }],
+                },
+                "rr-prod",
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.status.unwrap().code, Code::Ok as i32);
+    }
+    let non_empty_queues = (0..4)
+        .filter(|&qid| broker.get_max_offset("rr-grpc-t", qid) > 0)
+        .count();
+    assert!(
+        non_empty_queues > 1,
+        "default proto3 queue_id=0 must round-robin across queues (got {non_empty_queues} non-empty queues)"
+    );
+
+    // 2. GZIP body whose decompressed size exceeds max_body_size (4 MiB) must be rejected with MessageBodyTooLarge.
+    let bomb_plain = vec![0u8; 5 * 1024 * 1024];
+    let bomb_gzip = rustmq_core_rocket::message::compress_gzip(&bomb_plain).unwrap();
+    assert!(bomb_gzip.len() < 32 * 1024);
+    let bomb_resp = client
+        .send_message(with_client_id(
+            SendMessageRequest {
+                messages: vec![ProtoMessage {
+                    topic: Some(topic_res.clone()),
+                    user_properties: HashMap::new(),
+                    system_properties: Some(SystemProperties {
+                        message_type: MessageType::Normal as i32,
+                        body_encoding: Encoding::Gzip as i32,
+                        ..Default::default()
+                    }),
+                    body: bomb_gzip,
+                }],
+            },
+            "rr-prod",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        bomb_resp.status.unwrap().code,
+        Code::MessageBodyTooLarge as i32,
+        "GZIP payload expanding past max_body_size must be rejected"
+    );
+
+    // 3. Batch count > 256 must be rejected with BadRequest.
+    let too_many: Vec<ProtoMessage> = (0..260)
+        .map(|_| ProtoMessage {
+            topic: Some(topic_res.clone()),
+            user_properties: HashMap::new(),
+            system_properties: None,
+            body: b"x".to_vec(),
+        })
+        .collect();
+    let batch_err = client
+        .send_message(with_client_id(
+            SendMessageRequest { messages: too_many },
+            "rr-prod",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(batch_err.status.unwrap().code, Code::BadRequest as i32);
+
+    // 4. Receive message: trace_context preserved; ChangeInvisibleDuration with <= 0 rejected with IllegalInvisibleTime.
+    let mut recv_stream = client
+        .receive_message(with_client_id(
+            ReceiveMessageRequest {
+                group: Some(group_res.clone()),
+                message_queue: Some(ProtoQueue {
+                    topic: Some(topic_res.clone()),
+                    id: -1,
+                    permission: 0,
+                    broker: None,
+                    accept_message_types: vec![],
+                }),
+                filter_expression: None,
+                batch_size: 1,
+                invisible_duration: Some(ProtoDuration {
+                    seconds: 30,
+                    nanos: 0,
+                }),
+                auto_renew: false,
+                long_polling_timeout: None,
+                attempt_id: None,
+            },
+            "rr-cons",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+
+    let mut received_msg = None;
+    while let Some(item) = recv_stream.next().await {
+        if let Some(receive_message_response::Content::Message(m)) = item.unwrap().content {
+            received_msg = Some(m);
+        }
+    }
+    let msg = received_msg.expect("should receive a message");
+    let sys = msg.system_properties.as_ref().unwrap();
+    assert!(
+        sys.trace_context
+            .as_deref()
+            .is_some_and(|s| s.starts_with("trace-ctx-")),
+        "trace_context must round-trip through gRPC send/receive: {:?}",
+        sys.trace_context
+    );
+    let handle = sys.receipt_handle.clone().unwrap();
+
+    for bad_secs in [0i64, -5i64] {
+        let bad_chg = client
+            .change_invisible_duration(with_client_id(
+                ChangeInvisibleDurationRequest {
+                    group: Some(group_res.clone()),
+                    topic: Some(topic_res.clone()),
+                    receipt_handle: handle.clone(),
+                    invisible_duration: Some(ProtoDuration {
+                        seconds: bad_secs,
+                        nanos: 0,
+                    }),
+                    message_id: sys.message_id.clone(),
+                },
+                "rr-cons",
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            bad_chg.status.unwrap().code,
+            Code::IllegalInvisibleTime as i32,
+            "invisible_duration={bad_secs}s must fail with Code::IllegalInvisibleTime"
+        );
+    }
+
+    // 5. Forward to DLQ and receive from %DLQ% -> dead_letter_queue metadata must be populated!
+    let dlq_fwd = client
+        .forward_message_to_dead_letter_queue(with_client_id(
+            ForwardMessageToDeadLetterQueueRequest {
+                group: Some(group_res.clone()),
+                topic: Some(topic_res.clone()),
+                receipt_handle: handle,
+                message_id: sys.message_id.clone(),
+                delivery_attempt: 1,
+                max_delivery_attempts: 1,
+            },
+            "rr-cons",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(dlq_fwd.status.unwrap().code, Code::Ok as i32);
+
+    let dlq_topic_res = Resource {
+        resource_namespace: String::new(),
+        name: "%DLQ%cg-grpc-rr".into(),
+    };
+    let mut dlq_stream = client
+        .receive_message(with_client_id(
+            ReceiveMessageRequest {
+                group: Some(Resource {
+                    resource_namespace: String::new(),
+                    name: "cg-dlq-reader".into(),
+                }),
+                message_queue: Some(ProtoQueue {
+                    topic: Some(dlq_topic_res),
+                    id: 0,
+                    permission: 0,
+                    broker: None,
+                    accept_message_types: vec![],
+                }),
+                filter_expression: None,
+                batch_size: 1,
+                invisible_duration: Some(ProtoDuration {
+                    seconds: 30,
+                    nanos: 0,
+                }),
+                auto_renew: false,
+                long_polling_timeout: None,
+                attempt_id: None,
+            },
+            "dlq-cons",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+
+    let mut dlq_msg = None;
+    while let Some(item) = dlq_stream.next().await {
+        if let Some(receive_message_response::Content::Message(m)) = item.unwrap().content {
+            dlq_msg = Some(m);
+        }
+    }
+    let dlq_sys = dlq_msg
+        .expect("DLQ message should be readable")
+        .system_properties
+        .unwrap();
+    let dlq_meta = dlq_sys
+        .dead_letter_queue
+        .expect("DLQ message must populate system_properties.dead_letter_queue");
+    assert_eq!(dlq_meta.topic, "rr-grpc-t");
+    assert_eq!(dlq_meta.message_id, sys.message_id);
 
     let _ = shutdown_tx.send(true);
     let _ = server_task.await;

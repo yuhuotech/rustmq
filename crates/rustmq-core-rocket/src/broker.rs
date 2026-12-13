@@ -2218,8 +2218,12 @@ impl RocketMqBroker {
         cq_entry: ConsumeQueueEntry,
         store_timestamp_ms: u64,
     ) -> BrokerResult<()> {
+        const MAX_LMQ_TARGETS: usize = 64;
         let mut seen = HashSet::new();
         for token in raw_targets.split(',') {
+            if seen.len() >= MAX_LMQ_TARGETS {
+                break;
+            }
             let lmq_name = token.trim();
             if !is_lmq(lmq_name) || lmq_name == primary_topic || !seen.insert(lmq_name) {
                 continue;
@@ -2313,11 +2317,12 @@ impl RocketMqBroker {
         req.properties
             .insert(PROPERTY_TRANSACTION_ID.to_string(), tx_id.clone());
 
+        const MAX_TX_IMMUNITY_MS: u64 = 24 * 60 * 60 * 1000;
         let immunity_ms = req
             .properties
             .get(PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS)
             .and_then(|v| v.parse::<u64>().ok())
-            .map(|s| s.saturating_mul(1000))
+            .map(|s| s.saturating_mul(1000).min(MAX_TX_IMMUNITY_MS))
             .unwrap_or_else(|| self.tx_timeout_ms.load(Ordering::Acquire));
 
         let mut res = self
@@ -2418,10 +2423,8 @@ impl RocketMqBroker {
         }
 
         // Avoid inserting unbounded queue_notifiers entries for non-existent arbitrary topics.
-        if topic_cfg.is_none()
-            && !is_lmq(&req.topic)
-            && !req.topic.starts_with(RETRY_GROUP_TOPIC_PREFIX)
-        {
+        let valid_lmq = is_lmq(&req.topic) && self.enable_lmq() && req.queue_id == 0;
+        if topic_cfg.is_none() && !valid_lmq {
             return self.try_pull_once(&req, &compiled_filter);
         }
 
@@ -2444,7 +2447,9 @@ impl RocketMqBroker {
                     return Ok(attempt);
                 }
                 PullStatus::NoNewMsg => {
-                    if *shutdown_rx.borrow() {
+                    // Exit immediately if the topic was deleted while waiting (don't sleep until deadline).
+                    if *shutdown_rx.borrow() || (!valid_lmq && !self.topics.contains_key(&req.topic))
+                    {
                         return Ok(attempt);
                     }
                     let now = tokio::time::Instant::now();
@@ -2453,7 +2458,7 @@ impl RocketMqBroker {
                     }
                     tokio::select! {
                         () = notified => {
-                            // New message arrived; immediately re-read!
+                            // New message arrived or topic deleted; immediately re-check!
                             continue;
                         }
                         () = tokio::time::sleep_until(deadline) => {
@@ -2476,10 +2481,19 @@ impl RocketMqBroker {
         filter: &CompiledFilter,
     ) -> BrokerResult<PullMessageResult> {
         let Some(cq) = self.get_existing_consume_queue(&req.topic, req.queue_id) else {
-            // Topic exists but queue has no messages yet (or topic auto-creates lazily).
+            // If the topic exists (or valid LMQ) with an empty queue (min=0, max=0) and the
+            // consumer requests a non-zero offset (e.g. stale offset after recreate), return
+            // OffsetIllegal pointing back to 0 so the client resets cleanly instead of stalling.
+            let topic_live = self.topics.contains_key(&req.topic)
+                || (is_lmq(&req.topic) && self.enable_lmq() && req.queue_id == 0);
+            let status = if topic_live && req.queue_offset != 0 {
+                PullStatus::OffsetIllegal
+            } else {
+                PullStatus::NoNewMsg
+            };
             return Ok(PullMessageResult {
-                status: PullStatus::NoNewMsg,
-                next_begin_offset: req.queue_offset.max(0),
+                status,
+                next_begin_offset: 0,
                 min_offset: 0,
                 max_offset: 0,
                 messages: Vec::new(),
@@ -2653,10 +2667,9 @@ impl RocketMqBroker {
             let topic_cfg = self.get_topic(&req.topic);
             let read_q_nums = topic_cfg.as_ref().map_or(1, |t| t.read_queue_nums.max(1));
 
+            let valid_lmq = is_lmq(&req.topic) && self.enable_lmq() && req.queue_id <= 0;
             let (n_primary_opt, n_retry_opt) = if deadline.is_some()
-                && (topic_cfg.is_some()
-                    || is_lmq(&req.topic)
-                    || req.topic.starts_with(RETRY_GROUP_TOPIC_PREFIX))
+                && (topic_cfg.is_some() || valid_lmq)
             {
                 let watch_qid = if req.queue_id >= 0 { req.queue_id } else { 0 };
                 (
@@ -2748,7 +2761,8 @@ impl RocketMqBroker {
     ) -> BrokerResult<(PopMessageResult, bool)> {
         let retry_t = retry_topic(&req.consumer_group);
         let has_retry_cq = self.get_existing_consume_queue(&retry_t, 0).is_some();
-        if !has_retry_cq && self.get_topic(&req.topic).is_none() && !is_lmq(&req.topic) {
+        let valid_lmq = is_lmq(&req.topic) && self.enable_lmq() && req.queue_id <= 0;
+        if !has_retry_cq && self.get_topic(&req.topic).is_none() && !valid_lmq {
             return Ok((
                 PopMessageResult {
                     items: Vec::new(),
@@ -4839,8 +4853,12 @@ impl RocketMqBroker {
                     && lmq_enabled
                     && let Some(raw_targets) = msg.properties.get(PROPERTY_INNER_MULTI_DISPATCH)
                 {
+                    const MAX_LMQ_TARGETS: usize = 64;
                     let mut seen = HashSet::new();
                     for token in raw_targets.split(',') {
+                        if seen.len() >= MAX_LMQ_TARGETS {
+                            break;
+                        }
                         let lmq_name = token.trim();
                         if !is_lmq(lmq_name)
                             || lmq_name == msg.topic
@@ -5410,31 +5428,34 @@ impl RocketMqBroker {
         &self,
         props: &BTreeMap<String, String>,
     ) -> Option<(u64, &'static str, i32)> {
+        const MAX_TIMER_DELAY_MS: u64 = 30 * 24 * 60 * 60 * 1000;
         let now = now_millis();
+        let max_deliver_ms = now.saturating_add(MAX_TIMER_DELAY_MS);
 
         if let Some(v) = props.get(PROPERTY_TIMER_DELIVER_MS)
             && let Ok(deliver_ms) = v.parse::<u64>()
             && deliver_ms > now
         {
-            return Some((deliver_ms, RMQ_SYS_TIMER_TOPIC, 0));
+            return Some((deliver_ms.min(max_deliver_ms), RMQ_SYS_TIMER_TOPIC, 0));
         }
 
         if let Some(v) = props.get(PROPERTY_TIMER_DELAY_MS)
             && let Ok(delay_ms) = v.parse::<u64>()
             && delay_ms > 0
         {
-            return Some((now.saturating_add(delay_ms), RMQ_SYS_TIMER_TOPIC, 0));
+            return Some((
+                now.saturating_add(delay_ms.min(MAX_TIMER_DELAY_MS)),
+                RMQ_SYS_TIMER_TOPIC,
+                0,
+            ));
         }
 
         if let Some(v) = props.get(PROPERTY_TIMER_DELAY_SEC)
             && let Ok(delay_sec) = v.parse::<u64>()
             && delay_sec > 0
         {
-            return Some((
-                now.saturating_add(delay_sec.saturating_mul(1000)),
-                RMQ_SYS_TIMER_TOPIC,
-                0,
-            ));
+            let bounded_ms = delay_sec.saturating_mul(1000).min(MAX_TIMER_DELAY_MS);
+            return Some((now.saturating_add(bounded_ms), RMQ_SYS_TIMER_TOPIC, 0));
         }
 
         if let Some(v) = props.get(PROPERTY_DELAY_TIME_LEVEL)
@@ -5564,8 +5585,12 @@ impl RocketMqBroker {
         }
 
         if let Some(keys) = props.get(PROPERTY_KEYS) {
+            const MAX_INDEXED_KEYS_PER_MESSAGE: usize = 64;
             let mut seen = HashSet::new();
             for token in keys.split_whitespace() {
+                if seen.len() >= MAX_INDEXED_KEYS_PER_MESSAGE {
+                    break;
+                }
                 if token.is_empty() || uniq_opt == Some(token) || !seen.insert(token) {
                     continue;
                 }

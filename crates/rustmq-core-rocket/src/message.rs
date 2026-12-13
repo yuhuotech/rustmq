@@ -482,14 +482,20 @@ pub fn compress_gzip(data: &[u8]) -> Result<Vec<u8>> {
 
 /// Decompresses RFC 1952 GZIP bytes with a hard output cap against decompression bombs.
 pub fn decompress_gzip(data: &[u8]) -> Result<Vec<u8>> {
+    decompress_gzip_bounded(data, MAX_ZLIB_DECOMPRESS_BYTES)
+}
+
+/// Decompresses RFC 1952 GZIP bytes enforcing a caller-specified `max_bytes` decompressed cap.
+pub fn decompress_gzip_bounded(data: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    let cap = max_bytes.min(MAX_ZLIB_DECOMPRESS_BYTES);
     let decoder = GzDecoder::new(data);
-    let mut limited = decoder.take((MAX_ZLIB_DECOMPRESS_BYTES + 1) as u64);
+    let mut limited = decoder.take((cap.saturating_add(1)) as u64);
     let mut out = Vec::new();
     limited.read_to_end(&mut out)?;
-    if out.len() > MAX_ZLIB_DECOMPRESS_BYTES {
+    if out.len() > cap {
         return Err(RustMqError::RecordTooLarge {
             size: out.len(),
-            max_size: MAX_ZLIB_DECOMPRESS_BYTES,
+            max_size: cap,
         });
     }
     Ok(out)
@@ -497,7 +503,12 @@ pub fn decompress_gzip(data: &[u8]) -> Result<Vec<u8>> {
 
 /// Transcodes RocketMQ 5.x gRPC GZIP payload to 4.x/CommitLog ZLIB format.
 pub fn gzip_to_zlib(data: &[u8]) -> Result<Vec<u8>> {
-    let raw = decompress_gzip(data)?;
+    gzip_to_zlib_bounded(data, MAX_ZLIB_DECOMPRESS_BYTES)
+}
+
+/// Transcodes RocketMQ 5.x gRPC GZIP payload to ZLIB while enforcing `max_decompressed_bytes`.
+pub fn gzip_to_zlib_bounded(data: &[u8], max_decompressed_bytes: usize) -> Result<Vec<u8>> {
+    let raw = decompress_gzip_bounded(data, max_decompressed_bytes)?;
     compress_zlib(&raw)
 }
 
