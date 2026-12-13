@@ -200,7 +200,9 @@ void test_mqtt311_qos_and_wildcards() {
     require(got[base + "/logs/sys/kern"] == "qos2-val", "QoS 2 # wildcard message mismatch");
 
     auto extra = mqtt_receive_one(sub.client, 250);
-    require(!extra.has_value(), "received unexpected non-matching topic: " + extra->topic);
+    if (extra.has_value()) {
+        require(false, "received unexpected non-matching topic: " + extra->topic);
+    }
 }
 
 void test_mqtt50_qos_and_properties() {
@@ -367,8 +369,10 @@ void test_mqtt_lwt_abrupt_drop_vs_clean_disconnect() {
     }
 
     auto should_be_none = mqtt_receive_one(obs.client, 350);
-    require(!should_be_none.has_value(),
-            "LWT unexpectedly fired on clean DISCONNECT: " + should_be_none->payload);
+    if (should_be_none.has_value()) {
+        require(false,
+                "LWT unexpectedly fired on clean DISCONNECT: " + should_be_none->payload);
+    }
 
     // 2. Abrupt TCP drop without DISCONNECT packet -> LWT MUST fire!
     {
@@ -444,7 +448,8 @@ void test_mqtt_persistent_session_offline_qos1_buffering() {
     {
         MqttClientGuard pub;
         mqtt_v311_connect(pub, unique_name("cpp-persist-pub"), true);
-        for (const std::string& p : {"offline-msg-1", "offline-msg-2"}) {
+        for (const char* p_raw : {"offline-msg-1", "offline-msg-2"}) {
+            const std::string p(p_raw);
             MQTTClient_deliveryToken tok = 0;
             require(MQTTClient_publish(pub.client, topic.c_str(),
                                        static_cast<int>(p.size()), p.data(), 1, 0, &tok) == MQTTCLIENT_SUCCESS,
