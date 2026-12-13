@@ -32,6 +32,9 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_TLS_HANDSHAKES: usize = 256;
 const MAX_MESSAGE_BODY_SIZE: u64 = 64 * 1024 * 1024;
+const MAX_PIPELINED_PUBLISH_BATCH: usize = 64;
+const MAX_PIPELINED_PUBLISH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PIPELINED_ACK_BATCH: usize = 64;
 
 #[derive(Debug, Default)]
 struct ClientCapabilities {
@@ -636,7 +639,7 @@ where
 
     // 6. Split stream for cancellation-safe full-duplex session loop.
     let (mut read_half, write_half) = tokio::io::split(stream);
-    let mut writer = BufWriter::with_capacity(64 * 1024, write_half);
+    let mut writer = BufWriter::with_capacity(128 * 1024, write_half);
 
     if force_close_rx.as_ref().is_none_or(|rx| *rx.borrow()) {
         let err = AmqpError::hard(
@@ -649,7 +652,8 @@ where
         return Ok(());
     }
 
-    let (inbound_tx, mut inbound_rx) = mpsc::channel::<std::result::Result<RawFrame, FrameReadError>>(256);
+    let (inbound_tx, mut inbound_rx) =
+        mpsc::channel::<std::result::Result<RawFrame, FrameReadError>>(1024);
     let reader_task = tokio::spawn(async move {
         loop {
             let res = read_frame_buffered(&mut read_half, &mut read_buf, frame_max).await;
@@ -712,13 +716,53 @@ where
         client_caps: &client_caps,
     };
 
+    let mut deferred_inbound: Option<std::result::Result<RawFrame, FrameReadError>> = None;
+
     'conn: loop {
+        if let Some(in_item) = deferred_inbound.take() {
+            match in_item {
+                Ok(frame) => {
+                    last_inbound_at = Instant::now();
+                    match handle_inbound_frame(
+                        &mut session_ctx,
+                        &mut writer,
+                        &mut event_rx,
+                        &mut inbound_rx,
+                        &mut deferred_inbound,
+                        frame,
+                    )
+                    .await
+                    {
+                        Ok(true) => continue,
+                        Ok(false) => break,
+                        Err(e) => {
+                            debug!(conn_id, error = %e, "AMQP writer error");
+                            break;
+                        }
+                    }
+                }
+                Err(FrameReadError::Protocol(err)) => {
+                    send_connection_close(&mut writer, &err).await;
+                    break;
+                }
+                Err(FrameReadError::Eof | FrameReadError::Io(_)) => break,
+            }
+        }
         tokio::select! {
             maybe_in = inbound_rx.recv() => {
                 match maybe_in {
                     Some(Ok(frame)) => {
                         last_inbound_at = Instant::now();
-                        match handle_inbound_frame(&mut session_ctx, &mut writer, &mut event_rx, frame).await {
+                        match handle_inbound_frame(
+                            &mut session_ctx,
+                            &mut writer,
+                            &mut event_rx,
+                            &mut inbound_rx,
+                            &mut deferred_inbound,
+                            frame,
+                        )
+                        .await
+                        {
                             Ok(true) => {}
                             Ok(false) => break, // Clean Connection.Close
                             Err(e) => {
@@ -741,8 +785,8 @@ where
                 if send_channel_event(&session_ctx, &mut writer, first_ev).await.is_err() {
                     break;
                 }
-                // Drain queued events in a small batch before flushing for throughput.
-                for _ in 0..64 {
+                // Drain queued events in a batch before flushing for throughput.
+                for _ in 0..256 {
                     match event_rx.try_recv() {
                         Ok(ev) => {
                             if send_channel_event(&session_ctx, &mut writer, ev).await.is_err() {
@@ -863,6 +907,8 @@ async fn handle_inbound_frame<W: AsyncWrite + Unpin>(
     ctx: &mut SessionContext<'_>,
     writer: &mut W,
     event_rx: &mut mpsc::UnboundedReceiver<(u16, u64, ChannelEvent)>,
+    inbound_rx: &mut mpsc::Receiver<std::result::Result<RawFrame, FrameReadError>>,
+    deferred_inbound: &mut Option<std::result::Result<RawFrame, FrameReadError>>,
     frame: RawFrame,
 ) -> std::io::Result<bool> {
     if frame.frame_type == FRAME_HEARTBEAT {
@@ -1013,7 +1059,16 @@ async fn handle_inbound_frame<W: AsyncWrite + Unpin>(
                 return Ok(false);
             }
 
-            let res = handle_channel_method(ctx, writer, event_rx, channel, method).await;
+            let res = handle_channel_method(
+                ctx,
+                writer,
+                event_rx,
+                inbound_rx,
+                deferred_inbound,
+                channel,
+                method,
+            )
+            .await;
             match res {
                 Ok(keep_open) => Ok(keep_open),
                 Err(err) => apply_amqp_error(ctx, writer, channel, err).await,
@@ -1082,7 +1137,14 @@ async fn handle_inbound_frame<W: AsyncWrite + Unpin>(
 
             if header.body_size == 0 {
                 let finished = ch_state.pending_publish.take().expect("pending exists");
-                if let Err(err) = finish_publish(ctx, channel, finished).await {
+                let batch = collect_pipelined_publishes(
+                    ch_state,
+                    channel,
+                    finished,
+                    inbound_rx,
+                    deferred_inbound,
+                );
+                if let Err(err) = finish_publish_batch(ctx, channel, batch).await {
                     return apply_amqp_error(ctx, writer, channel, err).await;
                 }
             }
@@ -1126,7 +1188,14 @@ async fn handle_inbound_frame<W: AsyncWrite + Unpin>(
             pending.body.extend_from_slice(&frame.payload);
             if received == pending.expected_body_size {
                 let finished = ch_state.pending_publish.take().expect("pending exists");
-                if let Err(err) = finish_publish(ctx, channel, finished).await {
+                let batch = collect_pipelined_publishes(
+                    ch_state,
+                    channel,
+                    finished,
+                    inbound_rx,
+                    deferred_inbound,
+                );
+                if let Err(err) = finish_publish_batch(ctx, channel, batch).await {
                     return apply_amqp_error(ctx, writer, channel, err).await;
                 }
             }
@@ -1139,20 +1208,128 @@ async fn handle_inbound_frame<W: AsyncWrite + Unpin>(
     }
 }
 
-async fn finish_publish(
-    ctx: &mut SessionContext<'_>,
-    channel: u16,
-    pending: PendingPublish,
-) -> RmqResult<()> {
-    let req = PublishRequest {
+fn pending_to_request(pending: PendingPublish) -> PublishRequest {
+    PublishRequest {
         exchange: pending.exchange,
         routing_key: pending.routing_key,
         mandatory: pending.mandatory,
         immediate: pending.immediate,
         properties: pending.header.unwrap_or_default(),
         body: pending.body.freeze(),
-    };
-    ctx.broker.basic_publish(ctx.conn_id, channel, req).await
+    }
+}
+
+/// Greedily drains already-buffered consecutive `Basic.Publish` frame triples on the same channel
+/// so pipelined publishers coalesce into a single broker/storage batch. Any non-matching or
+/// malformed frame is stashed in `deferred_inbound` for normal error-handling on the next iteration.
+fn collect_pipelined_publishes(
+    ch_state: &mut ChannelIoState,
+    channel: u16,
+    first: PendingPublish,
+    inbound_rx: &mut mpsc::Receiver<std::result::Result<RawFrame, FrameReadError>>,
+    deferred_inbound: &mut Option<std::result::Result<RawFrame, FrameReadError>>,
+) -> Vec<PublishRequest> {
+    let first_req = pending_to_request(first);
+    let mut total_bytes = first_req.body.len();
+    let mut batch = Vec::with_capacity(16);
+    batch.push(first_req);
+
+    while batch.len() < MAX_PIPELINED_PUBLISH_BATCH && total_bytes < MAX_PIPELINED_PUBLISH_BYTES {
+        let next = match inbound_rx.try_recv() {
+            Ok(item) => item,
+            Err(_) => break,
+        };
+        let frame = match next {
+            Ok(f) => f,
+            Err(e) => {
+                *deferred_inbound = Some(Err(e));
+                break;
+            }
+        };
+        if frame.channel != channel {
+            *deferred_inbound = Some(Ok(frame));
+            break;
+        }
+        if ch_state.pending_publish.is_none() {
+            if frame.frame_type == FRAME_METHOD
+                && frame.payload.len() >= 4
+                && frame.payload[0..4] == [0, 60, 0, 40]
+                && let Ok(AmqpMethod::BasicPublish {
+                    exchange,
+                    routing_key,
+                    mandatory,
+                    immediate,
+                    ..
+                }) = AmqpMethod::decode(&frame.payload)
+                && !immediate
+            {
+                ch_state.pending_publish = Some(PendingPublish {
+                    exchange,
+                    routing_key,
+                    mandatory,
+                    immediate,
+                    header: None,
+                    expected_body_size: 0,
+                    body: BytesMut::new(),
+                });
+                continue;
+            }
+            *deferred_inbound = Some(Ok(frame));
+            break;
+        } else {
+            let pending = ch_state.pending_publish.as_mut().expect("pending exists");
+            match frame.frame_type {
+                FRAME_HEADER if pending.header.is_none() => {
+                    if let Ok(header) = decode_content_header(&frame.payload)
+                        && header.class_id == BASIC_CLASS_ID
+                        && header.body_size <= MAX_MESSAGE_BODY_SIZE
+                    {
+                        pending.expected_body_size = header.body_size;
+                        pending.header = Some(header.properties);
+                        if header.body_size == 0 {
+                            let done = ch_state.pending_publish.take().expect("pending exists");
+                            batch.push(pending_to_request(done));
+                        }
+                        continue;
+                    }
+                    *deferred_inbound = Some(Ok(frame));
+                    break;
+                }
+                FRAME_BODY if pending.header.is_some() => {
+                    let received =
+                        (pending.body.len() as u64).saturating_add(frame.payload.len() as u64);
+                    if received <= pending.expected_body_size && received <= MAX_MESSAGE_BODY_SIZE {
+                        pending.body.extend_from_slice(&frame.payload);
+                        if received == pending.expected_body_size {
+                            let done = ch_state.pending_publish.take().expect("pending exists");
+                            let req = pending_to_request(done);
+                            total_bytes += req.body.len();
+                            batch.push(req);
+                        }
+                        continue;
+                    }
+                    *deferred_inbound = Some(Ok(frame));
+                    break;
+                }
+                _ => {
+                    *deferred_inbound = Some(Ok(frame));
+                    break;
+                }
+            }
+        }
+    }
+
+    batch
+}
+
+async fn finish_publish_batch(
+    ctx: &mut SessionContext<'_>,
+    channel: u16,
+    batch: Vec<PublishRequest>,
+) -> RmqResult<()> {
+    ctx.broker
+        .basic_publish_batch(ctx.conn_id, channel, batch)
+        .await
 }
 
 async fn drain_pending_events<W: AsyncWrite + Unpin>(
@@ -1180,6 +1357,8 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
     ctx: &mut SessionContext<'_>,
     writer: &mut W,
     event_rx: &mut mpsc::UnboundedReceiver<(u16, u64, ChannelEvent)>,
+    inbound_rx: &mut mpsc::Receiver<std::result::Result<RawFrame, FrameReadError>>,
+    deferred_inbound: &mut Option<std::result::Result<RawFrame, FrameReadError>>,
     channel: u16,
     method: AmqpMethod,
 ) -> RmqResult<bool> {
@@ -1575,8 +1754,35 @@ async fn handle_channel_method<W: AsyncWrite + Unpin>(
             delivery_tag,
             multiple,
         } => {
-            ctx.broker
-                .basic_ack(ctx.conn_id, channel, delivery_tag, multiple)?;
+            let mut acks = Vec::with_capacity(8);
+            acks.push((delivery_tag, multiple));
+            while acks.len() < MAX_PIPELINED_ACK_BATCH {
+                match inbound_rx.try_recv() {
+                    Ok(Ok(next_frame))
+                        if next_frame.channel == channel
+                            && next_frame.frame_type == FRAME_METHOD
+                            && next_frame.payload.len() >= 4
+                            && next_frame.payload[0..4] == [0, 60, 0, 80] =>
+                    {
+                        if let Ok(AmqpMethod::BasicAck {
+                            delivery_tag: dt,
+                            multiple: m,
+                        }) = AmqpMethod::decode(&next_frame.payload)
+                        {
+                            acks.push((dt, m));
+                        } else {
+                            *deferred_inbound = Some(Ok(next_frame));
+                            break;
+                        }
+                    }
+                    Ok(other) => {
+                        *deferred_inbound = Some(other);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            ctx.broker.basic_ack_batch(ctx.conn_id, channel, &acks)?;
         }
         AmqpMethod::BasicNack {
             delivery_tag,

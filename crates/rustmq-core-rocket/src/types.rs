@@ -201,6 +201,30 @@ pub struct PutBatchRequest {
     pub items: Vec<BatchMessageItem>,
 }
 
+/// Zero-`BTreeMap` raw-wire batch publish request for Remoting `SEND_BATCH_MESSAGE`.
+#[derive(Debug, Clone)]
+pub struct PutBatchRawRequest {
+    pub producer_group: String,
+    pub topic: String,
+    pub default_topic: Option<String>,
+    pub default_topic_queue_nums: Option<u32>,
+    pub queue_id: Option<i32>,
+    pub sys_flag: i32,
+    pub born_timestamp: i64,
+    pub born_host: SocketAddr,
+    pub raw_body: Bytes,
+}
+
+/// Compact result for Remoting `SEND_BATCH_MESSAGE` containing the pre-joined comma-separated
+/// `offset_msg_id` list without allocating per-item `PutMessageResult` structs or unused `msg_id`s.
+#[derive(Debug, Clone)]
+pub struct PutBatchRawResult {
+    pub queue_id: i32,
+    pub first_queue_offset: i64,
+    pub offset_msg_ids: String,
+    pub message_count: usize,
+}
+
 /// Result of publishing a message.
 #[derive(Debug, Clone)]
 pub struct PutMessageResult {
@@ -243,6 +267,18 @@ pub struct PullMessageResult {
     pub min_offset: i64,
     pub max_offset: i64,
     pub messages: Vec<MessageExt>,
+}
+
+/// Wire-ready result of `PullMessage` for Remoting 4.x consumers, skipping redundant
+/// `MessageExt::decode` + `MessageExt::encode` round-trips on the hot pull path.
+#[derive(Debug, Clone)]
+pub struct PullRawMessageResult {
+    pub status: PullStatus,
+    pub next_begin_offset: i64,
+    pub min_offset: i64,
+    pub max_offset: i64,
+    pub body: Bytes,
+    pub message_count: usize,
 }
 
 /// Request parameters for 5.x PopMessage.

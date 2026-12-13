@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -31,10 +32,13 @@ use rustmq_core_rocket::{
     MessageExt, PopMessageRequest, PutMessageRequest, RocketMqBroker, SubscriptionFilter,
     TopicConfig, TransactionCommitState, java_string_hash_code, parse_grpc_v2_authorization,
 };
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio_rustls::TlsAcceptor;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::MetadataMap;
+use tonic::transport::server::{Connected, TcpConnectInfo};
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status as TonicStatus, Streaming};
 use tracing::{debug, info};
@@ -80,34 +84,193 @@ impl Stream for TcpListenerIncoming {
     }
 }
 
+enum MaybeTlsStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::server::TlsStream<TcpStream>>),
+}
+
+impl Connected for MaybeTlsStream {
+    type ConnectInfo = TcpConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        match self {
+            Self::Plain(s) => s.connect_info(),
+            Self::Tls(s) => s.get_ref().0.connect_info(),
+        }
+    }
+}
+
+impl AsyncRead for MaybeTlsStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for MaybeTlsStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+fn build_ephemeral_h2_tls_acceptor(local_addr: SocketAddr) -> Result<TlsAcceptor> {
+    rustmq_common::tls::ensure_crypto_provider();
+    let mut sans = vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "::1".to_string(),
+    ];
+    let ip_str = local_addr.ip().to_string();
+    if !sans.contains(&ip_str) {
+        sans.push(ip_str);
+    }
+    let certified = rcgen::generate_simple_self_signed(sans).map_err(|e| {
+        RustMqError::Config(format!("failed to generate ephemeral gRPC TLS cert: {e}"))
+    })?;
+    let cert_der = tokio_rustls::rustls::pki_types::CertificateDer::from(
+        certified.cert.der().to_vec(),
+    );
+    let key_der = tokio_rustls::rustls::pki_types::PrivateKeyDer::try_from(
+        certified.signing_key.serialize_der(),
+    )
+    .map_err(|e| RustMqError::Config(format!("failed to serialize ephemeral gRPC TLS key: {e}")))?;
+
+    #[allow(deprecated)]
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let mut cfg = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| RustMqError::Config(format!("invalid ephemeral gRPC TLS protocol version: {e}")))?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .map_err(|e| RustMqError::Config(format!("invalid ephemeral gRPC TLS config: {e}")))?;
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    Ok(TlsAcceptor::from(Arc::new(cfg)))
+}
+
 /// Runs the RocketMQ 5.x gRPC Proxy (`apache.rocketmq.v2.MessagingService`) on `listener`
 /// until `shutdown` signals `true`.
+///
+/// Matches Apache RocketMQ 5.x Proxy `OptionalSslHandler` by peeking the first byte of each
+/// accepted socket: TLS ClientHello (`0x16`) is upgraded with an ephemeral ALPN `h2` certificate
+/// (supporting Go v5 SDK's default `EnableSsl = true`), while plaintext connections speak h2c.
 pub async fn start_grpc_proxy(
     listener: TcpListener,
     broker: Arc<RocketMqBroker>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let local_addr = listener.local_addr()?;
-    info!(addr = %local_addr, tls = false, "RocketMQ 5.x gRPC Proxy listening");
+    let tls_acceptor = build_ephemeral_h2_tls_acceptor(local_addr)?;
+    info!(
+        addr = %local_addr,
+        tls = "auto(h2c+h2)",
+        "RocketMQ 5.x gRPC Proxy listening"
+    );
 
     let service = RocketMqGrpcService {
         broker,
         listen_addr: local_addr,
         fifo_groups: Arc::new(DashMap::new()),
+        client_cancel: Arc::new(DashMap::new()),
         stream_seq: Arc::new(AtomicU64::new(1)),
         shutdown: shutdown.clone(),
     };
 
-    Server::builder()
+    let (conn_tx, conn_rx) = mpsc::channel::<std::io::Result<MaybeTlsStream>>(256);
+    let handshake_sem = Arc::new(Semaphore::new(256));
+    let mut accept_shutdown = shutdown.clone();
+    let accept_task = tokio::spawn(async move {
+        loop {
+            let (stream, _peer) = tokio::select! {
+                res = listener.accept() => match res {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let _ = conn_tx.send(Err(e)).await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                },
+                res = accept_shutdown.changed() => {
+                    if res.is_err() || *accept_shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let _ = stream.set_nodelay(true);
+            let Ok(permit) = Arc::clone(&handshake_sem).try_acquire_owned() else {
+                continue;
+            };
+            let acceptor = tls_acceptor.clone();
+            let tx = conn_tx.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let mut first_byte = [0u8; 1];
+                let peek_res =
+                    tokio::time::timeout(Duration::from_secs(5), stream.peek(&mut first_byte))
+                        .await;
+                let Ok(Ok(n)) = peek_res else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                if first_byte[0] == 0x16 {
+                    if let Ok(Ok(tls_stream)) =
+                        tokio::time::timeout(Duration::from_secs(5), acceptor.accept(stream)).await
+                    {
+                        let _ = tx.send(Ok(MaybeTlsStream::Tls(Box::new(tls_stream)))).await;
+                    }
+                } else {
+                    let _ = tx.send(Ok(MaybeTlsStream::Plain(stream))).await;
+                }
+            });
+        }
+    });
+
+    let serve_res = Server::builder()
+        .http2_adaptive_window(Some(true))
+        .initial_connection_window_size(Some(4 * 1024 * 1024))
+        .initial_stream_window_size(Some(2 * 1024 * 1024))
         .add_service(
             MessagingServiceServer::new(service)
                 .max_decoding_message_size(64 * 1024 * 1024),
         )
-        .serve_with_incoming_shutdown(TcpListenerIncoming { listener }, async move {
+        .serve_with_incoming_shutdown(ReceiverStream::new(conn_rx), async move {
             let _ = shutdown.wait_for(|v| *v).await;
         })
-        .await
-        .map_err(|e| RustMqError::Io(std::io::Error::other(format!("gRPC proxy error: {e}"))))?;
+        .await;
+
+    accept_task.abort();
+    let _ = accept_task.await;
+
+    serve_res.map_err(|e| RustMqError::Io(std::io::Error::other(format!("gRPC proxy error: {e}"))))?;
 
     info!(addr = %local_addr, "RocketMQ 5.x gRPC Proxy stopped");
     Ok(())
@@ -138,11 +301,15 @@ pub async fn start_grpc_proxy_tls(
         broker,
         listen_addr: local_addr,
         fifo_groups: Arc::new(DashMap::new()),
+        client_cancel: Arc::new(DashMap::new()),
         stream_seq: Arc::new(AtomicU64::new(1)),
         shutdown: shutdown.clone(),
     };
 
     Server::builder()
+        .http2_adaptive_window(Some(true))
+        .initial_connection_window_size(Some(4 * 1024 * 1024))
+        .initial_stream_window_size(Some(2 * 1024 * 1024))
         .tls_config(tls_config)
         .map_err(|e| RustMqError::Config(format!("invalid gRPC TLS config: {e}")))?
         .add_service(
@@ -162,6 +329,8 @@ pub async fn start_grpc_proxy_tls(
 const MAX_GRPC_SEND_BATCH_SIZE: usize = 256;
 const MAX_GRPC_BODY_SIZE: usize = 4 * 1024 * 1024;
 const MAX_GRPC_FIFO_GROUPS_PER_STREAM: usize = 256;
+const MAX_CLIENT_CANCEL_ENTRIES: usize = 16_384;
+const CLIENT_TERMINATED_TOMBSTONE_TTL: Duration = Duration::from_secs(30);
 const PROPERTY_TRACE_CONTEXT: &str = "TRACE_CONTEXT";
 
 struct RocketMqGrpcService {
@@ -171,6 +340,10 @@ struct RocketMqGrpcService {
     /// Removing a stream on disconnect guarantees stale `fifo=false` never permanently shadows
     /// broker-configured orderly groups or topics.
     fifo_groups: Arc<DashMap<String, HashMap<u64, bool>>>,
+    /// Per-`client_id` cancellation channels + last-update timestamp signalled by
+    /// `NotifyClientTermination` so both in-flight and late-racing `ReceiveMessage` long-poll
+    /// tasks abort immediately during PushConsumer shutdown.
+    client_cancel: Arc<DashMap<String, (watch::Sender<bool>, Instant)>>,
     stream_seq: Arc<AtomicU64>,
     shutdown: watch::Receiver<bool>,
 }
@@ -340,6 +513,10 @@ impl MessagingService for RocketMqGrpcService {
     ) -> std::result::Result<Response<HeartbeatResponse>, TonicStatus> {
         let metadata = request.metadata().clone();
         let client_id = extract_client_id(&request);
+        if !client_id.is_empty() {
+            self.client_cancel
+                .remove_if(&client_id, |_, (tx, _)| *tx.borrow());
+        }
         let peer_addr = request
             .remote_addr()
             .map(|a| a.to_string())
@@ -718,6 +895,7 @@ impl MessagingService for RocketMqGrpcService {
         request: Request<ReceiveMessageRequest>,
     ) -> std::result::Result<Response<Self::ReceiveMessageStream>, TonicStatus> {
         let metadata = request.metadata().clone();
+        let client_id = extract_client_id(&request);
         let req = request.into_inner();
         let group = self.qualify_resource(req.group.as_ref());
         let (topic, queue_id) = match req.message_queue {
@@ -775,6 +953,29 @@ impl MessagingService for RocketMqGrpcService {
         let broker = Arc::clone(&self.broker);
         let ns_isolated = broker.namespace_isolation();
         let mut shutdown = self.shutdown.clone();
+        let mut client_cancel_rx = if !client_id.is_empty() {
+            let now = Instant::now();
+            if self.client_cancel.len() >= MAX_CLIENT_CANCEL_ENTRIES {
+                self.client_cancel.retain(|_, (sender, ts)| {
+                    sender.receiver_count() > 0
+                        || (*sender.borrow()
+                            && now.saturating_duration_since(*ts) < CLIENT_TERMINATED_TOMBSTONE_TTL)
+                });
+            }
+            let mut entry = self
+                .client_cancel
+                .entry(client_id)
+                .or_insert_with(|| (watch::channel(false).0, now));
+            if *entry.0.borrow()
+                && now.saturating_duration_since(entry.1) >= CLIENT_TERMINATED_TOMBSTONE_TTL
+            {
+                entry.0 = watch::channel(false).0;
+                entry.1 = now;
+            }
+            Some(entry.0.subscribe())
+        } else {
+            None
+        };
 
         tokio::spawn(async move {
             if group.is_empty() || topic.is_empty() {
@@ -842,11 +1043,32 @@ impl MessagingService for RocketMqGrpcService {
                 }
             };
 
-            // Abort long-polling immediately if the gRPC stream is cancelled or server shuts down,
-            // preventing a disconnected receiver from popping & stranding messages.
+            // Abort long-polling immediately if the gRPC stream is cancelled, the client invokes
+            // `NotifyClientTermination` (e.g. PushConsumer.close()), or the server shuts down.
+            let client_terminated = async {
+                if let Some(cancel_rx) = client_cancel_rx.as_mut() {
+                    if *cancel_rx.borrow() {
+                        return;
+                    }
+                    let _ = cancel_rx.changed().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             let pop_res = tokio::select! {
                 biased;
                 () = tx.closed() => return,
+                () = client_terminated => {
+                    let _ = tx
+                        .send(Ok(ReceiveMessageResponse {
+                            content: Some(receive_message_response::Content::Status(status(
+                                Code::MessageNotFound,
+                                "client terminated",
+                            ))),
+                        }))
+                        .await;
+                    return;
+                }
                 res = shutdown.changed() => {
                     if res.is_err() || *shutdown.borrow() {
                         return;
@@ -950,13 +1172,20 @@ impl MessagingService for RocketMqGrpcService {
             }));
         }
 
+        let handles: Vec<String> = req
+            .entries
+            .iter()
+            .map(|e| e.receipt_handle.clone())
+            .collect();
+        let ack_outcomes = self
+            .broker
+            .ack_messages_batch_async(&group, &topic, &handles)
+            .await;
+
         let mut results = Vec::with_capacity(req.entries.len());
         let mut any_err = false;
-        for entry in req.entries {
-            let st = match self
-                .broker
-                .ack_message(&group, &topic, &entry.receipt_handle)
-            {
+        for (entry, outcome) in req.entries.into_iter().zip(ack_outcomes) {
+            let st = match outcome {
                 Ok(()) => ok_status(),
                 Err(e) => {
                     any_err = true;
@@ -1158,6 +1387,15 @@ impl MessagingService for RocketMqGrpcService {
 
         self.broker
             .unregister_client(&client_id, prod_group, cons_group);
+        if !client_id.is_empty() {
+            let now = Instant::now();
+            let mut entry = self
+                .client_cancel
+                .entry(client_id)
+                .or_insert_with(|| (watch::channel(true).0, now));
+            let _ = entry.0.send(true);
+            entry.1 = now;
+        }
         Ok(Response::new(NotifyClientTerminationResponse {
             status: Some(ok_status()),
         }))
@@ -1181,6 +1419,10 @@ impl MessagingService for RocketMqGrpcService {
             None
         };
         let client_id = extract_client_id(&request);
+        if !client_id.is_empty() {
+            self.client_cancel
+                .remove_if(&client_id, |_, (tx, _)| *tx.borrow());
+        }
         let tx_client_key = match &acl_creds {
             Some((ak, _, _)) => format!("__grpc__{ak}__{client_id}"),
             None => client_id.clone(),

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rustmq_common::Result;
 use rustmq_core_rocket::constants::{
     AUTO_CREATE_TOPIC_KEY_TOPIC, DLQ_GROUP_TOPIC_PREFIX, MESSAGE_TYPE_REPLY, MESSAGE_TYPE_REQUEST,
@@ -21,12 +21,12 @@ use rustmq_core_rocket::constants::{
 use rustmq_core_rocket::{
     AclCredential, BrokerError, BrokerResult, ClientHeartbeat, ConsumerGroupHeartbeat,
     EndTransactionRequest, MessageExt, MessageQueue, PopMessageRequest, PullMessageRequest,
-    PullStatus, PutBatchRequest, PutMessageRequest, RocketMqBroker, SendMsgBackRequest,
-    SubscriptionData, SubscriptionFilter, SubscriptionGroupConfig, TopicConfig,
-    TransactionCommitState, decode_batch_messages, decode_properties,
+    PullStatus, PutBatchRawRequest, PutBatchRequest, PutMessageRequest, RocketMqBroker,
+    SendMsgBackRequest, SubscriptionData, SubscriptionFilter, SubscriptionGroupConfig, TopicConfig,
+    TransactionCommitState, decode_batch_messages_bytes, decode_properties,
 };
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -35,7 +35,8 @@ use tracing::{debug, info, warn};
 
 use crate::namesrv::TopicList;
 use crate::remoting::{
-    RemotingCommand, SerializeType, read_command, request_code, response_code, write_command,
+    RemotingCommand, SerializeType, read_command_from_buf, request_code, response_code,
+    write_command_buffered,
 };
 
 static SERVER_OPAQUE: AtomicI32 = AtomicI32::new(1);
@@ -164,8 +165,9 @@ async fn start_broker_remoting_inner(
 
 const MAX_TX_LISTENERS_PER_CONN: usize = 1024;
 const MAX_CLIENT_PUSH_PER_CONN: usize = 256;
-const MAX_INFLIGHT_REQUESTS_PER_CONN: usize = 256;
-const OUTBOUND_CHANNEL_CAP: usize = 256;
+const MAX_INFLIGHT_REQUESTS_PER_CONN: usize = 1024;
+const OUTBOUND_CHANNEL_CAP: usize = 1024;
+const WRITER_COALESCE_MAX_FRAMES: usize = 64;
 const MAX_CONCURRENT_CONNECTIONS: usize = 4096;
 const MAX_CONCURRENT_TLS_HANDSHAKES: usize = 256;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -175,7 +177,7 @@ const MAX_REMOTING_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 struct ConnectionTxContext {
     outbound: mpsc::Sender<RemotingCommand>,
-    registered_groups: Mutex<HashMap<String, (u64, JoinHandle<()>)>>,
+    registered_groups: RwLock<HashMap<String, (u64, JoinHandle<()>)>>,
     registered_clients: Mutex<HashMap<String, (u64, JoinHandle<()>)>>,
 }
 
@@ -183,9 +185,14 @@ impl ConnectionTxContext {
     fn new(outbound: mpsc::Sender<RemotingCommand>) -> Self {
         Self {
             outbound,
-            registered_groups: Mutex::new(HashMap::new()),
+            registered_groups: RwLock::new(HashMap::new()),
             registered_clients: Mutex::new(HashMap::new()),
         }
+    }
+
+    #[inline]
+    fn has_group(&self, producer_group: &str) -> bool {
+        self.registered_groups.read().contains_key(producer_group)
     }
 
     fn ensure_tx_listener(
@@ -195,10 +202,10 @@ impl ConnectionTxContext {
         serialize_type: SerializeType,
         access_key: Option<String>,
     ) {
-        if producer_group.is_empty() {
+        if producer_group.is_empty() || self.has_group(producer_group) {
             return;
         }
-        let mut guard = self.registered_groups.lock();
+        let mut guard = self.registered_groups.write();
         if guard.contains_key(producer_group) || guard.len() >= MAX_TX_LISTENERS_PER_CONN {
             return;
         }
@@ -256,7 +263,7 @@ impl ConnectionTxContext {
     }
 
     fn unregister_tx_listener(&self, broker: &RocketMqBroker, producer_group: &str) {
-        let removed = self.registered_groups.lock().remove(producer_group);
+        let removed = self.registered_groups.write().remove(producer_group);
         if let Some((id, handle)) = removed {
             broker.unregister_tx_check_listener(producer_group, id);
             handle.abort();
@@ -358,7 +365,7 @@ impl ConnectionTxContext {
 
     async fn cleanup(&self, broker: &RocketMqBroker) {
         let group_entries: Vec<(String, (u64, JoinHandle<()>))> = {
-            let mut guard = self.registered_groups.lock();
+            let mut guard = self.registered_groups.write();
             guard.drain().collect()
         };
         for (pg, (id, handle)) in group_entries {
@@ -385,12 +392,29 @@ async fn handle_broker_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
     broker: Arc<RocketMqBroker>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (mut read_half, write_half) = tokio::io::split(stream);
+    let mut read_buf = BytesMut::with_capacity(256 * 1024);
+    let mut writer = BufWriter::with_capacity(256 * 1024, write_half);
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<RemotingCommand>(OUTBOUND_CHANNEL_CAP);
 
     let mut writer_task = tokio::spawn(async move {
-        while let Some(cmd) = outbound_rx.recv().await {
-            match tokio::time::timeout(WRITE_TIMEOUT, write_command(&mut writer, &cmd)).await {
+        while let Some(first_cmd) = outbound_rx.recv().await {
+            let write_batch = async {
+                write_command_buffered(&mut writer, &first_cmd).await?;
+                let mut count = 1usize;
+                while count < WRITER_COALESCE_MAX_FRAMES {
+                    match outbound_rx.try_recv() {
+                        Ok(next_cmd) => {
+                            write_command_buffered(&mut writer, &next_cmd).await?;
+                            count += 1;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                writer.flush().await?;
+                Ok::<(), rustmq_common::RustMqError>(())
+            };
+            match tokio::time::timeout(WRITE_TIMEOUT, write_batch).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) | Err(_) => break,
             }
@@ -401,6 +425,7 @@ async fn handle_broker_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
     let inflight_sem = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_REQUESTS_PER_CONN));
     let mut long_poll_tasks: Vec<JoinHandle<()>> = Vec::new();
     let mut work_tasks: Vec<JoinHandle<()>> = Vec::new();
+    let mut req_counter: u64 = 0;
 
     let mut conn_err: Option<rustmq_common::RustMqError> = None;
     loop {
@@ -408,7 +433,7 @@ async fn handle_broker_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
             break;
         }
         let cmd_opt = tokio::select! {
-            res = read_command(&mut reader) => match res {
+            res = read_command_from_buf(&mut read_half, &mut read_buf) => match res {
                 Ok(cmd) => cmd,
                 Err(e) => {
                     conn_err = Some(e);
@@ -438,22 +463,30 @@ async fn handle_broker_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
         }
 
         // Bound concurrent in-flight tasks per TCP connection to prevent OOM / task exhaustion.
-        let permit = tokio::select! {
-            res = Arc::clone(&inflight_sem).acquire_owned() => match res {
-                Ok(p) => p,
-                Err(_) => break,
-            },
-            res = shutdown.changed() => {
-                if res.is_err() || *shutdown.borrow() {
-                    break;
+        let permit = match Arc::clone(&inflight_sem).try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => tokio::select! {
+                res = Arc::clone(&inflight_sem).acquire_owned() => match res {
+                    Ok(p) => p,
+                    Err(_) => break,
+                },
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
-            }
+            },
         };
 
-        // Reap finished task handles opportunistically.
-        long_poll_tasks.retain(|h| !h.is_finished());
-        work_tasks.retain(|h| !h.is_finished());
+        // Reap finished task handles periodically to avoid O(N) scans on every frame.
+        req_counter += 1;
+        if req_counter.is_multiple_of(64) || work_tasks.len() >= 128 {
+            work_tasks.retain(|h| !h.is_finished());
+        }
+        if !long_poll_tasks.is_empty() && req_counter.is_multiple_of(16) {
+            long_poll_tasks.retain(|h| !h.is_finished());
+        }
 
         let broker_ref = Arc::clone(&broker);
         let outbound = outbound_tx.clone();
@@ -469,7 +502,9 @@ async fn handle_broker_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
         let handle = tokio::spawn(async move {
             let _permit = permit;
             let resp = dispatch_broker_command(&broker_ref, peer, &tx_ctx_ref, cmd).await;
-            if !is_oneway {
+            if !is_oneway
+                && let Err(mpsc::error::TrySendError::Full(resp)) = outbound.try_send(resp)
+            {
                 let _ = tokio::time::timeout(WRITE_TIMEOUT, outbound.send(resp)).await;
             }
         });
@@ -729,7 +764,7 @@ async fn dispatch_broker_command(
         request_code::LOCK_BATCH_MQ => handle_lock_batch_mq(broker, &cmd),
         request_code::UNLOCK_BATCH_MQ => handle_unlock_batch_mq(broker, &cmd),
         request_code::POP_MESSAGE => handle_pop_message(broker, &cmd).await,
-        request_code::ACK_MESSAGE => handle_ack_message(broker, &cmd),
+        request_code::ACK_MESSAGE => handle_ack_message(broker, &cmd).await,
         request_code::CHANGE_MESSAGE_INVISIBILITY_TIME => {
             handle_change_invisible_time(broker, &cmd)
         }
@@ -867,7 +902,7 @@ async fn handle_send_message(
 ) -> RemotingCommand {
     let mut hdr = parse_send_header(cmd);
     if hdr.batch {
-        return handle_send_batch_message(broker, peer, cmd).await;
+        return handle_send_batch_with_header(broker, peer, cmd, hdr).await;
     }
 
     let is_reply_cmd = matches!(
@@ -890,17 +925,25 @@ async fn handle_send_message(
         );
     }
 
-    let access_key = cmd
-        .ext_fields
-        .get(rustmq_core_rocket::ACL_ACCESS_KEY)
-        .filter(|s| !s.is_empty())
-        .cloned();
-    let producer_group_for_tx = hdr.producer_group.clone();
+    let need_tx_register = !hdr.producer_group.is_empty() && !tx_ctx.has_group(&hdr.producer_group);
     let reply_to_for_push = if !is_reply_cmd {
         hdr.properties
             .get(PROPERTY_MESSAGE_REPLY_TO_CLIENT)
             .filter(|s| !s.is_empty())
             .cloned()
+    } else {
+        None
+    };
+    let access_key = if need_tx_register || reply_to_for_push.is_some() {
+        cmd.ext_fields
+            .get(rustmq_core_rocket::ACL_ACCESS_KEY)
+            .filter(|s| !s.is_empty())
+            .cloned()
+    } else {
+        None
+    };
+    let producer_group_for_tx = if need_tx_register {
+        Some(hdr.producer_group.clone())
     } else {
         None
     };
@@ -922,13 +965,8 @@ async fn handle_send_message(
 
     match broker.put_message(req).await {
         Ok(res) => {
-            if !producer_group_for_tx.is_empty() {
-                tx_ctx.ensure_tx_listener(
-                    broker,
-                    &producer_group_for_tx,
-                    cmd.serialize_type,
-                    access_key.clone(),
-                );
+            if let Some(ref pg) = producer_group_for_tx {
+                tx_ctx.ensure_tx_listener(broker, pg, cmd.serialize_type, access_key.clone());
             }
             if let Some(reply_to_client) = reply_to_for_push {
                 tx_ctx.ensure_client_push(
@@ -959,7 +997,40 @@ async fn handle_send_batch_message(
     cmd: &RemotingCommand,
 ) -> RemotingCommand {
     let hdr = parse_send_header(cmd);
-    let mut items = match decode_batch_messages(&cmd.body) {
+    handle_send_batch_with_header(broker, peer, cmd, hdr).await
+}
+
+async fn handle_send_batch_with_header(
+    broker: &Arc<RocketMqBroker>,
+    peer: SocketAddr,
+    cmd: &RemotingCommand,
+    hdr: ParsedSendHeader,
+) -> RemotingCommand {
+    if !broker.acl_enabled() {
+        return match broker
+            .put_batch_messages_raw(PutBatchRawRequest {
+                producer_group: hdr.producer_group,
+                topic: hdr.topic,
+                default_topic: hdr.default_topic,
+                default_topic_queue_nums: hdr.default_topic_queue_nums,
+                queue_id: hdr.queue_id,
+                sys_flag: hdr.sys_flag,
+                born_timestamp: hdr.born_timestamp,
+                born_host: peer,
+                raw_body: cmd.body.clone(),
+            })
+            .await
+        {
+            Ok(res) => RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
+                .with_ext("msgId", res.offset_msg_ids)
+                .with_ext("queueId", res.queue_id.to_string())
+                .with_ext("queueOffset", res.first_queue_offset.to_string())
+                .with_ext("MSG_REGION", "DefaultRegion"),
+            Err(e) => error_response(cmd, e),
+        };
+    }
+
+    let mut items = match decode_batch_messages_bytes(&cmd.body) {
         Ok(list) => list,
         Err(e) => {
             return RemotingCommand::create_response(
@@ -969,15 +1040,13 @@ async fn handle_send_batch_message(
             );
         }
     };
-    if broker.acl_enabled() {
-        let cred = match broker.authenticate_acl_cred(&cmd.ext_fields, &cmd.body) {
-            Ok(c) => c,
-            Err(e) => return error_response(cmd, e),
-        };
-        for item in &items {
-            if let Err(e) = authorize_lmq_targets(&cred, &item.properties) {
-                return error_response(cmd, e);
-            }
+    let cred = match broker.authenticate_acl_cred(&cmd.ext_fields, &cmd.body) {
+        Ok(c) => c,
+        Err(e) => return error_response(cmd, e),
+    };
+    for item in &items {
+        if let Err(e) = authorize_lmq_targets(&cred, &item.properties) {
+            return error_response(cmd, e);
         }
     }
     for item in &mut items {
@@ -998,11 +1067,13 @@ async fn handle_send_batch_message(
 
     match broker.put_batch_messages(req).await {
         Ok(results) => {
-            let msg_ids = results
-                .iter()
-                .map(|r| r.offset_msg_id.as_str())
-                .collect::<Vec<_>>()
-                .join(",");
+            let mut msg_ids = String::with_capacity(results.len() * 33);
+            for (idx, r) in results.iter().enumerate() {
+                if idx > 0 {
+                    msg_ids.push(',');
+                }
+                msg_ids.push_str(&r.offset_msg_id);
+            }
             let first = &results[0];
             RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
                 .with_ext("msgId", msg_ids)
@@ -1079,7 +1150,10 @@ async fn handle_pull_message(broker: &Arc<RocketMqBroker>, cmd: &RemotingCommand
         filter,
     };
 
-    match broker.pull_message(req).await {
+    match broker
+        .pull_message_raw(req, MAX_REMOTING_RESPONSE_BODY_BYTES)
+        .await
+    {
         Ok(res) => {
             let code = match res.status {
                 PullStatus::Found => response_code::SUCCESS,
@@ -1087,26 +1161,12 @@ async fn handle_pull_message(broker: &Arc<RocketMqBroker>, cmd: &RemotingCommand
                 PullStatus::NoMatchedMsg => response_code::PULL_RETRY_IMMEDIATELY,
                 PullStatus::OffsetIllegal => response_code::PULL_OFFSET_MOVED,
             };
-            let mut body = BytesMut::new();
-            let mut next_begin_offset = res.next_begin_offset;
-            for msg in &res.messages {
-                if let Ok(encoded) = msg.encode() {
-                    if !body.is_empty()
-                        && body.len().saturating_add(encoded.len())
-                            > MAX_REMOTING_RESPONSE_BODY_BYTES
-                    {
-                        next_begin_offset = msg.queue_offset;
-                        break;
-                    }
-                    body.extend_from_slice(&encoded);
-                }
-            }
             RemotingCommand::create_response(cmd, code, None)
                 .with_ext("suggestWhichBrokerId", "0")
-                .with_ext("nextBeginOffset", next_begin_offset.to_string())
+                .with_ext("nextBeginOffset", res.next_begin_offset.to_string())
                 .with_ext("minOffset", res.min_offset.to_string())
                 .with_ext("maxOffset", res.max_offset.to_string())
-                .with_body(body.freeze())
+                .with_body(res.body)
         }
         Err(e) => error_response(cmd, e),
     }
@@ -1790,12 +1850,12 @@ async fn handle_pop_message(broker: &Arc<RocketMqBroker>, cmd: &RemotingCommand)
     }
 }
 
-fn handle_ack_message(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
+async fn handle_ack_message(broker: &RocketMqBroker, cmd: &RemotingCommand) -> RemotingCommand {
     let ext = &cmd.ext_fields;
     let group = ext.get("consumerGroup").map(String::as_str).unwrap_or("");
     let topic = ext.get("topic").map(String::as_str).unwrap_or("");
     let receipt_handle = ext.get("extraInfo").map(String::as_str).unwrap_or("");
-    match broker.ack_message(group, topic, receipt_handle) {
+    match broker.ack_message_async(group, topic, receipt_handle).await {
         Ok(()) => RemotingCommand::create_response(cmd, response_code::SUCCESS, None),
         Err(e) => error_response(cmd, e),
     }

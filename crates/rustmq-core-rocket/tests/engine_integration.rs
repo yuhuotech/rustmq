@@ -163,11 +163,14 @@ async fn durability_restart_and_consumequeue_rebuild_and_namespace_isolation() {
 #[tokio::test]
 async fn delay_levels_and_5x_timer_wheel_and_retry_dlq_flow() {
     let dir = tempdir().unwrap();
-    let cfg = make_test_config(dir.path());
+    let mut cfg = make_test_config(dir.path());
+    cfg.rocketmq.delay_levels =
+        "250ms 350ms 450ms 550ms 650ms 750ms 850ms 950ms 1s 2s 3s 4s 5s 6s 7s 8s 9s 10s"
+            .to_string();
     let storage = Arc::new(StorageHub::open(&cfg).unwrap());
     let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
 
-    // 4.x level 1 delay (60ms in test config)
+    // 4.x level 1 delay (250ms in test config)
     let mut props_4x = BTreeMap::new();
     props_4x.insert(PROPERTY_DELAY_TIME_LEVEL.into(), "1".into());
     broker
@@ -188,11 +191,11 @@ async fn delay_levels_and_5x_timer_wheel_and_retry_dlq_flow() {
         .await
         .unwrap();
 
-    // 5.x arbitrary millisecond timer (100ms)
+    // 5.x arbitrary millisecond timer (320ms)
     let mut props_5x = BTreeMap::new();
     props_5x.insert(
         PROPERTY_TIMER_DELIVER_MS.into(),
-        (now_millis() + 100).to_string(),
+        (now_millis() + 320).to_string(),
     );
     broker
         .put_message(PutMessageRequest {
@@ -3012,4 +3015,295 @@ async fn r3_self_review_rocket_group_validation_batch_reencode_and_lmq_recovery(
 
     broker2.shutdown().await.unwrap();
     storage2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn put_batch_messages_raw_and_pull_message_raw_cover_fast_filter_truncate_and_fallback() {
+    use rustmq_core_rocket::{
+        BatchMessageItem, MessageExt, PullMessageRequest, PullStatus, PutBatchRawRequest,
+        SubscriptionFilter, encode_batch_messages,
+    };
+
+    let dir = tempdir().unwrap();
+    let cfg = make_test_config(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    // 1. Clean raw batch fast path with tags, KEYS, and generated UNIQ_KEY.
+    let mut p1 = BTreeMap::new();
+    p1.insert("TAGS".into(), "TagA".into());
+    p1.insert("KEYS".into(), "k1 k2".into());
+    p1.insert("score".into(), "10".into());
+    let mut p2 = BTreeMap::new();
+    p2.insert("TAGS".into(), "TagB".into());
+    p2.insert("UNIQ_KEY".into(), "U_BATCH_2".into());
+    p2.insert("score".into(), "20".into());
+    let raw_body = encode_batch_messages(&[
+        BatchMessageItem {
+            flag: 0,
+            body: Bytes::from_static(b"batch-raw-1"),
+            properties: p1,
+        },
+        BatchMessageItem {
+            flag: 0,
+            body: Bytes::from_static(b"batch-raw-2"),
+            properties: p2,
+        },
+    ])
+    .unwrap();
+
+    let res = broker
+        .put_batch_messages_raw(PutBatchRawRequest {
+            producer_group: "pg-raw".into(),
+            topic: "raw-batch-topic".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            born_timestamp: 1_700_000_000_000,
+            born_host: "127.0.0.1:42000".parse().unwrap(),
+            raw_body,
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.message_count, 2);
+    assert_eq!(res.queue_id, 0);
+    assert_eq!(res.first_queue_offset, 0);
+    assert_eq!(res.offset_msg_ids.split(',').count(), 2);
+
+    // Read-Your-Writes query on KEYS and UNIQ_KEY from AsyncKeyIndexer.
+    let by_key = broker
+        .query_messages_by_key("raw-batch-topic", "k1", 8, 0, i64::MAX)
+        .unwrap();
+    assert_eq!(by_key.len(), 1);
+    assert_eq!(by_key[0].body, Bytes::from_static(b"batch-raw-1"));
+    let by_uniq = broker
+        .view_message_by_id(None, "U_BATCH_2")
+        .unwrap();
+    assert_eq!(by_uniq.body, Bytes::from_static(b"batch-raw-2"));
+
+    // 2. Fallback path triggered by forged internal property (stripped safely).
+    let mut forged = BTreeMap::new();
+    forged.insert("TAGS".into(), "TagC".into());
+    forged.insert("REAL_TOPIC".into(), "forged-target".into());
+    let forged_body = encode_batch_messages(&[BatchMessageItem {
+        flag: 0,
+        body: Bytes::from_static(b"batch-forged"),
+        properties: forged,
+    }])
+    .unwrap();
+    let res2 = broker
+        .put_batch_messages_raw(PutBatchRawRequest {
+            producer_group: "pg-raw".into(),
+            topic: "raw-batch-topic".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            born_timestamp: 1_700_000_000_001,
+            born_host: "127.0.0.1:42000".parse().unwrap(),
+            raw_body: forged_body,
+        })
+        .await
+        .unwrap();
+    assert_eq!(res2.first_queue_offset, 2);
+
+    // 3. Reject delay property in raw batch.
+    let mut delayed = BTreeMap::new();
+    delayed.insert("DELAY".into(), "1".into());
+    let delayed_body = encode_batch_messages(&[BatchMessageItem {
+        flag: 0,
+        body: Bytes::from_static(b"bad"),
+        properties: delayed,
+    }])
+    .unwrap();
+    assert!(
+        broker
+            .put_batch_messages_raw(PutBatchRawRequest {
+                producer_group: "pg-raw".into(),
+                topic: "raw-batch-topic".into(),
+                default_topic: None,
+                default_topic_queue_nums: None,
+                queue_id: Some(0),
+                sys_flag: 0,
+                born_timestamp: 0,
+                born_host: "127.0.0.1:42000".parse().unwrap(),
+                raw_body: delayed_body,
+            })
+            .await
+            .is_err()
+    );
+
+    // 4. pull_message_raw: wildcard (*), max_body_bytes truncation, Tag filter, SQL92 filter,
+    //    NoMatchedMsg, NoNewMsg, OffsetIllegal.
+    let all_raw = broker
+        .pull_message_raw(
+            PullMessageRequest {
+                consumer_group: "cg-raw".into(),
+                topic: "raw-batch-topic".into(),
+                queue_id: 0,
+                queue_offset: 0,
+                max_msg_nums: 16,
+                sys_flag: 0,
+                commit_offset: -1,
+                suspend_timeout_ms: 0,
+                filter: SubscriptionFilter::Tag("*".into()),
+            },
+            16 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+    assert_eq!(all_raw.status, PullStatus::Found);
+    assert_eq!(all_raw.message_count, 3);
+    assert_eq!(all_raw.next_begin_offset, 3);
+    let decoded_all = MessageExt::decode_many(&all_raw.body).unwrap();
+    assert_eq!(decoded_all.len(), 3);
+    assert!(!decoded_all[2].properties.contains_key("REAL_TOPIC"));
+    assert_eq!(decoded_all[0].queue_offset, 0);
+    assert_eq!(decoded_all[1].queue_offset, 1);
+
+    // Tight max_body_bytes stops after 1st message and sets next_begin_offset = 1.
+    let trunc = broker
+        .pull_message_raw(
+            PullMessageRequest {
+                consumer_group: "cg-raw".into(),
+                topic: "raw-batch-topic".into(),
+                queue_id: 0,
+                queue_offset: 0,
+                max_msg_nums: 16,
+                sys_flag: 0,
+                commit_offset: -1,
+                suspend_timeout_ms: 0,
+                filter: SubscriptionFilter::Tag("*".into()),
+            },
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(trunc.message_count, 1);
+    assert_eq!(trunc.next_begin_offset, 1);
+
+    // SQL92 filter on raw pull.
+    let sql = broker
+        .pull_message_raw(
+            PullMessageRequest {
+                consumer_group: "cg-raw".into(),
+                topic: "raw-batch-topic".into(),
+                queue_id: 0,
+                queue_offset: 0,
+                max_msg_nums: 16,
+                sys_flag: 0,
+                commit_offset: -1,
+                suspend_timeout_ms: 0,
+                filter: SubscriptionFilter::Sql92("score > 15".into()),
+            },
+            16 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sql.status, PullStatus::Found);
+    assert_eq!(sql.message_count, 1);
+    let decoded_sql = MessageExt::decode_many(&sql.body).unwrap();
+    assert_eq!(decoded_sql[0].body, Bytes::from_static(b"batch-raw-2"));
+
+    // NoMatchedMsg + NoNewMsg + OffsetIllegal.
+    let nomatch = broker
+        .pull_message_raw(
+            PullMessageRequest {
+                consumer_group: "cg-raw".into(),
+                topic: "raw-batch-topic".into(),
+                queue_id: 0,
+                queue_offset: 0,
+                max_msg_nums: 16,
+                sys_flag: 0,
+                commit_offset: -1,
+                suspend_timeout_ms: 0,
+                filter: SubscriptionFilter::Tag("NoSuchTag".into()),
+            },
+            16 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+    assert_eq!(nomatch.status, PullStatus::NoMatchedMsg);
+    assert_eq!(nomatch.next_begin_offset, 3);
+
+    let nonew = broker
+        .pull_message_raw(
+            PullMessageRequest {
+                consumer_group: "cg-raw".into(),
+                topic: "raw-batch-topic".into(),
+                queue_id: 0,
+                queue_offset: 3,
+                max_msg_nums: 16,
+                sys_flag: 0,
+                commit_offset: -1,
+                suspend_timeout_ms: 0,
+                filter: SubscriptionFilter::Tag("*".into()),
+            },
+            16 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+    assert_eq!(nonew.status, PullStatus::NoNewMsg);
+
+    let illegal = broker
+        .pull_message_raw(
+            PullMessageRequest {
+                consumer_group: "cg-raw".into(),
+                topic: "raw-batch-topic".into(),
+                queue_id: 0,
+                queue_offset: 99,
+                max_msg_nums: 16,
+                sys_flag: 0,
+                commit_offset: -1,
+                suspend_timeout_ms: 0,
+                filter: SubscriptionFilter::Tag("*".into()),
+            },
+            16 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+    assert_eq!(illegal.status, PullStatus::OffsetIllegal);
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_single_queue_puts_never_falsely_cancel() {
+    let dir = tempdir().unwrap();
+    let cfg = make_test_config(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    let mut handles = Vec::new();
+    for t in 0..32u32 {
+        let b = Arc::clone(&broker);
+        handles.push(tokio::spawn(async move {
+            for i in 0..25u32 {
+                b.put_message(PutMessageRequest {
+                    producer_group: "pg-race".into(),
+                    topic: "race-topic".into(),
+                    default_topic: None,
+                    default_topic_queue_nums: None,
+                    queue_id: Some(0),
+                    sys_flag: 0,
+                    flag: 0,
+                    born_timestamp: 0,
+                    born_host: "127.0.0.1:42000".parse().unwrap(),
+                    reconsume_times: 0,
+                    body: Bytes::from(format!("t{t}-m{i}")),
+                    properties: BTreeMap::new(),
+                })
+                .await
+                .unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    assert_eq!(broker.get_max_offset("race-topic", 0), 800);
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
 }

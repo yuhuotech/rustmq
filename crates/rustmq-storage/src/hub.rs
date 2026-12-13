@@ -24,7 +24,10 @@ impl StorageHub {
     pub fn open(cfg: &RustMqConfig) -> Result<Self> {
         let log_cfg = SegmentLogConfig::from_storage_config(&cfg.storage)?;
 
-        let meta_kv = Arc::new(RedbKvStore::open(cfg.meta_dir().join("metadata.redb"))?);
+        let meta_kv = Arc::new(RedbKvStore::open_with_flush_policy(
+            cfg.meta_dir().join("metadata.redb"),
+            cfg.storage.flush_policy,
+        )?);
 
         let rabbitmq_log = if cfg.rabbitmq.enabled {
             let log = SegmentLog::open(cfg.rabbitmq_data_dir().join("segments"), log_cfg.clone())?;
@@ -73,6 +76,7 @@ impl StorageHub {
         if let Some(log) = &self.rocketmq_commit_log {
             log.close().await?;
         }
+        self.meta_kv.close().await?;
         Ok(())
     }
 }

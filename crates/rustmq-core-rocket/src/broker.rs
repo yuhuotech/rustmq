@@ -1,25 +1,27 @@
 //! `RocketMqBroker` — complete RocketMQ 4.x & 5.x core messaging engine.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc as std_mpsc;
+use std::thread;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use rustmq_common::{Result, RustMqError, crc32, now_millis};
 use rustmq_config::RustMqConfig;
 use rustmq_storage::{
     CONSUME_QUEUE_ENTRY_SIZE, ConsumeQueueEntry, FixedIndexLog, HashIndexLog, KvBatchOp,
-    KvNamespace, KvStore, RedbKvStore, SegmentLog, StorageHub,
+    KvCommitReceipt, KvNamespace, KvStore, RedbKvStore, SegmentLog, StorageHub, index_key_hash,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -32,30 +34,33 @@ use crate::client_registry::{ClientRegistry, ConsumerGroupState};
 use crate::constants::{
     AUTO_CREATE_TOPIC_KEY_TOPIC, DEFAULT_CLIENT_EXPIRE_MS, DEFAULT_MQ_LOCK_TTL_MS,
     DEFAULT_TRANSACTION_CHECK_INTERVAL_MS, DEFAULT_TRANSACTION_CHECK_MAX,
-    DEFAULT_TRANSACTION_TIMEOUT_MS, DLQ_GROUP_TOPIC_PREFIX, PERM_INHERIT, PERM_READ, PERM_WRITE,
-    PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS, PROPERTY_CLUSTER, PROPERTY_CORRELATION_ID,
-    PROPERTY_DELAY_TIME_LEVEL,
-    PROPERTY_DLQ_ORIGIN_MESSAGE_ID, PROPERTY_DLQ_ORIGIN_TOPIC, PROPERTY_INNER_MULTI_DISPATCH,
+    DEFAULT_TRANSACTION_TIMEOUT_MS, DLQ_GROUP_TOPIC_PREFIX, NAME_VALUE_SEPARATOR, PERM_INHERIT,
+    PERM_READ, PERM_WRITE, PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS, PROPERTY_CLUSTER,
+    PROPERTY_CORRELATION_ID, PROPERTY_DELAY_TIME_LEVEL, PROPERTY_DLQ_ORIGIN_MESSAGE_ID,
+    PROPERTY_DLQ_ORIGIN_TOPIC, PROPERTY_FIRST_POP_TIME, PROPERTY_INNER_MULTI_DISPATCH,
     PROPERTY_KEYS, PROPERTY_MESSAGE_REPLY_TO_CLIENT, PROPERTY_MESSAGE_TYPE,
-    PROPERTY_ORIGIN_MESSAGE_ID, PROPERTY_POP_CK,
-    PROPERTY_PRODUCER_GROUP, PROPERTY_REAL_QUEUE_ID, PROPERTY_REAL_TOPIC, PROPERTY_RETRY_TOPIC,
-    PROPERTY_SHARDING_KEY, PROPERTY_TIMER_DELAY_MS, PROPERTY_TIMER_DELAY_SEC,
-    PROPERTY_TIMER_DELIVER_MS, PROPERTY_TIMER_DEQUEUE_MS, PROPERTY_TIMER_ENQUEUE_MS,
-    PROPERTY_TRANSACTION_ID, PROPERTY_TRANSACTION_PREPARED,
-    PROPERTY_TRANSACTION_PREPARED_QUEUE_OFFSET, PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX,
-    PULL_SYS_FLAG_COMMIT_OFFSET, PULL_SYS_FLAG_SUSPEND, RETRY_GROUP_TOPIC_PREFIX,
-    RMQ_SYS_TIMER_TOPIC, RMQ_SYS_TRANS_HALF_TOPIC, RMQ_SYS_TRANS_OP_HALF_TOPIC, SCHEDULE_TOPIC,
-    SYS_FLAG_TRANSACTION_COMMIT_TYPE, SYS_FLAG_TRANSACTION_PREPARED_TYPE,
-    SYS_FLAG_TRANSACTION_TYPE_MASK, dlq_topic, is_lmq, is_system_topic, qualify_with_namespace,
-    retry_topic,
+    PROPERTY_ORIGIN_MESSAGE_ID, PROPERTY_POP_CK, PROPERTY_PRODUCER_GROUP, PROPERTY_REAL_QUEUE_ID,
+    PROPERTY_REAL_TOPIC, PROPERTY_RETRY_TOPIC, PROPERTY_SEPARATOR, PROPERTY_SHARDING_KEY,
+    PROPERTY_TAGS, PROPERTY_TIMER_DELAY_MS, PROPERTY_TIMER_DELAY_SEC, PROPERTY_TIMER_DELIVER_MS,
+    PROPERTY_TIMER_DEQUEUE_MS, PROPERTY_TIMER_ENQUEUE_MS, PROPERTY_TRANSACTION_ID,
+    PROPERTY_TRANSACTION_PREPARED, PROPERTY_TRANSACTION_PREPARED_QUEUE_OFFSET,
+    PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX, PULL_SYS_FLAG_COMMIT_OFFSET, PULL_SYS_FLAG_SUSPEND,
+    RETRY_GROUP_TOPIC_PREFIX, RMQ_SYS_TIMER_TOPIC, RMQ_SYS_TRANS_HALF_TOPIC,
+    RMQ_SYS_TRANS_OP_HALF_TOPIC, SCHEDULE_TOPIC, SYS_FLAG_TRANSACTION_COMMIT_TYPE,
+    SYS_FLAG_TRANSACTION_PREPARED_TYPE, SYS_FLAG_TRANSACTION_TYPE_MASK, dlq_topic, is_lmq,
+    is_system_topic, qualify_with_namespace, retry_topic,
 };
-use crate::message::{MessageExt, decode_message_id, validate_properties};
+use crate::message::{
+    MessageExt, decode_batch_messages_bytes, decode_message_id, encode_message_id,
+    encode_message_id_into, java_string_hash_code, parse_raw_batch_items, validate_properties,
+};
 use crate::sql92::Sql92Expr;
 use crate::types::{
     BrokerError, BrokerResult, BrokerRuntimeStats, BrokerStorageOptions, ClientConnectionInfo,
     ClientHeartbeat, ClusterBrokerEndpoint, ConsumeStatsInfo, EndTransactionRequest, MessageQueue,
     OffsetWrapper, PopCheckPoint, PopMessageItem, PopMessageRequest, PopMessageResult,
-    PullMessageRequest, PullMessageResult, PullStatus, PutBatchRequest, PutMessageRequest,
+    PullMessageRequest, PullMessageResult, PullRawMessageResult, PullStatus, PutBatchRawRequest,
+    PutBatchRawResult, PutBatchRequest, PutMessageRequest,
     PutMessageResult, QueueTimeSpan, RocketMetaReplicationHook, RocketReplicatedCommand,
     RocketSyncDataCommitHook, SendMsgBackRequest, SubscriptionFilter, SubscriptionGroupConfig,
     TopicConfig, TopicOffsetInfo, TransactionCheckEvent, TransactionCommitState,
@@ -99,11 +104,316 @@ struct HalfTxEntry {
     check_times: u32,
 }
 
+const MAX_CQ_COALESCE_MSGS: usize = 1024;
+const KEY_INDEXER_CHANNEL_CAP: usize = 16_384;
+const KEY_INDEXER_MAX_BATCH_KEYS: usize = 32_768;
+
+struct StagedCqMsg {
+    encoded: BytesMut,
+    store_timestamp_override: Option<i64>,
+    born_timestamp_raw: i64,
+    born_v6: bool,
+    tags_code: i64,
+    uniq_key: Option<Arc<str>>,
+    extra_keys: Vec<Arc<str>>,
+    lmq_targets: Option<String>,
+    reply_msg: Option<Box<MessageExt>>,
+}
+
+struct StagedCommitMeta {
+    queue_offset: i64,
+    store_timestamp: i64,
+    wire_size: i32,
+    tags_code: i64,
+    uniq_key: Option<Arc<str>>,
+    extra_keys: Vec<Arc<str>>,
+    lmq_targets: Option<String>,
+    reply_msg: Option<Box<MessageExt>>,
+}
+
+enum PendingCqReply {
+    Full(oneshot::Sender<BrokerResult<Vec<PutMessageResult>>>),
+    CompactBatch(oneshot::Sender<BrokerResult<PutBatchRawResult>>),
+}
+
+impl PendingCqReply {
+    fn send_err(self, err: BrokerError) {
+        match self {
+            Self::Full(tx) => {
+                let _ = tx.send(Err(err));
+            }
+            Self::CompactBatch(tx) => {
+                let _ = tx.send(Err(err));
+            }
+        }
+    }
+}
+
+struct PendingCqPut {
+    items: Vec<StagedCqMsg>,
+    reply: PendingCqReply,
+}
+
 struct ConsumeQueueHandle {
     log: FixedIndexLog<CONSUME_QUEUE_ENTRY_SIZE>,
     write_lock: AsyncMutex<()>,
+    pending_puts: Mutex<VecDeque<PendingCqPut>>,
     notify: Arc<Notify>,
     last_update_ms: AtomicU64,
+}
+
+struct PendingKeyEntry {
+    topic: Arc<str>,
+    key: Arc<str>,
+    is_uniq: bool,
+    phy_offset: u64,
+    store_ts: i64,
+}
+
+type IndexBatchEntries = Arc<[PendingKeyEntry]>;
+
+#[derive(Default)]
+struct PendingKeyIndexState {
+    next_seq: u64,
+    batches: VecDeque<(u64, IndexBatchEntries)>,
+}
+
+enum KeyIndexCmd {
+    Batch {
+        seq: u64,
+        entries: IndexBatchEntries,
+    },
+    Shutdown {
+        reply: std_mpsc::SyncSender<()>,
+    },
+}
+
+/// Asynchronous background `HashIndexLog` writer with linearizable in-memory Read-Your-Writes.
+///
+/// Mirrors Apache RocketMQ's asynchronous `ReputMessageService` index builder: producers push
+/// compact `(topic, key, is_uniq, phy, ts)` batches with shared `Arc<str>` and zero composite
+/// string formatting, while a dedicated OS thread hashes into a reusable scratch buffer and
+/// flushes coalesced 32K-key waves via `put_hashes_batch`.
+struct AsyncKeyIndexer {
+    hash_index: Arc<HashIndexLog>,
+    pending: Arc<RwLock<PendingKeyIndexState>>,
+    tx: std_mpsc::SyncSender<KeyIndexCmd>,
+    stopped: AtomicBool,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl AsyncKeyIndexer {
+    fn start(hash_index: Arc<HashIndexLog>) -> Result<Self> {
+        let pending = Arc::new(RwLock::new(PendingKeyIndexState::default()));
+        let (tx, rx) = std_mpsc::sync_channel::<KeyIndexCmd>(KEY_INDEXER_CHANNEL_CAP);
+        let worker_idx = Arc::clone(&hash_index);
+        let worker_pending = Arc::clone(&pending);
+        let handle = thread::Builder::new()
+            .name("rustmq-rocket-indexer".into())
+            .spawn(move || run_key_indexer_worker(worker_idx, worker_pending, rx))
+            .map_err(RustMqError::Io)?;
+        Ok(Self {
+            hash_index,
+            pending,
+            tx,
+            stopped: AtomicBool::new(false),
+            worker: Mutex::new(Some(handle)),
+        })
+    }
+
+    fn enqueue(&self, entries: Vec<PendingKeyEntry>) {
+        if entries.is_empty() || self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let shared: IndexBatchEntries = Arc::from(entries);
+        let seq = {
+            let mut st = self.pending.write();
+            st.next_seq += 1;
+            let seq = st.next_seq;
+            st.batches.push_back((seq, Arc::clone(&shared)));
+            seq
+        };
+        if self
+            .tx
+            .send(KeyIndexCmd::Batch {
+                seq,
+                entries: shared,
+            })
+            .is_err()
+        {
+            let mut st = self.pending.write();
+            st.batches.retain(|(s, _)| *s != seq);
+        }
+    }
+
+    /// Queries both uncommitted in-memory pending batches and on-disk `HashIndexLog`, newest first.
+    /// Reads `pending` strictly BEFORE `hash_index`; because the worker persists to `hash_index`
+    /// strictly BEFORE pruning `pending`, every enqueued entry is guaranteed visible.
+    fn query_merged(
+        &self,
+        key: &str,
+        max_num: usize,
+        begin_ts: i64,
+        end_ts: i64,
+    ) -> Result<Vec<u64>> {
+        let mut results: Vec<u64> = Vec::new();
+        {
+            let uniq_lookup = key.strip_prefix(UNIQ_INDEX_PREFIX);
+            let topic_key_lookup = if uniq_lookup.is_none() {
+                key.split_once('#')
+            } else {
+                None
+            };
+            let st = self.pending.read();
+            'outer: for (_, batch) in st.batches.iter().rev() {
+                for entry in batch.iter().rev() {
+                    if entry.store_ts < begin_ts || entry.store_ts > end_ts {
+                        continue;
+                    }
+                    let matched = if let Some(uniq) = uniq_lookup {
+                        entry.is_uniq && entry.key.as_ref() == uniq
+                    } else if let Some((t, k)) = topic_key_lookup {
+                        entry.topic.as_ref() == t && entry.key.as_ref() == k
+                    } else {
+                        false
+                    };
+                    if matched {
+                        results.push(entry.phy_offset);
+                        if results.len() >= max_num {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        if results.len() >= max_num {
+            return Ok(results);
+        }
+        let disk = self.hash_index.query_key(
+            key,
+            max_num.saturating_sub(results.len()).max(1),
+            begin_ts,
+            end_ts,
+        )?;
+        results.extend(disk);
+        results.truncate(max_num);
+        Ok(results)
+    }
+
+    async fn flush_and_stop(&self) {
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (rtx, rrx) = std_mpsc::sync_channel(1);
+        if self.tx.send(KeyIndexCmd::Shutdown { reply: rtx }).is_ok() {
+            let _ = tokio::task::spawn_blocking(move || rrx.recv()).await;
+        }
+        let handle = self.worker.lock().take();
+        if let Some(h) = handle {
+            let _ = tokio::task::spawn_blocking(move || h.join()).await;
+        }
+    }
+}
+
+impl Drop for AsyncKeyIndexer {
+    fn drop(&mut self) {
+        if !self.stopped.swap(true, Ordering::AcqRel) {
+            let (rtx, rrx) = std_mpsc::sync_channel(1);
+            if self.tx.send(KeyIndexCmd::Shutdown { reply: rtx }).is_ok() {
+                let _ = rrx.recv();
+            }
+        }
+        if let Some(h) = self.worker.lock().take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn run_key_indexer_worker(
+    hash_index: Arc<HashIndexLog>,
+    pending: Arc<RwLock<PendingKeyIndexState>>,
+    rx: std_mpsc::Receiver<KeyIndexCmd>,
+) {
+    let mut batches: Vec<IndexBatchEntries> = Vec::with_capacity(128);
+    let mut hashes: Vec<(i32, u64, i64)> = Vec::with_capacity(KEY_INDEXER_MAX_BATCH_KEYS * 2);
+    let mut scratch = String::with_capacity(128);
+
+    let mut flush_wave = |batches: &mut Vec<IndexBatchEntries>, max_seq: u64| {
+        if batches.is_empty() {
+            return;
+        }
+        hashes.clear();
+        for batch in batches.iter() {
+            for entry in batch.iter() {
+                scratch.clear();
+                scratch.push_str(&entry.topic);
+                scratch.push('#');
+                scratch.push_str(&entry.key);
+                hashes.push((index_key_hash(&scratch), entry.phy_offset, entry.store_ts));
+                if entry.is_uniq {
+                    scratch.clear();
+                    scratch.push_str(UNIQ_INDEX_PREFIX);
+                    scratch.push_str(&entry.key);
+                    hashes.push((index_key_hash(&scratch), entry.phy_offset, entry.store_ts));
+                }
+            }
+        }
+        if let Err(e) = hash_index.put_hashes_batch(&hashes) {
+            warn!(error = %e, count = hashes.len(), "async key indexer batch write failed");
+        }
+        batches.clear();
+
+        let mut st = pending.write();
+        while st.batches.front().is_some_and(|(s, _)| *s <= max_seq) {
+            st.batches.pop_front();
+        }
+    };
+
+    loop {
+        let first = match rx.recv() {
+            Ok(cmd) => cmd,
+            Err(_) => break,
+        };
+        match first {
+            KeyIndexCmd::Batch { seq, entries } => {
+                let mut max_seq = seq;
+                let mut total_keys = entries.len();
+                batches.push(entries);
+                let mut shutdown_reply: Option<std_mpsc::SyncSender<()>> = None;
+                while total_keys < KEY_INDEXER_MAX_BATCH_KEYS {
+                    match rx.try_recv() {
+                        Ok(KeyIndexCmd::Batch { seq, entries }) => {
+                            max_seq = max_seq.max(seq);
+                            total_keys += entries.len();
+                            batches.push(entries);
+                        }
+                        Ok(KeyIndexCmd::Shutdown { reply }) => {
+                            shutdown_reply = Some(reply);
+                            break;
+                        }
+                        Err(std_mpsc::TryRecvError::Empty | std_mpsc::TryRecvError::Disconnected) => {
+                            break;
+                        }
+                    }
+                }
+                flush_wave(&mut batches, max_seq);
+                if let Some(reply) = shutdown_reply {
+                    let _ = reply.send(());
+                    break;
+                }
+            }
+            KeyIndexCmd::Shutdown { reply } => {
+                let mut max_seq = 0u64;
+                while let Ok(KeyIndexCmd::Batch { seq, entries }) = rx.try_recv() {
+                    max_seq = max_seq.max(seq);
+                    batches.push(entries);
+                }
+                flush_wave(&mut batches, max_seq);
+                let _ = reply.send(());
+                break;
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -401,6 +711,7 @@ pub struct RocketMqBroker {
     meta_kv: Arc<RedbKvStore>,
     commit_log: Arc<SegmentLog>,
     hash_index: Arc<HashIndexLog>,
+    key_indexer: AsyncKeyIndexer,
 
     topics: DashMap<String, TopicConfig>,
     /// Per-topic minimum CommitLog offset barrier written on topic deletion so crash/CQ
@@ -484,6 +795,7 @@ impl RocketMqBroker {
         let index_dir = cfg.rocketmq_data_dir().join("index");
         let index_dir_had_files = dir_has_hidx_files(&index_dir);
         let hash_index = Arc::new(HashIndexLog::open(&index_dir, storage_opts.hash_index_config)?);
+        let key_indexer = AsyncKeyIndexer::start(Arc::clone(&hash_index))?;
 
         let broker_name = format!("broker-{}", cfg.node.node_id);
         let advertise_ip: IpAddr = cfg
@@ -529,6 +841,7 @@ impl RocketMqBroker {
             meta_kv,
             commit_log,
             hash_index,
+            key_indexer,
             topics: DashMap::new(),
             topic_tombstones: DashMap::new(),
             sub_groups: DashMap::new(),
@@ -609,6 +922,7 @@ impl RocketMqBroker {
         for entry in self.consume_queues.iter() {
             entry.value().log.sync()?;
         }
+        self.key_indexer.flush_and_stop().await;
         self.hash_index.sync()?;
         self.commit_log.sync().await?;
         let clean_offset = self.commit_log.committed_offset();
@@ -1895,6 +2209,214 @@ impl RocketMqBroker {
         .await
     }
 
+    /// Zero-`BTreeMap` fast path for Remoting `SEND_BATCH_MESSAGE` when no ACL property
+    /// inspection or synchronous Multi-Raft commit hook is required.
+    ///
+    /// Parses each batch item directly from `req.raw_body`, validates properties in a single
+    /// zero-allocation scan, and writes raw properties verbatim into the `MessageExt` wire
+    /// buffer. Falls back transparently to [`Self::put_batch_messages`] if any forged internal
+    /// property or non-canonical property encoding needs normalization.
+    pub async fn put_batch_messages_raw(
+        &self,
+        req: PutBatchRawRequest,
+    ) -> BrokerResult<PutBatchRawResult> {
+        if self.is_system_busy() {
+            return Err(BrokerError::SystemBusy(
+                "broker backpressure active".into(),
+            ));
+        }
+        if (req.sys_flag & SYS_FLAG_TRANSACTION_TYPE_MASK) != 0 {
+            return Err(BrokerError::InvalidArgument(
+                "batch messages cannot carry transaction flags".into(),
+            ));
+        }
+        validate_topic_name(&req.topic)?;
+
+        let raw_items = parse_raw_batch_items(&req.raw_body)
+            .map_err(|e| BrokerError::InvalidArgument(e.to_string()))?;
+        if raw_items.is_empty() {
+            return Err(BrokerError::InvalidArgument(
+                "batch message payload contains zero messages".into(),
+            ));
+        }
+
+        if self.sync_data_commit_hook.read().is_some() {
+            return self.put_batch_messages_raw_fallback(req).await;
+        }
+
+        let topic_cfg = self.resolve_or_create_topic(
+            &req.topic,
+            req.default_topic.as_deref(),
+            req.default_topic_queue_nums,
+        )?;
+        if (topic_cfg.perm & PERM_WRITE) == 0 {
+            return Err(BrokerError::NoPermission(format!(
+                "topic '{}' does not allow writes",
+                req.topic
+            )));
+        }
+        let target_qid = self.pick_write_queue_id(&topic_cfg, req.queue_id);
+        let cq = self.get_or_open_consume_queue(&req.topic, target_qid)?;
+        let max_payload = self.commit_log.max_payload_bytes();
+        let staging_topic = is_internal_staging_topic(&req.topic);
+        let lmq_on = !staging_topic && self.enable_lmq();
+        let born_v6 = req.born_host.is_ipv6();
+
+        // Single contiguous slab allocation for all items in this batch (1 malloc instead of N).
+        let est_slab = req
+            .raw_body
+            .len()
+            .saturating_add(raw_items.len().saturating_mul(160 + req.topic.len()));
+        let mut slab = BytesMut::with_capacity(est_slab);
+        let mut staged = Vec::with_capacity(raw_items.len());
+        let mut need_fallback = false;
+        for item in raw_items {
+            let scan = match scan_raw_batch_properties(item.props_str)? {
+                RawPropsScan::Clean(s) => s,
+                RawPropsScan::Fallback => {
+                    need_fallback = true;
+                    break;
+                }
+            };
+
+            let generated_uniq: String;
+            let uniq_str: &str = match scan.uniq_key {
+                Some(u) => u,
+                None => {
+                    generated_uniq = Uuid::new_v4().simple().to_string().to_uppercase();
+                    generated_uniq.as_str()
+                }
+            };
+
+            let mut extra_props: [(&str, &str); 3] = [("", ""); 3];
+            let mut extra_len = 0usize;
+            if scan.uniq_key.is_none() {
+                extra_props[extra_len] = (PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX, uniq_str);
+                extra_len += 1;
+            }
+            if !scan.has_cluster {
+                extra_props[extra_len] = (PROPERTY_CLUSTER, self.cluster_name.as_str());
+                extra_len += 1;
+            }
+            if !req.producer_group.is_empty() && !scan.has_pgroup {
+                extra_props[extra_len] = (PROPERTY_PRODUCER_GROUP, req.producer_group.as_str());
+                extra_len += 1;
+            }
+
+            let body_crc = if item.body.is_empty() {
+                0
+            } else {
+                crc32(item.body) as i32
+            };
+            let tags_code = match scan.tags {
+                Some(t) if !t.is_empty() => i64::from(java_string_hash_code(t)),
+                _ => 0,
+            };
+            let item_len = MessageExt::encode_raw_props_into(
+                &mut slab,
+                &req.topic,
+                target_qid,
+                item.flag,
+                req.sys_flag,
+                req.born_timestamp,
+                req.born_host,
+                self.store_host,
+                item.body,
+                body_crc,
+                item.props_str.as_bytes(),
+                &extra_props[..extra_len],
+            )?;
+            let encoded = slab.split_to(item_len);
+            if encoded.len() > max_payload {
+                return Err(BrokerError::from(RustMqError::RecordTooLarge {
+                    size: encoded.len(),
+                    max_size: max_payload,
+                }));
+            }
+
+            let uniq_arc: Arc<str> = Arc::from(uniq_str);
+            let extra_keys = if !staging_topic
+                && let Some(keys_str) = scan.keys
+            {
+                extract_extra_index_keys(keys_str, Some(uniq_str))
+            } else {
+                Vec::new()
+            };
+            let lmq_targets = if lmq_on {
+                scan.lmq_targets.map(ToOwned::to_owned)
+            } else {
+                None
+            };
+
+            staged.push(StagedCqMsg {
+                encoded,
+                store_timestamp_override: None,
+                born_timestamp_raw: req.born_timestamp,
+                born_v6,
+                tags_code,
+                uniq_key: Some(uniq_arc),
+                extra_keys,
+                lmq_targets,
+                reply_msg: None,
+            });
+        }
+
+        if need_fallback {
+            return self.put_batch_messages_raw_fallback(req).await;
+        }
+
+        self.enqueue_cq_puts_compact(&req.topic, target_qid, &cq, staged)
+            .await
+    }
+
+    async fn put_batch_messages_raw_fallback(
+        &self,
+        req: PutBatchRawRequest,
+    ) -> BrokerResult<PutBatchRawResult> {
+        let mut items = decode_batch_messages_bytes(&req.raw_body)
+            .map_err(|e| BrokerError::InvalidArgument(e.to_string()))?;
+        for item in &mut items {
+            for key in [
+                PROPERTY_REAL_TOPIC,
+                PROPERTY_REAL_QUEUE_ID,
+                PROPERTY_RETRY_TOPIC,
+                PROPERTY_DLQ_ORIGIN_TOPIC,
+                PROPERTY_DLQ_ORIGIN_MESSAGE_ID,
+                PROPERTY_POP_CK,
+                PROPERTY_FIRST_POP_TIME,
+                PROPERTY_MESSAGE_TYPE,
+            ] {
+                item.properties.remove(key);
+            }
+        }
+        let results = self
+            .put_batch_messages(PutBatchRequest {
+                producer_group: req.producer_group,
+                topic: req.topic,
+                default_topic: req.default_topic,
+                default_topic_queue_nums: req.default_topic_queue_nums,
+                queue_id: req.queue_id,
+                sys_flag: req.sys_flag,
+                born_timestamp: req.born_timestamp,
+                born_host: req.born_host,
+                items,
+            })
+            .await?;
+        let mut offset_msg_ids = String::with_capacity(results.len() * 33);
+        for (idx, r) in results.iter().enumerate() {
+            if idx > 0 {
+                offset_msg_ids.push(',');
+            }
+            offset_msg_ids.push_str(&r.offset_msg_id);
+        }
+        Ok(PutBatchRawResult {
+            queue_id: results[0].queue_id,
+            first_queue_offset: results[0].queue_offset,
+            offset_msg_ids,
+            message_count: results.len(),
+        })
+    }
+
     /// Publishes a batch of messages (`SEND_BATCH_MESSAGE`) to the same topic and queue atomically
     /// under a single `ConsumeQueue` write lock so assigned `queueOffset`s are strictly contiguous.
     pub async fn put_batch_messages(
@@ -1946,6 +2468,67 @@ impl RocketMqBroker {
         }
         let target_qid = self.pick_write_queue_id(&topic_cfg, req.queue_id);
         let cq = self.get_or_open_consume_queue(&req.topic, target_qid)?;
+
+        // When no synchronous Multi-Raft replication hook is active, pre-encode all messages
+        // in parallel OUTSIDE `cq.write_lock` and coalesce concurrent puts into one CommitLog + CQ batch.
+        if self.sync_data_commit_hook.read().is_none() {
+            let max_payload = self.commit_log.max_payload_bytes();
+            let staging_topic = is_internal_staging_topic(&req.topic);
+            let mut staged = Vec::with_capacity(req.items.len());
+            for mut item in req.items {
+                if !item
+                    .properties
+                    .contains_key(PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX)
+                {
+                    item.properties.insert(
+                        PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX.to_string(),
+                        Uuid::new_v4().simple().to_string().to_uppercase(),
+                    );
+                }
+                item.properties
+                    .entry(PROPERTY_CLUSTER.to_string())
+                    .or_insert_with(|| self.cluster_name.clone());
+                if !req.producer_group.is_empty()
+                    && !item.properties.contains_key(PROPERTY_PRODUCER_GROUP)
+                {
+                    item.properties.insert(
+                        PROPERTY_PRODUCER_GROUP.to_string(),
+                        req.producer_group.clone(),
+                    );
+                }
+                let body_crc = if item.body.is_empty() {
+                    0
+                } else {
+                    crc32(&item.body) as i32
+                };
+                let msg = MessageExt {
+                    topic: req.topic.clone(),
+                    queue_id: target_qid,
+                    flag: item.flag,
+                    queue_offset: 0,
+                    physical_offset: 0,
+                    sys_flag: req.sys_flag,
+                    born_timestamp: req.born_timestamp,
+                    born_host: req.born_host,
+                    store_timestamp: 0,
+                    store_host: self.store_host,
+                    reconsume_times: 0,
+                    prepared_transaction_offset: 0,
+                    body: item.body,
+                    body_crc,
+                    properties: item.properties,
+                };
+                staged.push(self.build_staged_cq_msg(
+                    msg,
+                    None,
+                    req.born_timestamp,
+                    staging_topic,
+                    max_payload,
+                )?);
+            }
+            return self.enqueue_cq_puts(&req.topic, target_qid, &cq, staged).await;
+        }
+
         let _guard = cq.write_lock.lock().await;
 
         let base_q_offset = cq.log.next_index() as i64;
@@ -2142,6 +2725,44 @@ impl RocketMqBroker {
         emit_sync_hook: bool,
     ) -> BrokerResult<PutMessageResult> {
         let cq = self.get_or_open_consume_queue(topic, queue_id)?;
+
+        // Fast coalesced path whenever no synchronous Multi-Raft commit hook is installed:
+        // pre-encode OUTSIDE `cq.write_lock` on all CPU cores, then coalesce into one CommitLog + CQ batch.
+        let has_sync_hook = emit_sync_hook && self.sync_data_commit_hook.read().is_some();
+        if !has_sync_hook {
+            let max_payload = self.commit_log.max_payload_bytes();
+            let staging_topic = is_internal_staging_topic(topic);
+            let body_crc = crc32(&body) as i32;
+            let msg = MessageExt {
+                topic: topic.to_string(),
+                queue_id,
+                flag,
+                queue_offset: 0,
+                physical_offset: 0,
+                sys_flag,
+                born_timestamp,
+                born_host,
+                store_timestamp: 0,
+                store_host: self.store_host,
+                reconsume_times: reconsume_times.max(0),
+                prepared_transaction_offset,
+                body,
+                body_crc,
+                properties,
+            };
+            let staged_item = self.build_staged_cq_msg(
+                msg,
+                store_timestamp_override,
+                born_timestamp,
+                staging_topic,
+                max_payload,
+            )?;
+            let mut res = self
+                .enqueue_cq_puts(topic, queue_id, &cq, vec![staged_item])
+                .await?;
+            return Ok(res.pop().expect("single staged put returns one result"));
+        }
+
         let _guard = cq.write_lock.lock().await;
 
         let queue_offset = cq.log.next_index() as i64;
@@ -2238,6 +2859,362 @@ impl RocketMqBroker {
         })
     }
 
+    fn build_staged_cq_msg(
+        &self,
+        msg: MessageExt,
+        store_timestamp_override: Option<i64>,
+        born_timestamp_raw: i64,
+        staging_topic: bool,
+        max_payload: usize,
+    ) -> BrokerResult<StagedCqMsg> {
+        let tags_code = msg.tags_code();
+        let encoded = msg.encode_mut()?;
+        if encoded.len() > max_payload {
+            return Err(BrokerError::from(RustMqError::RecordTooLarge {
+                size: encoded.len(),
+                max_size: max_payload,
+            }));
+        }
+        let born_v6 = msg.born_host.is_ipv6();
+        let uniq_str = msg
+            .properties
+            .get(PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty());
+        let uniq_key: Option<Arc<str>> = uniq_str.map(Arc::from);
+        let extra_keys = if !staging_topic
+            && let Some(keys_str) = msg.properties.get(PROPERTY_KEYS)
+        {
+            extract_extra_index_keys(keys_str, uniq_str)
+        } else {
+            Vec::new()
+        };
+        let lmq_targets = if !staging_topic && self.enable_lmq() {
+            msg.properties.get(PROPERTY_INNER_MULTI_DISPATCH).cloned()
+        } else {
+            None
+        };
+        let keep_for_reply = !staging_topic
+            && !self.client_push_channels.is_empty()
+            && msg
+                .properties
+                .get(PROPERTY_MESSAGE_REPLY_TO_CLIENT)
+                .is_some_and(|s| !s.is_empty())
+            && msg
+                .properties
+                .get(PROPERTY_CORRELATION_ID)
+                .is_some_and(|s| !s.is_empty())
+            && msg
+                .properties
+                .get(PROPERTY_MESSAGE_TYPE)
+                .is_some_and(|t| t.eq_ignore_ascii_case(crate::constants::MESSAGE_TYPE_REPLY));
+        let reply_msg = if keep_for_reply {
+            Some(Box::new(msg))
+        } else {
+            None
+        };
+        Ok(StagedCqMsg {
+            encoded,
+            store_timestamp_override,
+            born_timestamp_raw,
+            born_v6,
+            tags_code,
+            uniq_key,
+            extra_keys,
+            lmq_targets,
+            reply_msg,
+        })
+    }
+
+    async fn enqueue_cq_puts(
+        &self,
+        topic: &str,
+        queue_id: i32,
+        cq: &Arc<ConsumeQueueHandle>,
+        items: Vec<StagedCqMsg>,
+    ) -> BrokerResult<Vec<PutMessageResult>> {
+        let (tx, mut rx) = oneshot::channel();
+        cq.pending_puts.lock().push_back(PendingCqPut {
+            items,
+            reply: PendingCqReply::Full(tx),
+        });
+
+        loop {
+            tokio::select! {
+                biased;
+                res = &mut rx => {
+                    return res.unwrap_or_else(|_| Err(BrokerError::Internal("consume queue put cancelled".into())));
+                }
+                _guard = cq.write_lock.lock() => {
+                    self.flush_cq_one_wave_locked(topic, queue_id, cq).await;
+                    drop(_guard);
+                    if let Ok(res) = rx.try_recv() {
+                        return res;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn enqueue_cq_puts_compact(
+        &self,
+        topic: &str,
+        queue_id: i32,
+        cq: &Arc<ConsumeQueueHandle>,
+        items: Vec<StagedCqMsg>,
+    ) -> BrokerResult<PutBatchRawResult> {
+        let (tx, mut rx) = oneshot::channel();
+        cq.pending_puts.lock().push_back(PendingCqPut {
+            items,
+            reply: PendingCqReply::CompactBatch(tx),
+        });
+
+        loop {
+            tokio::select! {
+                biased;
+                res = &mut rx => {
+                    return res.unwrap_or_else(|_| Err(BrokerError::Internal("consume queue put cancelled".into())));
+                }
+                _guard = cq.write_lock.lock() => {
+                    self.flush_cq_one_wave_locked(topic, queue_id, cq).await;
+                    drop(_guard);
+                    if let Ok(res) = rx.try_recv() {
+                        return res;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Flushes a single coalesced wave for `(topic, queue_id)` while holding `cq.write_lock`
+    /// through `reply.send` so every popped waiter's oneshot is guaranteed populated before the
+    /// next waiter can acquire `cq.write_lock`, preventing both spurious cancellation and leader
+    /// starvation.
+    async fn flush_cq_one_wave_locked(
+        &self,
+        topic: &str,
+        queue_id: i32,
+        cq: &Arc<ConsumeQueueHandle>,
+    ) {
+        let staging_topic = is_internal_staging_topic(topic);
+        let mut wave: Vec<PendingCqPut> = Vec::new();
+        let mut total_msgs = 0usize;
+        {
+            let mut q = cq.pending_puts.lock();
+            while let Some(front) = q.front() {
+                if !wave.is_empty() && total_msgs + front.items.len() > MAX_CQ_COALESCE_MSGS {
+                    break;
+                }
+                let req = q.pop_front().expect("front exists");
+                total_msgs += req.items.len();
+                wave.push(req);
+            }
+        }
+        if wave.is_empty() {
+            return;
+        }
+
+        let base_q_offset = cq.log.next_index() as i64;
+        let now_ts = now_millis() as i64;
+        let mut valid_reqs: Vec<(usize, PendingCqReply)> = Vec::with_capacity(wave.len());
+        let mut meta: Vec<StagedCommitMeta> = Vec::with_capacity(total_msgs);
+        let mut encoded_payloads: Vec<Bytes> = Vec::with_capacity(total_msgs);
+        let mut max_store_ts = now_ts;
+        let mut offset_cursor = base_q_offset;
+        let mut total_index_keys = 0usize;
+        let mut any_lmq = false;
+
+        for req in wave {
+            let count = req.items.len();
+            for (local_idx, mut item) in req.items.into_iter().enumerate() {
+                let q_off = offset_cursor + local_idx as i64;
+                let store_ts = item.store_timestamp_override.unwrap_or(now_ts);
+                max_store_ts = max_store_ts.max(store_ts);
+                let born_ts = if item.born_timestamp_raw > 0 {
+                    item.born_timestamp_raw
+                } else {
+                    store_ts
+                };
+                if let Some(ref mut rmsg) = item.reply_msg {
+                    rmsg.queue_offset = q_off;
+                    rmsg.born_timestamp = born_ts;
+                    rmsg.store_timestamp = store_ts;
+                }
+                MessageExt::patch_offsets_and_timestamps(
+                    &mut item.encoded,
+                    q_off,
+                    born_ts,
+                    store_ts,
+                    item.born_v6,
+                );
+                let wire_size = item.encoded.len() as i32;
+                encoded_payloads.push(item.encoded.freeze());
+                total_index_keys +=
+                    usize::from(item.uniq_key.is_some()) + item.extra_keys.len();
+                any_lmq |= item.lmq_targets.is_some();
+                meta.push(StagedCommitMeta {
+                    queue_offset: q_off,
+                    store_timestamp: store_ts,
+                    wire_size,
+                    tags_code: item.tags_code,
+                    uniq_key: item.uniq_key,
+                    extra_keys: item.extra_keys,
+                    lmq_targets: item.lmq_targets,
+                    reply_msg: item.reply_msg,
+                });
+            }
+            offset_cursor += count as i64;
+            valid_reqs.push((count, req.reply));
+        }
+
+        if meta.is_empty() {
+            return;
+        }
+
+        let locs = match self.commit_log.append_batch(encoded_payloads).await {
+            Ok(locs) => locs,
+            Err(e) => {
+                let msg = e.to_string();
+                for (_, reply) in valid_reqs {
+                    reply.send_err(BrokerError::Internal(msg.clone()));
+                }
+                return;
+            }
+        };
+
+        let mut cq_raw_entries = Vec::with_capacity(meta.len());
+        let mut lmq_dispatches = if any_lmq {
+            Vec::with_capacity(4)
+        } else {
+            Vec::new()
+        };
+        let mut index_entries = if !staging_topic && total_index_keys > 0 {
+            Vec::with_capacity(total_index_keys)
+        } else {
+            Vec::new()
+        };
+        let topic_arc: Option<Arc<str>> = if !staging_topic && total_index_keys > 0 {
+            Some(Arc::from(topic))
+        } else {
+            None
+        };
+
+        for (m, loc) in meta.iter_mut().zip(locs.iter()) {
+            let phy_off = loc.offset as i64;
+            let entry = ConsumeQueueEntry {
+                commit_log_offset: phy_off,
+                size: m.wire_size,
+                tags_code: m.tags_code,
+            };
+            cq_raw_entries.push(entry.to_bytes());
+            if let Some(raw_targets) = m.lmq_targets.take() {
+                lmq_dispatches.push((raw_targets, entry, m.store_timestamp as u64));
+            }
+            if let Some(ref t_arc) = topic_arc {
+                let phy_u64 = loc.offset;
+                let store_ts = m.store_timestamp;
+                if let Some(ref uniq) = m.uniq_key {
+                    index_entries.push(PendingKeyEntry {
+                        topic: Arc::clone(t_arc),
+                        key: Arc::clone(uniq),
+                        is_uniq: true,
+                        phy_offset: phy_u64,
+                        store_ts,
+                    });
+                }
+                for extra in m.extra_keys.drain(..) {
+                    index_entries.push(PendingKeyEntry {
+                        topic: Arc::clone(t_arc),
+                        key: extra,
+                        is_uniq: false,
+                        phy_offset: phy_u64,
+                        store_ts,
+                    });
+                }
+            }
+        }
+
+        if let Err(e) = cq.log.append_batch(&cq_raw_entries) {
+            let msg = e.to_string();
+            for (_, reply) in valid_reqs {
+                reply.send_err(BrokerError::Internal(msg.clone()));
+            }
+            return;
+        }
+        cq.last_update_ms
+            .store(max_store_ts as u64, Ordering::Release);
+
+        if !index_entries.is_empty() {
+            self.key_indexer.enqueue(index_entries);
+        }
+
+        for (raw_targets, cq_entry, store_ts_u64) in lmq_dispatches {
+            let _ = self
+                .dispatch_lmq_entries(topic, &raw_targets, cq_entry, store_ts_u64)
+                .await;
+        }
+
+        self.msg_put_total
+            .fetch_add(meta.len() as u64, Ordering::Relaxed);
+        cq.notify.notify_waiters();
+
+        let mut item_iter = meta.into_iter().zip(locs);
+        let id_stride = if self.store_host.is_ipv6() { 57 } else { 33 };
+        for (count, reply) in valid_reqs {
+            match reply {
+                PendingCqReply::Full(tx) => {
+                    let mut req_results = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let (mut m, loc) = item_iter.next().expect("msg count matches");
+                        let phy_off = loc.offset as i64;
+                        if let Some(mut rmsg) = m.reply_msg.take() {
+                            rmsg.physical_offset = phy_off;
+                            self.dispatch_reply_message(&rmsg);
+                        }
+                        let offset_msg_id = encode_message_id(self.store_host, phy_off);
+                        let msg_id = m
+                            .uniq_key
+                            .as_deref()
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| offset_msg_id.clone());
+                        req_results.push(PutMessageResult {
+                            msg_id,
+                            offset_msg_id,
+                            queue_id,
+                            queue_offset: m.queue_offset,
+                            commit_log_offset: phy_off,
+                            transaction_id: None,
+                        });
+                    }
+                    let _ = tx.send(Ok(req_results));
+                }
+                PendingCqReply::CompactBatch(tx) => {
+                    let mut offset_msg_ids = String::with_capacity(count * id_stride);
+                    let mut first_q_off = 0i64;
+                    for idx in 0..count {
+                        let (m, loc) = item_iter.next().expect("msg count matches");
+                        if idx == 0 {
+                            first_q_off = m.queue_offset;
+                        } else {
+                            offset_msg_ids.push(',');
+                        }
+                        encode_message_id_into(
+                            self.store_host,
+                            loc.offset as i64,
+                            &mut offset_msg_ids,
+                        );
+                    }
+                    let _ = tx.send(Ok(PutBatchRawResult {
+                        queue_id,
+                        first_queue_offset: first_q_off,
+                        offset_msg_ids,
+                        message_count: count,
+                    }));
+                }
+            }
+        }
+    }
+
     async fn dispatch_lmq_entries(
         &self,
         primary_topic: &str,
@@ -2312,7 +3289,12 @@ impl RocketMqBroker {
         };
         let raw = serde_json::to_vec(&task).map_err(|e| BrokerError::Internal(e.to_string()))?;
         self.meta_kv
-            .put(KvNamespace::RocketMqMeta, kv_key.as_bytes(), &raw)?;
+            .write_batch_async(vec![KvBatchOp::Put {
+                namespace: KvNamespace::RocketMqMeta,
+                key: kv_key.as_bytes().to_vec(),
+                value: raw,
+            }])
+            .await?;
 
         {
             let mut heap = self.delay_heap.lock();
@@ -2384,7 +3366,12 @@ impl RocketMqBroker {
         let kv_key = format!("{KV_PREFIX_TX_HALF}{:020}", entry.commit_log_offset);
         let raw = serde_json::to_vec(&entry).map_err(|e| BrokerError::Internal(e.to_string()))?;
         self.meta_kv
-            .put(KvNamespace::RocketMqMeta, kv_key.as_bytes(), &raw)?;
+            .write_batch_async(vec![KvBatchOp::Put {
+                namespace: KvNamespace::RocketMqMeta,
+                key: kv_key.into_bytes(),
+                value: raw,
+            }])
+            .await?;
         self.insert_half_tx(entry);
 
         res.transaction_id = Some(tx_id);
@@ -2399,6 +3386,43 @@ impl RocketMqBroker {
     /// applying Tag or SQL92 filtering and holding asynchronously via `Notify` if no new messages
     /// are available yet.
     pub async fn pull_message(&self, req: PullMessageRequest) -> BrokerResult<PullMessageResult> {
+        self.pull_message_with(
+            req,
+            |r, f| self.try_pull_once(r, f),
+            |res| res.status,
+        )
+        .await
+    }
+
+    /// Wire-ready variant of `pull_message` for Remoting 4.x consumers.
+    ///
+    /// For `*` subscriptions, reads raw `MessageExt` frames directly from `CommitLog` in a single
+    /// `HotTailCache` lock and patches `queueOffset` / `physicalOffset` in place, completely
+    /// bypassing `MessageExt::decode` and `MessageExt::encode`. For Tag/SQL92 filters, still
+    /// skips re-encoding matched records.
+    pub async fn pull_message_raw(
+        &self,
+        req: PullMessageRequest,
+        max_body_bytes: usize,
+    ) -> BrokerResult<PullRawMessageResult> {
+        self.pull_message_with(
+            req,
+            |r, f| self.try_pull_raw_once(r, f, max_body_bytes),
+            |res| res.status,
+        )
+        .await
+    }
+
+    async fn pull_message_with<T, F, S>(
+        &self,
+        req: PullMessageRequest,
+        mut try_once: F,
+        status_of: S,
+    ) -> BrokerResult<T>
+    where
+        F: FnMut(&PullMessageRequest, &CompiledFilter) -> BrokerResult<T>,
+        S: Fn(&T) -> PullStatus,
+    {
         validate_topic_name(&req.topic)?;
         validate_group_name(&req.consumer_group)?;
 
@@ -2446,13 +3470,13 @@ impl RocketMqBroker {
 
         let suspend_enabled = (req.sys_flag & PULL_SYS_FLAG_SUSPEND) != 0 && req.suspend_timeout_ms > 0;
         if !suspend_enabled {
-            return self.try_pull_once(&req, &compiled_filter);
+            return try_once(&req, &compiled_filter);
         }
 
         // Avoid inserting unbounded queue_notifiers entries for non-existent arbitrary topics.
         let valid_lmq = is_lmq(&req.topic) && self.enable_lmq() && req.queue_id == 0;
         if topic_cfg.is_none() && !valid_lmq {
-            return self.try_pull_once(&req, &compiled_filter);
+            return try_once(&req, &compiled_filter);
         }
 
         let suspend_ms = req.suspend_timeout_ms.min(300_000);
@@ -2468,8 +3492,8 @@ impl RocketMqBroker {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let attempt = self.try_pull_once(&req, &compiled_filter)?;
-            match attempt.status {
+            let attempt = try_once(&req, &compiled_filter)?;
+            match status_of(&attempt) {
                 PullStatus::Found | PullStatus::NoMatchedMsg | PullStatus::OffsetIllegal => {
                     return Ok(attempt);
                 }
@@ -2489,7 +3513,7 @@ impl RocketMqBroker {
                             continue;
                         }
                         () = tokio::time::sleep_until(deadline) => {
-                            return self.try_pull_once(&req, &compiled_filter);
+                            return try_once(&req, &compiled_filter);
                         }
                         res = shutdown_rx.changed() => {
                             if res.is_err() || *shutdown_rx.borrow() {
@@ -2499,6 +3523,233 @@ impl RocketMqBroker {
                     }
                 }
             }
+        }
+    }
+
+    fn try_pull_raw_once(
+        &self,
+        req: &PullMessageRequest,
+        filter: &CompiledFilter,
+        max_body_bytes: usize,
+    ) -> BrokerResult<PullRawMessageResult> {
+        let Some(cq) = self.get_existing_consume_queue(&req.topic, req.queue_id) else {
+            let topic_live = self.topics.contains_key(&req.topic)
+                || (is_lmq(&req.topic) && self.enable_lmq() && req.queue_id == 0);
+            let status = if topic_live && req.queue_offset != 0 {
+                PullStatus::OffsetIllegal
+            } else {
+                PullStatus::NoNewMsg
+            };
+            return Ok(PullRawMessageResult {
+                status,
+                next_begin_offset: 0,
+                min_offset: 0,
+                max_offset: 0,
+                body: Bytes::new(),
+                message_count: 0,
+            });
+        };
+
+        let min_offset = cq.log.min_index() as i64;
+        let max_offset = cq.log.next_index() as i64;
+
+        if req.queue_offset < min_offset {
+            return Ok(PullRawMessageResult {
+                status: PullStatus::OffsetIllegal,
+                next_begin_offset: min_offset,
+                min_offset,
+                max_offset,
+                body: Bytes::new(),
+                message_count: 0,
+            });
+        }
+        if req.queue_offset > max_offset {
+            return Ok(PullRawMessageResult {
+                status: PullStatus::OffsetIllegal,
+                next_begin_offset: max_offset,
+                min_offset,
+                max_offset,
+                body: Bytes::new(),
+                message_count: 0,
+            });
+        }
+        if req.queue_offset == max_offset {
+            return Ok(PullRawMessageResult {
+                status: PullStatus::NoNewMsg,
+                next_begin_offset: max_offset,
+                min_offset,
+                max_offset,
+                body: Bytes::new(),
+                message_count: 0,
+            });
+        }
+
+        let max_nums = req.max_msg_nums.clamp(1, 1024) as usize;
+        let is_all = matches!(filter, CompiledFilter::All);
+        let scan_limit = if is_all {
+            max_nums
+        } else {
+            (max_nums * 8).min(2048)
+        };
+        let raw_entries = match cq.log.read_batch(req.queue_offset as u64, scan_limit) {
+            Ok(entries) => entries,
+            Err(RustMqError::OffsetOutOfRange { .. }) => {
+                let new_min = cq.log.min_index() as i64;
+                let new_max = cq.log.next_index() as i64;
+                let next_begin = if req.queue_offset < new_min {
+                    new_min
+                } else {
+                    new_max
+                };
+                return Ok(PullRawMessageResult {
+                    status: PullStatus::OffsetIllegal,
+                    next_begin_offset: next_begin,
+                    min_offset: new_min,
+                    max_offset: new_max,
+                    body: Bytes::new(),
+                    message_count: 0,
+                });
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        let mut candidates: Vec<(i64, u64)> = Vec::with_capacity(raw_entries.len().min(max_nums));
+        let mut scanned_end = req.queue_offset;
+        for raw in &raw_entries {
+            let entry = ConsumeQueueEntry::from_bytes(raw);
+            let q_off = scanned_end;
+            scanned_end += 1;
+            if !is_all && !filter.fast_tag_hash_might_match(entry.tags_code) {
+                continue;
+            }
+            if entry.commit_log_offset >= 0 {
+                candidates.push((q_off, entry.commit_log_offset as u64));
+            }
+        }
+
+        if candidates.is_empty() {
+            return Ok(PullRawMessageResult {
+                status: PullStatus::NoMatchedMsg,
+                next_begin_offset: scanned_end,
+                min_offset,
+                max_offset,
+                body: Bytes::new(),
+                message_count: 0,
+            });
+        }
+
+        let offsets: Vec<u64> = candidates.iter().map(|(_, off)| *off).collect();
+        let records = self.commit_log.read_many_at(&offsets);
+        let est_bytes: usize = if is_all {
+            records
+                .iter()
+                .filter_map(|r| r.as_ref().ok().map(|rec| rec.payload.len()))
+                .sum::<usize>()
+                .min(max_body_bytes)
+        } else {
+            0
+        };
+        let mut body = BytesMut::with_capacity(est_bytes);
+        let mut matched_count = 0usize;
+        let mut next_begin_offset = scanned_end;
+
+        for ((q_off, phy_u64), rec_res) in candidates.into_iter().zip(records) {
+            let rec = match rec_res {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!(
+                        topic = %req.topic,
+                        queue_id = req.queue_id,
+                        offset = phy_u64,
+                        error = %e,
+                        "skipping unreadable commitlog entry during raw pull"
+                    );
+                    continue;
+                }
+            };
+            let phy_off = rec.offset as i64;
+
+            if !is_all {
+                let (mut msg, _) = match MessageExt::decode(&rec.payload) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        warn!(
+                            topic = %req.topic,
+                            queue_id = req.queue_id,
+                            offset = phy_off,
+                            error = %e,
+                            "skipping corrupt commitlog entry during filtered raw pull"
+                        );
+                        continue;
+                    }
+                };
+                msg.physical_offset = phy_off;
+                msg.queue_offset = q_off;
+                if !filter.matches(&msg) {
+                    continue;
+                }
+            }
+
+            let raw_len = rec.payload.len();
+            if !body.is_empty() && body.len().saturating_add(raw_len) > max_body_bytes {
+                next_begin_offset = q_off;
+                break;
+            }
+
+            let start = body.len();
+            body.extend_from_slice(&rec.payload);
+            if !MessageExt::patch_wire_queue_and_physical_offset(
+                &mut body[start..],
+                q_off,
+                phy_off,
+            ) {
+                body.truncate(start);
+                if let Ok((mut msg, _)) = MessageExt::decode(&rec.payload) {
+                    msg.physical_offset = phy_off;
+                    msg.queue_offset = q_off;
+                    if let Ok(encoded) = msg.encode() {
+                        if !body.is_empty()
+                            && body.len().saturating_add(encoded.len()) > max_body_bytes
+                        {
+                            next_begin_offset = q_off;
+                            break;
+                        }
+                        body.extend_from_slice(&encoded);
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+
+            matched_count += 1;
+            if matched_count >= max_nums {
+                next_begin_offset = q_off + 1;
+                break;
+            }
+        }
+
+        if matched_count == 0 {
+            Ok(PullRawMessageResult {
+                status: PullStatus::NoMatchedMsg,
+                next_begin_offset,
+                min_offset,
+                max_offset,
+                body: Bytes::new(),
+                message_count: 0,
+            })
+        } else {
+            self.msg_get_total
+                .fetch_add(matched_count as u64, Ordering::Relaxed);
+            Ok(PullRawMessageResult {
+                status: PullStatus::Found,
+                next_begin_offset,
+                min_offset,
+                max_offset,
+                body: body.freeze(),
+                message_count: matched_count,
+            })
         }
     }
 
@@ -2818,10 +4069,11 @@ impl RocketMqBroker {
         let mut items = Vec::new();
         let mut total_rest: i64 = 0;
         let mut any_progress = false;
+        let mut kv_receipt: Option<KvCommitReceipt> = None;
 
         // 1. Check %RETRY%{group} first for revived messages belonging to req.topic.
         if has_retry_cq {
-            let (mut retry_items, rest, progressed) = self.pop_from_single_queue(
+            let (mut retry_items, rest, progressed, receipt) = self.pop_from_single_queue(
                 &req.consumer_group,
                 &req.topic,
                 &retry_t,
@@ -2836,6 +4088,9 @@ impl RocketMqBroker {
             items.append(&mut retry_items);
             total_rest += rest;
             any_progress |= progressed;
+            if receipt.is_some() {
+                kv_receipt = receipt;
+            }
         }
 
         // 2. Pop from target topic queue(s).
@@ -2858,7 +4113,7 @@ impl RocketMqBroker {
                 }
                 continue;
             }
-            let (mut q_items, rest, progressed) = self.pop_from_single_queue(
+            let (mut q_items, rest, progressed, receipt) = self.pop_from_single_queue(
                 &req.consumer_group,
                 &req.topic,
                 &req.topic,
@@ -2873,6 +4128,14 @@ impl RocketMqBroker {
             items.append(&mut q_items);
             total_rest += rest;
             any_progress |= progressed;
+            if receipt.is_some() {
+                kv_receipt = receipt;
+            }
+        }
+
+        drop(_guard);
+        if let Some(receipt) = kv_receipt {
+            receipt.wait().await?;
         }
 
         if !items.is_empty() {
@@ -2904,15 +4167,15 @@ impl RocketMqBroker {
         filter: &CompiledFilter,
         is_retry_queue: bool,
         order: bool,
-    ) -> BrokerResult<(Vec<PopMessageItem>, i64, bool)> {
+    ) -> BrokerResult<(Vec<PopMessageItem>, i64, bool, Option<KvCommitReceipt>)> {
         const CHUNK_SIZE: usize = 256;
         const MAX_POP_SCAN_PER_PASS: usize = 4096;
 
         if limit == 0 {
-            return Ok((Vec::new(), 0, false));
+            return Ok((Vec::new(), 0, false, None));
         }
         let Some(cq) = self.get_existing_consume_queue(source_topic, queue_id) else {
-            return Ok((Vec::new(), 0, false));
+            return Ok((Vec::new(), 0, false, None));
         };
         let min_offset = cq.log.min_index() as i64;
         let max_offset = cq.log.next_index() as i64;
@@ -2928,7 +4191,7 @@ impl RocketMqBroker {
             .max(min_offset);
         let mut cursor = initial_cursor;
         if cursor >= max_offset {
-            return Ok((Vec::new(), 0, false));
+            return Ok((Vec::new(), 0, false, None));
         }
 
         let mut items = Vec::new();
@@ -3083,15 +4346,16 @@ impl RocketMqBroker {
             }
         }
 
-        if cursor != initial_cursor || !batch_ops.is_empty() {
-            // Persist updated pop cursor + checkpoints atomically in redb.
+        let kv_receipt = if cursor != initial_cursor || !batch_ops.is_empty() {
+            // Enqueue updated pop cursor + checkpoints atomically onto the WAL writer;
+            // caller awaits the receipt AFTER dropping `group_lock` so concurrent pops coalesce.
             let pop_off_key = format!("{KV_PREFIX_POP_OFFSET}{group}/{pop_offset_topic}/{queue_id}");
             batch_ops.push(KvBatchOp::Put {
                 namespace: KvNamespace::RocketMqMeta,
                 key: pop_off_key.into_bytes(),
                 value: cursor.to_be_bytes().to_vec(),
             });
-            self.meta_kv.write_batch(&batch_ops)?;
+            let receipt = self.meta_kv.enqueue_batch(batch_ops)?;
 
             // Publish FIFO locks & in-flight checkpoints BEFORE advancing pop_offsets in memory
             // so concurrent ack watermark convergence never observes the new cursor without its checkpoints.
@@ -3106,10 +4370,13 @@ impl RocketMqBroker {
             }
             self.pop_offsets
                 .insert((group.to_string(), pop_offset_topic, queue_id), cursor);
-        }
+            Some(receipt)
+        } else {
+            None
+        };
 
         let rest = (max_offset - cursor).max(0);
-        Ok((items, rest, cursor > initial_cursor))
+        Ok((items, rest, cursor > initial_cursor, kv_receipt))
     }
 
     fn release_fifo_lock(&self, ck: &PopCheckPoint) {
@@ -3246,6 +4513,107 @@ impl RocketMqBroker {
 
         self.release_fifo_lock(&ck);
         Ok(())
+    }
+
+    /// Asynchronously acknowledges a batch of popped receipt handles in a single coalesced KV
+    /// batch write without blocking Tokio worker threads.
+    pub async fn ack_messages_batch_async(
+        &self,
+        group: &str,
+        topic: &str,
+        receipt_handles: &[String],
+    ) -> Vec<BrokerResult<()>> {
+        if receipt_handles.is_empty() {
+            return Vec::new();
+        }
+        if group.is_empty() || topic.is_empty() {
+            return receipt_handles
+                .iter()
+                .map(|_| {
+                    Err(BrokerError::InvalidReceiptHandle(
+                        "ack_message requires non-empty group and topic".into(),
+                    ))
+                })
+                .collect();
+        }
+
+        let mut results: Vec<BrokerResult<()>> = Vec::with_capacity(receipt_handles.len());
+        let mut removed: Vec<(usize, PopCheckPoint)> = Vec::with_capacity(receipt_handles.len());
+        for (idx, handle) in receipt_handles.iter().enumerate() {
+            match self.pop_checkpoints.remove_matching(handle, group, topic) {
+                Ok(ck) => {
+                    removed.push((idx, ck));
+                    results.push(Ok(()));
+                }
+                Err(e) => results.push(Err(e)),
+            }
+        }
+        if removed.is_empty() {
+            return results;
+        }
+
+        let mut ops: Vec<KvBatchOp> = Vec::with_capacity(removed.len() + 4);
+        let mut converged_watermarks: HashMap<(String, String, i32), i64> = HashMap::new();
+        for (_, ck) in &removed {
+            let ck_key = format!("{KV_PREFIX_POP_CK}{}", ck.receipt_handle);
+            ops.push(KvBatchOp::Delete {
+                namespace: KvNamespace::RocketMqMeta,
+                key: ck_key.into_bytes(),
+            });
+            if let Some(next_off) = self.compute_pop_offset_watermark(ck) {
+                converged_watermarks
+                    .entry((ck.group.clone(), ck.source_topic.clone(), ck.queue_id))
+                    .and_modify(|v| *v = (*v).max(next_off))
+                    .or_insert(next_off);
+            }
+        }
+        for ((g, t, qid), next_off) in &converged_watermarks {
+            let off_key = format!("{KV_PREFIX_OFFSET}{g}/{t}/{qid}");
+            ops.push(KvBatchOp::Put {
+                namespace: KvNamespace::RocketMqOffsets,
+                key: off_key.into_bytes(),
+                value: next_off.to_be_bytes().to_vec(),
+            });
+        }
+
+        if let Err(e) = self.meta_kv.write_batch_async(ops).await {
+            let err_msg = e.to_string();
+            for (idx, ck) in removed {
+                self.pop_checkpoints.insert(ck);
+                results[idx] = Err(BrokerError::Internal(err_msg.clone()));
+            }
+            return results;
+        }
+
+        for ((g, t, qid), next_off) in converged_watermarks {
+            self.offsets
+                .entry((g.clone(), t.clone(), qid))
+                .and_modify(|v| *v = (*v).max(next_off))
+                .or_insert(next_off);
+            self.emit_meta_replication(RocketReplicatedCommand::UpdateOffset {
+                group: g,
+                topic: t,
+                queue_id: qid,
+                offset: next_off,
+            });
+        }
+        for (_, ck) in &removed {
+            self.release_fifo_lock(ck);
+        }
+        results
+    }
+
+    /// Asynchronously acknowledges a single popped receipt handle without blocking Tokio workers.
+    pub async fn ack_message_async(
+        &self,
+        group: &str,
+        topic: &str,
+        receipt_handle: &str,
+    ) -> BrokerResult<()> {
+        let mut res = self
+            .ack_messages_batch_async(group, topic, &[receipt_handle.to_string()])
+            .await;
+        res.pop().unwrap_or(Ok(()))
     }
 
     /// Extends or shortens a popped message's invisible duration and returns a rotated receipt handle.
@@ -3856,10 +5224,16 @@ impl RocketMqBroker {
         }
 
         let kv_key = format!("{KV_PREFIX_TX_HALF}{:020}", entry.commit_log_offset);
-        let del_res = {
+        let del_receipt = {
             let _kv_guard = self.tx_kv_lock.lock();
-            self.meta_kv
-                .delete(KvNamespace::RocketMqMeta, kv_key.as_bytes())
+            self.meta_kv.enqueue_batch(vec![KvBatchOp::Delete {
+                namespace: KvNamespace::RocketMqMeta,
+                key: kv_key.into_bytes(),
+            }])
+        };
+        let del_res = match del_receipt {
+            Ok(receipt) => receipt.wait().await,
+            Err(e) => Err(e),
         };
         if let Err(e) = del_res {
             if req.commit_or_rollback != TransactionCommitState::Commit {
@@ -4113,7 +5487,9 @@ impl RocketMqBroker {
             Some(t) if !t.is_empty() => format!("{t}#{msg_id}"),
             _ => format!("{UNIQ_INDEX_PREFIX}{msg_id}"),
         };
-        let offsets = self.hash_index.query_key(&lookup_key, 32, 0, i64::MAX)?;
+        let offsets = self
+            .key_indexer
+            .query_merged(&lookup_key, 32, 0, i64::MAX)?;
         let mut seen = HashSet::new();
         for phy_offset in offsets {
             if !seen.insert(phy_offset) {
@@ -4161,9 +5537,9 @@ impl RocketMqBroker {
         };
 
         let index_key = format!("{topic}#{key}");
-        let candidate_offsets =
-            self.hash_index
-                .query_key(&index_key, fetch_limit, idx_begin, idx_end)?;
+        let candidate_offsets = self
+            .key_indexer
+            .query_merged(&index_key, fetch_limit, idx_begin, idx_end)?;
 
         let mut seen = HashSet::new();
         let mut msgs = Vec::with_capacity(limit.min(candidate_offsets.len()));
@@ -5577,6 +6953,7 @@ impl RocketMqBroker {
         let handle = Arc::new(ConsumeQueueHandle {
             log,
             write_lock: AsyncMutex::new(()),
+            pending_puts: Mutex::new(VecDeque::new()),
             notify,
             last_update_ms: AtomicU64::new(initial_last_update_ms),
         });
@@ -5626,32 +7003,123 @@ impl RocketMqBroker {
             .get(PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX)
             .map(String::as_str)
             .filter(|s| !s.is_empty());
-
-        if let Some(uniq) = uniq_opt {
-            let scoped = format!("{topic}#{uniq}");
-            self.hash_index.put_key(&scoped, phy_u64, store_timestamp)?;
-            let global_uniq = format!("{UNIQ_INDEX_PREFIX}{uniq}");
-            self.hash_index
-                .put_key(&global_uniq, phy_u64, store_timestamp)?;
+        let keys_opt = props.get(PROPERTY_KEYS).map(String::as_str);
+        if uniq_opt.is_none() && keys_opt.is_none() {
+            return Ok(());
         }
-
-        if let Some(keys) = props.get(PROPERTY_KEYS) {
-            const MAX_INDEXED_KEYS_PER_MESSAGE: usize = 64;
-            let mut seen = HashSet::new();
-            for token in keys.split_whitespace() {
-                if seen.len() >= MAX_INDEXED_KEYS_PER_MESSAGE {
-                    break;
-                }
-                if token.is_empty() || uniq_opt == Some(token) || !seen.insert(token) {
-                    continue;
-                }
-                let scoped = format!("{topic}#{token}");
-                self.hash_index.put_key(&scoped, phy_u64, store_timestamp)?;
+        let topic_arc: Arc<str> = Arc::from(topic);
+        let mut entries = Vec::with_capacity(4);
+        if let Some(uniq) = uniq_opt {
+            entries.push(PendingKeyEntry {
+                topic: Arc::clone(&topic_arc),
+                key: Arc::from(uniq),
+                is_uniq: true,
+                phy_offset: phy_u64,
+                store_ts: store_timestamp,
+            });
+        }
+        if let Some(keys) = keys_opt {
+            for extra in extract_extra_index_keys(keys, uniq_opt) {
+                entries.push(PendingKeyEntry {
+                    topic: Arc::clone(&topic_arc),
+                    key: extra,
+                    is_uniq: false,
+                    phy_offset: phy_u64,
+                    store_ts: store_timestamp,
+                });
             }
         }
-
+        self.key_indexer.enqueue(entries);
         Ok(())
     }
+}
+
+struct ScannedRawBatchProps<'a> {
+    tags: Option<&'a str>,
+    uniq_key: Option<&'a str>,
+    keys: Option<&'a str>,
+    lmq_targets: Option<&'a str>,
+    has_cluster: bool,
+    has_pgroup: bool,
+}
+
+enum RawPropsScan<'a> {
+    Clean(ScannedRawBatchProps<'a>),
+    Fallback,
+}
+
+fn scan_raw_batch_properties(raw: &str) -> BrokerResult<RawPropsScan<'_>> {
+    let mut out = ScannedRawBatchProps {
+        tags: None,
+        uniq_key: None,
+        keys: None,
+        lmq_targets: None,
+        has_cluster: false,
+        has_pgroup: false,
+    };
+    if raw.is_empty() {
+        return Ok(RawPropsScan::Clean(out));
+    }
+    for entry in raw.split(PROPERTY_SEPARATOR) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = entry.split_once(NAME_VALUE_SEPARATOR) else {
+            return Ok(RawPropsScan::Fallback);
+        };
+        if k.is_empty() || v.contains(NAME_VALUE_SEPARATOR) {
+            return Err(BrokerError::InvalidArgument(
+                "message property key/value must not be empty or contain wire delimiter bytes (0x01/0x02)".into(),
+            ));
+        }
+        match k {
+            PROPERTY_REAL_TOPIC
+            | PROPERTY_REAL_QUEUE_ID
+            | PROPERTY_RETRY_TOPIC
+            | PROPERTY_DLQ_ORIGIN_TOPIC
+            | PROPERTY_DLQ_ORIGIN_MESSAGE_ID
+            | PROPERTY_POP_CK
+            | PROPERTY_FIRST_POP_TIME
+            | PROPERTY_MESSAGE_TYPE => return Ok(RawPropsScan::Fallback),
+            PROPERTY_TRANSACTION_PREPARED if v.eq_ignore_ascii_case("true") => {
+                return Err(BrokerError::InvalidArgument(
+                    "batch messages cannot carry transaction or delay properties".into(),
+                ));
+            }
+            PROPERTY_DELAY_TIME_LEVEL
+            | PROPERTY_TIMER_DELIVER_MS
+            | PROPERTY_TIMER_DELAY_MS
+            | PROPERTY_TIMER_DELAY_SEC => {
+                return Err(BrokerError::InvalidArgument(
+                    "batch messages cannot carry transaction or delay properties".into(),
+                ));
+            }
+            PROPERTY_TAGS => out.tags = Some(v),
+            PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX if !v.is_empty() => out.uniq_key = Some(v),
+            PROPERTY_KEYS => out.keys = Some(v),
+            PROPERTY_INNER_MULTI_DISPATCH => out.lmq_targets = Some(v),
+            PROPERTY_CLUSTER => out.has_cluster = true,
+            PROPERTY_PRODUCER_GROUP => out.has_pgroup = true,
+            _ => {}
+        }
+    }
+    Ok(RawPropsScan::Clean(out))
+}
+
+fn extract_extra_index_keys(keys: &str, uniq_opt: Option<&str>) -> Vec<Arc<str>> {
+    const MAX_INDEXED_KEYS_PER_MESSAGE: usize = 64;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for token in keys.split_whitespace() {
+        if seen.len() >= MAX_INDEXED_KEYS_PER_MESSAGE {
+            break;
+        }
+        if token.is_empty() || uniq_opt == Some(token) || !seen.insert(token) {
+            continue;
+        }
+        out.push(Arc::from(token));
+    }
+    out
 }
 
 /// Internal staging, retry, and dead-letter topics whose CommitLog writes must never
@@ -5671,7 +7139,7 @@ enum CompiledFilter {
     All,
     SingleTag { tag: String, hash: i64 },
     MultiTag { tags: Vec<String>, hashes: Vec<i64> },
-    Sql92(Sql92Expr),
+    Sql92(Arc<Sql92Expr>),
 }
 
 impl CompiledFilter {
@@ -5712,7 +7180,7 @@ impl CompiledFilter {
                 }
             }
             SubscriptionFilter::Sql92(expr) => {
-                let compiled = Sql92Expr::parse(expr)?;
+                let compiled = Sql92Expr::parse_cached(expr)?;
                 Ok(Self::Sql92(compiled))
             }
         }

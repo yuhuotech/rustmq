@@ -10,7 +10,8 @@ use parking_lot::{Mutex, RwLock};
 use rustmq_common::{Result, RustMqError, now_millis};
 use rustmq_config::{RabbitMqConfig, RustMqConfig};
 use rustmq_storage::{
-    KvBatchOp, KvNamespace, KvStore, RedbKvStore, SegmentLog, SegmentLogConfig, StorageHub,
+    KvBatchOp, KvCommitReceipt, KvNamespace, KvStore, RedbKvStore, SegmentLog, SegmentLogConfig,
+    StorageHub,
 };
 use tokio::sync::{Notify, mpsc, watch};
 use tracing::{debug, info, warn};
@@ -56,6 +57,11 @@ const BUILTIN_EXCHANGES: [(&str, ExchangeType); 6] = [
     ("amq.headers", ExchangeType::Headers),
     ("amq.match", ExchangeType::Headers),
 ];
+
+/// Maximum body size cached in memory alongside an on-disk `SegmentLog` reference.
+const MAX_HOT_CACHED_DISK_BODY: usize = 256 * 1024;
+/// Maximum ready queue depth for retaining hot decoded payloads on `Disk` queue items.
+const MAX_HOT_CACHED_QUEUE_DEPTH: usize = 4096;
 
 #[derive(Debug, Clone, Copy)]
 pub enum PermissionKind {
@@ -1129,6 +1135,7 @@ impl RabbitMqBroker {
                         log_offset: entry.log_offset,
                         log_bytes: entry.log_bytes,
                         body_len: entry.body_len,
+                        cached: None,
                     },
                 };
                 q.store.push_back(item, limits.max_priority);
@@ -1160,6 +1167,7 @@ impl RabbitMqBroker {
                         log_offset: d.log_offset,
                         log_bytes: d.log_bytes,
                         body_len: d.body_len,
+                        cached: None,
                     },
                 },
             );
@@ -2936,6 +2944,7 @@ impl RabbitMqBroker {
                             log_offset,
                             log_bytes,
                             body_len,
+                            ..
                         } = item.storage
                     {
                         let pe = PersistedQueueEntry {
@@ -4017,6 +4026,192 @@ impl RabbitMqBroker {
         Ok(offset)
     }
 
+    /// Appends a batch of messages to a stream queue in a single coalesced log/index write
+    /// and a single broker dispatch pass, returning the first assigned offset.
+    pub async fn stream_append_batch(
+        &self,
+        vhost: &str,
+        queue: &str,
+        entries: &[(BasicProperties, Bytes)],
+    ) -> RmqResult<u64> {
+        if entries.is_empty() {
+            let stream = self.get_stream_log(vhost, queue, 60, 40)?;
+            return Ok(stream.next_offset());
+        }
+        let stream = self.get_stream_log(vhost, queue, 60, 40)?;
+        let first_offset = stream
+            .append_batch("", queue, entries)
+            .await
+            .map_err(|e| match e {
+                RustMqError::Shutdown(msg) => {
+                    AmqpError::not_found(60, 40, format!("NOT_FOUND - {msg}"))
+                }
+                other => AmqpError::from(other),
+            })?;
+
+        let mut events = Vec::new();
+        let repl_cmds = {
+            let mut state = self.state.lock();
+            let still_live = !stream.is_deleted()
+                && self
+                    .streams
+                    .read()
+                    .get(&(vhost.to_owned(), queue.to_owned()))
+                    .is_some_and(|cur| cur.instance_id() == stream.instance_id());
+            if !still_live {
+                return Err(AmqpError::not_found(
+                    60,
+                    40,
+                    format!("NOT_FOUND - stream queue '{queue}' in vhost '{vhost}' was deleted"),
+                ));
+            }
+            if let Some(q) = state.queues.get_mut(&(vhost.to_owned(), queue.to_owned())) {
+                q.messages_published += entries.len() as u64;
+                q.touch();
+            }
+            self.dispatch_stream_queue_locked(&mut state, vhost, queue, &stream, &mut events);
+            std::mem::take(&mut state.pending_replicated_cmds)
+        };
+        flush_events(events);
+        self.flush_replicated_cmds(repl_cmds);
+        if self.has_replication_hook() {
+            for (properties, body) in entries {
+                self.emit_replication(RmqCommand::Enqueue {
+                    vhost: vhost.to_owned(),
+                    queue: queue.to_owned(),
+                    exchange: String::new(),
+                    routing_key: queue.to_owned(),
+                    properties: Box::new(properties.clone()),
+                    body: body.to_vec(),
+                    message_id: None,
+                    expire_at_ms: None,
+                })?;
+            }
+        }
+        Ok(first_offset)
+    }
+
+    /// Atomically deduplicates a batch of named stream publisher entries in one dedup lock,
+    /// one `append_batch`, and one KV sequence commit.
+    pub async fn stream_append_dedup_batch(
+        &self,
+        vhost: &str,
+        queue: &str,
+        publisher_ref: &str,
+        items: &[(u64, BasicProperties, Vec<Bytes>)],
+    ) -> RmqResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        validate_no_nul("vhost name", vhost, 60, 40)?;
+        validate_no_nul("stream name", queue, 60, 40)?;
+        validate_no_nul("publisher reference", publisher_ref, 60, 40)?;
+        let stream = self.get_stream_log(vhost, queue, 60, 40)?;
+        let _dedup_guard = stream.pub_dedup_lock().lock().await;
+
+        let key = key_stream_pub_seq(vhost, queue, publisher_ref);
+        let prev_seq = {
+            let _state = self.state.lock();
+            let still_live_pre = !stream.is_deleted()
+                && self
+                    .streams
+                    .read()
+                    .get(&(vhost.to_owned(), queue.to_owned()))
+                    .is_some_and(|cur| cur.instance_id() == stream.instance_id());
+            if !still_live_pre {
+                return Err(AmqpError::not_found(
+                    60,
+                    40,
+                    format!("NOT_FOUND - stream queue '{queue}' in vhost '{vhost}' was deleted"),
+                ));
+            }
+            self.kv
+                .get(KvNamespace::RabbitMqQueueState, &key)?
+                .filter(|raw| raw.len() == 8)
+                .map(|raw| {
+                    u64::from_be_bytes([
+                        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                    ])
+                })
+        };
+
+        let mut high_seq = prev_seq;
+        let mut to_append: Vec<(BasicProperties, Bytes)> = Vec::new();
+        for (pub_id, props, bodies) in items {
+            if high_seq.is_some_and(|prev| *pub_id <= prev) {
+                continue;
+            }
+            for body in bodies {
+                to_append.push((props.clone(), body.clone()));
+            }
+            high_seq = Some(high_seq.map_or(*pub_id, |p| p.max(*pub_id)));
+        }
+
+        if to_append.is_empty() && high_seq == prev_seq {
+            return Ok(());
+        }
+
+        if !to_append.is_empty() {
+            stream
+                .append_batch("", queue, &to_append)
+                .await
+                .map_err(|e| match e {
+                    RustMqError::Shutdown(msg) => {
+                        AmqpError::not_found(60, 40, format!("NOT_FOUND - {msg}"))
+                    }
+                    other => AmqpError::from(other),
+                })?;
+        }
+
+        let next_seq = high_seq.expect("high_seq advanced");
+        let mut events = Vec::new();
+        let (kv_receipt, repl_cmds) = {
+            let mut state = self.state.lock();
+            let still_live = !stream.is_deleted()
+                && self
+                    .streams
+                    .read()
+                    .get(&(vhost.to_owned(), queue.to_owned()))
+                    .is_some_and(|cur| cur.instance_id() == stream.instance_id());
+            if !still_live {
+                return Err(AmqpError::not_found(
+                    60,
+                    40,
+                    format!("NOT_FOUND - stream queue '{queue}' in vhost '{vhost}' was deleted"),
+                ));
+            }
+            let receipt = self.kv.enqueue_batch(vec![KvBatchOp::Put {
+                namespace: KvNamespace::RabbitMqQueueState,
+                key,
+                value: next_seq.to_be_bytes().to_vec(),
+            }])?;
+            if let Some(q) = state.queues.get_mut(&(vhost.to_owned(), queue.to_owned())) {
+                q.messages_published += to_append.len() as u64;
+                q.touch();
+            }
+            self.dispatch_stream_queue_locked(&mut state, vhost, queue, &stream, &mut events);
+            (receipt, std::mem::take(&mut state.pending_replicated_cmds))
+        };
+        kv_receipt.wait().await?;
+        flush_events(events);
+        self.flush_replicated_cmds(repl_cmds);
+        if self.has_replication_hook() {
+            for (props, body) in &to_append {
+                self.emit_replication(RmqCommand::Enqueue {
+                    vhost: vhost.to_owned(),
+                    queue: queue.to_owned(),
+                    exchange: String::new(),
+                    routing_key: queue.to_owned(),
+                    properties: Box::new(props.clone()),
+                    body: body.to_vec(),
+                    message_id: None,
+                    expire_at_ms: None,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn stream_read_batch(
         &self,
         vhost: &str,
@@ -4185,7 +4380,7 @@ impl RabbitMqBroker {
         let next_seq = prev_seq.map_or(publishing_id, |prev| prev.max(publishing_id));
 
         let mut events = Vec::new();
-        let repl_cmds = {
+        let (kv_receipt, repl_cmds) = {
             let mut state = self.state.lock();
             let still_live = !stream.is_deleted()
                 && self
@@ -4200,15 +4395,19 @@ impl RabbitMqBroker {
                     format!("NOT_FOUND - stream queue '{queue}' in vhost '{vhost}' was deleted"),
                 ));
             }
-            self.kv
-                .put(KvNamespace::RabbitMqQueueState, &key, &next_seq.to_be_bytes())?;
+            let receipt = self.kv.enqueue_batch(vec![KvBatchOp::Put {
+                namespace: KvNamespace::RabbitMqQueueState,
+                key,
+                value: next_seq.to_be_bytes().to_vec(),
+            }])?;
             if let Some(q) = state.queues.get_mut(&(vhost.to_owned(), queue.to_owned())) {
                 q.messages_published += entries.len() as u64;
                 q.touch();
             }
             self.dispatch_stream_queue_locked(&mut state, vhost, queue, &stream, &mut events);
-            std::mem::take(&mut state.pending_replicated_cmds)
+            (receipt, std::mem::take(&mut state.pending_replicated_cmds))
         };
+        kv_receipt.wait().await?;
         flush_events(events);
         self.flush_replicated_cmds(repl_cmds);
         if self.has_replication_hook() {
@@ -5398,6 +5597,389 @@ impl RabbitMqBroker {
             .map(|_| ())
     }
 
+    /// Pipelined batch publish entry point for consecutive AMQP 0-9-1 `Basic.Publish` requests on
+    /// the same channel. Coalesces disk log appends, KV queue-state writes, and dispatch into one
+    /// batch while preserving exact FIFO publish/confirm order and falling back per-item for
+    /// special paths (tx mode, delayed exchanges, streams, overflow limits, mandatory unroutable,
+    /// zero-TTL, replication hooks, or validation errors).
+    pub async fn basic_publish_batch(
+        &self,
+        conn_id: u64,
+        channel_id: u16,
+        reqs: Vec<PublishRequest>,
+    ) -> RmqResult<()> {
+        if reqs.is_empty() {
+            return Ok(());
+        }
+        if reqs.len() == 1
+            || self.has_replication_hook()
+            || self.quorum_commit_hook.read().is_some()
+        {
+            for req in reqs {
+                self.basic_publish(conn_id, channel_id, req).await?;
+            }
+            return Ok(());
+        }
+
+        struct FastPrepared {
+            req: PublishRequest,
+            target_queues: Vec<String>,
+            needs_disk: bool,
+        }
+
+        let mut iter = reqs.into_iter().peekable();
+        while iter.peek().is_some() {
+            let mut prepared: Vec<FastPrepared> = Vec::new();
+            let mut fallback_item: Option<PublishRequest> = None;
+
+            // Phase 1 (single lock): validate & resolve routes for the longest fast-path prefix.
+            let vhost_opt: Option<String> = {
+                let mut state = self.state.lock();
+                let Some(ch) = state.channels.get(&(conn_id, channel_id)) else {
+                    return Err(AmqpError::channel_error(60, 40, "channel not open"));
+                };
+                if ch.tx_mode {
+                    None
+                } else {
+                    let vhost = ch.vhost.clone();
+                    let user = ch.user.clone();
+                    let direct_reply_queue = ch.direct_reply_queue.clone();
+
+                    for mut req in iter.by_ref() {
+                        if req.immediate {
+                            fallback_item = Some(req);
+                            break;
+                        }
+                        if req.properties.reply_to.as_deref() == Some("amq.rabbitmq.reply-to") {
+                            let Some(reply_q) = direct_reply_queue.as_ref() else {
+                                fallback_item = Some(req);
+                                break;
+                            };
+                            req.properties.reply_to = Some(reply_q.clone());
+                        }
+                        if validate_channel_publish_locked(
+                            &state,
+                            conn_id,
+                            &vhost,
+                            &user,
+                            &req.exchange,
+                            &req.routing_key,
+                            &req.properties,
+                        )
+                        .is_err()
+                        {
+                            fallback_item = Some(req);
+                            break;
+                        }
+                        let delayed = match state.check_delayed_publish(
+                            &vhost,
+                            &req.exchange,
+                            req.properties.headers.as_ref(),
+                            false,
+                        ) {
+                            Ok(d) => d,
+                            Err(_) => {
+                                fallback_item = Some(req);
+                                break;
+                            }
+                        };
+                        if delayed.is_some() {
+                            fallback_item = Some(req);
+                            break;
+                        }
+
+                        // Save headers in case we need to fall back before stripping BCC.
+                        let orig_headers = req.properties.headers.clone();
+                        let extra_rks = extract_cc_bcc_and_strip(&mut req.properties.headers);
+                        let mut all_rks = Vec::with_capacity(1 + extra_rks.len());
+                        all_rks.push(req.routing_key.clone());
+                        all_rks.extend(extra_rks);
+                        let RouteResolution::Queues(target_queues) = (match state.resolve_routes(
+                            &vhost,
+                            &req.exchange,
+                            &all_rks,
+                            req.properties.headers.as_ref(),
+                            true,
+                        ) {
+                            Ok(res) => res,
+                            Err(_) => {
+                                req.properties.headers = orig_headers;
+                                fallback_item = Some(req);
+                                break;
+                            }
+                        }) else {
+                            req.properties.headers = orig_headers;
+                            fallback_item = Some(req);
+                            break;
+                        };
+
+                        if target_queues.is_empty() && req.mandatory {
+                            req.properties.headers = orig_headers;
+                            fallback_item = Some(req);
+                            break;
+                        }
+
+                        let msg_exp_ms = req.properties.expiration_ms();
+                        let mut can_fast = true;
+                        let mut needs_disk = false;
+                        for qname in &target_queues {
+                            let Some(limits) = state.effective_queue_limits(&vhost, qname) else {
+                                continue;
+                            };
+                            let Some(q) = state.queues.get(&(vhost.clone(), qname.clone())) else {
+                                continue;
+                            };
+                            if q.meta.queue_type == QueueType::Stream
+                                || limits.max_length.is_some()
+                                || limits.max_length_bytes.is_some()
+                                || limits.message_ttl_ms == Some(0)
+                                || msg_exp_ms == Some(0)
+                            {
+                                can_fast = false;
+                                break;
+                            }
+                            if q.meta.durable
+                                && !q.meta.exclusive
+                                && (req.properties.is_persistent()
+                                    || q.meta.queue_type == QueueType::Quorum)
+                            {
+                                needs_disk = true;
+                            }
+                        }
+
+                        if !can_fast {
+                            req.properties.headers = orig_headers;
+                            fallback_item = Some(req);
+                            break;
+                        }
+
+                        prepared.push(FastPrepared {
+                            req,
+                            target_queues,
+                            needs_disk,
+                        });
+                    }
+                    Some(vhost)
+                }
+            };
+
+            let Some(vhost) = vhost_opt else {
+                // Transaction mode: execute sequentially.
+                for req in iter {
+                    self.basic_publish(conn_id, channel_id, req).await?;
+                }
+                return Ok(());
+            };
+
+            if !prepared.is_empty() {
+                // Phase 2 (unlocked async): batch-encode and append ALL persistent payloads in 1 call.
+                let mut disk_indices: Vec<usize> = Vec::new();
+                let mut encoded_batch: Vec<Bytes> = Vec::new();
+                for (i, item) in prepared.iter().enumerate() {
+                    if item.needs_disk {
+                        encoded_batch
+                            .push(encode_log_payload(&item.req.properties, &item.req.body)?);
+                        disk_indices.push(i);
+                    }
+                }
+                let disk_guard = if !encoded_batch.is_empty() {
+                    self.in_flight_disk_publishes.fetch_add(1, Ordering::AcqRel);
+                    Some(InFlightDiskGuard(&self.in_flight_disk_publishes))
+                } else {
+                    None
+                };
+                let disk_locs = if !encoded_batch.is_empty() {
+                    self.log.append_batch(encoded_batch).await?
+                } else {
+                    Vec::new()
+                };
+                let mut locs_by_item: Vec<Option<rustmq_storage::LogLocation>> =
+                    vec![None; prepared.len()];
+                for (slot, loc) in disk_indices.into_iter().zip(disk_locs) {
+                    locs_by_item[slot] = Some(loc);
+                }
+
+                // Phase 3 (single lock): enqueue all prepared items, enqueue 1 KV batch, dispatch.
+                let now_ms = now_millis();
+                let mut events: Vec<OutboundEvent> = Vec::new();
+                let kv_receipt: Option<KvCommitReceipt> = {
+                    let mut state = self.state.lock();
+                    let (confirm_mode, first_confirm_seq, event_tx, channel_gen) = {
+                        let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) else {
+                            return Err(AmqpError::channel_error(60, 40, "channel not open"));
+                        };
+                        let seq = if ch.confirm_mode {
+                            let start = ch.next_publish_seq;
+                            ch.next_publish_seq += prepared.len() as u64;
+                            Some(start)
+                        } else {
+                            None
+                        };
+                        (ch.confirm_mode, seq, ch.event_tx.clone(), ch.generation)
+                    };
+
+                    let mut kv_ops: Vec<KvBatchOp> = Vec::new();
+                    let mut touched_queues: HashSet<String> = HashSet::new();
+
+                    for (idx, item) in prepared.into_iter().enumerate() {
+                        let disk_loc = locs_by_item[idx];
+                        let in_mem_payload = Arc::new(InMemoryPayload {
+                            properties: item.req.properties.clone(),
+                            body: item.req.body.clone(),
+                        });
+                        let msg_exp_ms = item.req.properties.expiration_ms();
+                        let priority = item.req.properties.priority.unwrap_or(0);
+                        let mut rejected_any = false;
+
+                        for qname in &item.target_queues {
+                            let Some(limits) = state.effective_queue_limits(&vhost, qname) else {
+                                continue;
+                            };
+                            let Some(q) = state.queues.get_mut(&(vhost.clone(), qname.clone()))
+                            else {
+                                continue;
+                            };
+                            if q.meta.queue_type == QueueType::Stream {
+                                continue;
+                            }
+                            let will_exceed_len = limits
+                                .max_length
+                                .is_some_and(|ml| q.store.len() + 1 > ml);
+                            let will_exceed_bytes = limits
+                                .max_length_bytes
+                                .is_some_and(|mb| q.store.total_bytes() + item.req.body.len() > mb);
+                            if (will_exceed_len || will_exceed_bytes)
+                                && matches!(
+                                    limits.overflow,
+                                    OverflowBehavior::RejectPublish
+                                        | OverflowBehavior::RejectPublishDlx
+                                )
+                            {
+                                rejected_any = true;
+                                continue;
+                            }
+
+                            let effective_ttl = match (limits.message_ttl_ms, msg_exp_ms) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            };
+                            let msg_id = self.next_msg_id.fetch_add(1, Ordering::Relaxed);
+                            let expire_at_ms =
+                                effective_ttl.map(|t| now_ms.saturating_add(t));
+                            let persist_here = q.meta.durable
+                                && !q.meta.exclusive
+                                && (item.req.properties.is_persistent()
+                                    || q.meta.queue_type == QueueType::Quorum);
+
+                            let (persisted_in_kv, storage) = match (persist_here, disk_loc) {
+                                (true, Some(loc)) => {
+                                    let pe = PersistedQueueEntry {
+                                        msg_id,
+                                        log_offset: loc.offset,
+                                        log_bytes: loc.total_bytes,
+                                        exchange: item.req.exchange.clone(),
+                                        routing_key: item.req.routing_key.clone(),
+                                        priority,
+                                        redelivered: false,
+                                        delivery_count: 0,
+                                        enqueue_ts_ms: now_ms,
+                                        expire_at_ms,
+                                        body_len: item.req.body.len(),
+                                    };
+                                    kv_ops.push(put_qmsg_op(&vhost, qname, &pe)?);
+                                    let cached = if item.req.body.len() <= MAX_HOT_CACHED_DISK_BODY
+                                        && q.store.len() < MAX_HOT_CACHED_QUEUE_DEPTH
+                                    {
+                                        Some(Arc::clone(&in_mem_payload))
+                                    } else {
+                                        None
+                                    };
+                                    (
+                                        true,
+                                        MessageStorage::Disk {
+                                            log_offset: loc.offset,
+                                            log_bytes: loc.total_bytes,
+                                            body_len: item.req.body.len(),
+                                            cached,
+                                        },
+                                    )
+                                }
+                                _ => (false, MessageStorage::Memory(Arc::clone(&in_mem_payload))),
+                            };
+
+                            q.store.push_back(
+                                QueueItem {
+                                    msg_id,
+                                    exchange: item.req.exchange.clone(),
+                                    routing_key: item.req.routing_key.clone(),
+                                    priority,
+                                    redelivered: false,
+                                    delivery_count: 0,
+                                    origin_connection_id: Some(conn_id),
+                                    enqueue_ts_ms: now_ms,
+                                    expire_at_ms,
+                                    persisted_in_kv,
+                                    storage,
+                                },
+                                limits.max_priority,
+                            );
+                            q.messages_published += 1;
+                            q.touch();
+                            touched_queues.insert(qname.clone());
+                        }
+
+                        if confirm_mode && let Some(start_seq) = first_confirm_seq {
+                            let seq = start_seq + idx as u64;
+                            let ev = if rejected_any {
+                                ChannelEvent::ConfirmNack {
+                                    delivery_tag: seq,
+                                    multiple: false,
+                                }
+                            } else {
+                                ChannelEvent::ConfirmAck {
+                                    delivery_tag: seq,
+                                    multiple: false,
+                                }
+                            };
+                            events.push((event_tx.clone(), (channel_id, channel_gen, ev)));
+                        }
+                    }
+
+                    let mut receipt = if !kv_ops.is_empty() {
+                        Some(self.kv.enqueue_batch(kv_ops)?)
+                    } else {
+                        None
+                    };
+                    for qname in &touched_queues {
+                        if let Some(r) = self.dispatch_queue_locked_at(
+                            &mut state,
+                            &vhost,
+                            qname,
+                            now_ms,
+                            &mut events,
+                        ) {
+                            receipt = Some(r);
+                        }
+                    }
+                    receipt
+                };
+
+                if let Some(receipt) = kv_receipt {
+                    receipt.wait().await?;
+                }
+                drop(disk_guard);
+                flush_events(events);
+            }
+
+            if let Some(req) = fallback_item {
+                self.basic_publish(conn_id, channel_id, req).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Channel publish entry point returning the detailed `PublishOutcome` (including overflow rejection).
     pub async fn basic_publish_detailed(
         &self,
@@ -5934,6 +6516,7 @@ impl RabbitMqBroker {
         let mut dl_guard: Option<InFlightDiskGuard<'_>> = None;
         let mut replicated_enqueues: Vec<(String, Option<u64>, Option<u64>)> = Vec::new();
         let mut pending_repl_cmds: Vec<RmqCommand> = Vec::new();
+        let mut kv_receipt: Option<KvCommitReceipt> = None;
 
         let outcome = match resolution {
             RouteResolution::Delayed {
@@ -5957,13 +6540,19 @@ impl RabbitMqBroker {
                             body_len: req.body.len(),
                         };
                         let op = put_meta_op(key_delayed(deliver_at_ms, id), &pe)?;
-                        self.kv.write_batch(&[op])?;
+                        self.kv.write_batch_async(vec![op]).await?;
+                        let cached = if req.body.len() <= MAX_HOT_CACHED_DISK_BODY {
+                            Some(Arc::clone(&in_mem_payload))
+                        } else {
+                            None
+                        };
                         (
                             true,
                             MessageStorage::Disk {
                                 log_offset: loc.offset,
                                 log_bytes: loc.total_bytes,
                                 body_len: req.body.len(),
+                                cached,
                             },
                         )
                     } else {
@@ -6160,12 +6749,20 @@ impl RabbitMqBroker {
                                         body_len: req.body.len(),
                                     };
                                     kv_ops.push(put_qmsg_op(vhost, qname, &pe)?);
+                                    let cached = if req.body.len() <= MAX_HOT_CACHED_DISK_BODY
+                                        && q.store.len() < MAX_HOT_CACHED_QUEUE_DEPTH
+                                    {
+                                        Some(Arc::clone(&in_mem_payload))
+                                    } else {
+                                        None
+                                    };
                                     (
                                         true,
                                         MessageStorage::Disk {
                                             log_offset: loc.offset,
                                             log_bytes: loc.total_bytes,
                                             body_len: req.body.len(),
+                                            cached,
                                         },
                                     )
                                 }
@@ -6243,7 +6840,7 @@ impl RabbitMqBroker {
                         }
 
                         if !kv_ops.is_empty() {
-                            self.kv.write_batch(&kv_ops)?;
+                            kv_receipt = Some(self.kv.enqueue_batch(kv_ops)?);
                         }
 
                         let dispatch_now = if zero_ttl_queues.is_empty() {
@@ -6253,14 +6850,16 @@ impl RabbitMqBroker {
                             now_ms.saturating_sub(1)
                         };
                         for qname in &target_queues {
-                            if !stream_set.contains(qname.as_str()) {
-                                self.dispatch_queue_locked_at(
+                            if !stream_set.contains(qname.as_str())
+                                && let Some(r) = self.dispatch_queue_locked_at(
                                     &mut state,
                                     vhost,
                                     qname,
                                     dispatch_now,
                                     &mut events,
-                                );
+                                )
+                            {
+                                kv_receipt = Some(r);
                             }
                         }
                         // Expire any `x-message-ttl = 0` messages that could not be delivered immediately.
@@ -6307,7 +6906,7 @@ impl RabbitMqBroker {
                                 }
                             }
                             if !z_kv_ops.is_empty() {
-                                self.kv.write_batch(&z_kv_ops)?;
+                                kv_receipt = Some(self.kv.enqueue_batch(z_kv_ops)?);
                             }
                         }
                         if !dead_letters.is_empty() {
@@ -6327,6 +6926,9 @@ impl RabbitMqBroker {
             }
         };
 
+        if let Some(receipt) = kv_receipt {
+            receipt.wait().await?;
+        }
         drop(quorum_res_guard);
         drop(disk_guard);
         flush_events(events);
@@ -6421,7 +7023,7 @@ impl RabbitMqBroker {
         };
 
         let mut events = Vec::new();
-        {
+        let kv_receipt: Option<KvCommitReceipt> = {
             let mut state = self.state.lock();
             let Some(limits) = state.effective_queue_limits(vhost, queue) else {
                 return Ok(());
@@ -6448,8 +7050,10 @@ impl RabbitMqBroker {
                 };
                 effective_ttl.map(|t| now_ms.saturating_add(t))
             });
+            let mut receipt: Option<KvCommitReceipt> = None;
             let (persisted, storage) = match disk_loc {
                 Some(loc) => {
+                    let body_len = body.len();
                     let pe = PersistedQueueEntry {
                         msg_id,
                         log_offset: loc.offset,
@@ -6461,16 +7065,24 @@ impl RabbitMqBroker {
                         delivery_count: 0,
                         enqueue_ts_ms: now_ms,
                         expire_at_ms,
-                        body_len: body.len(),
+                        body_len,
                     };
                     let op = put_qmsg_op(vhost, queue, &pe)?;
-                    self.kv.write_batch(&[op])?;
+                    receipt = Some(self.kv.enqueue_batch(vec![op])?);
+                    let cached = if body_len <= MAX_HOT_CACHED_DISK_BODY
+                        && q.store.len() < MAX_HOT_CACHED_QUEUE_DEPTH
+                    {
+                        Some(Arc::new(InMemoryPayload { properties, body }))
+                    } else {
+                        None
+                    };
                     (
                         true,
                         MessageStorage::Disk {
                             log_offset: loc.offset,
                             log_bytes: loc.total_bytes,
-                            body_len: body.len(),
+                            body_len,
+                            cached,
                         },
                     )
                 }
@@ -6496,14 +7108,20 @@ impl RabbitMqBroker {
                 limits.max_priority,
             );
             q.messages_published += 1;
-            self.dispatch_queue_locked_inner(
+            if let Some(r) = self.dispatch_queue_locked_inner(
                 &mut state,
                 vhost,
                 queue,
                 now_ms,
                 false,
                 &mut events,
-            );
+            ) {
+                receipt = Some(r);
+            }
+            receipt
+        };
+        if let Some(receipt) = kv_receipt {
+            receipt.wait().await?;
         }
         drop(disk_guard);
         flush_events(events);
@@ -6684,9 +7302,11 @@ impl RabbitMqBroker {
                 None
             };
 
-            if !kv_ops.is_empty() {
-                self.kv.write_batch(&kv_ops)?;
-            }
+            let kv_receipt = if !kv_ops.is_empty() {
+                Some(self.kv.enqueue_batch(kv_ops)?)
+            } else {
+                None
+            };
             for msg_id in repl_acks {
                 state.pending_replicated_cmds.push(RmqCommand::Ack {
                     vhost: vhost.clone(),
@@ -6698,10 +7318,13 @@ impl RabbitMqBroker {
                 self.in_flight_dead_letters.fetch_add(1, Ordering::AcqRel);
                 dl_guard = Some(InFlightDiskGuard(&self.in_flight_dead_letters));
             }
-            (out, std::mem::take(&mut state.pending_replicated_cmds))
+            (out, kv_receipt, std::mem::take(&mut state.pending_replicated_cmds))
         };
 
-        let (res, repl_cmds) = res;
+        let (res, kv_receipt, repl_cmds) = res;
+        if let Some(receipt) = kv_receipt {
+            receipt.wait().await?;
+        }
         self.flush_replicated_cmds(repl_cmds);
         if !dead_letters.is_empty() {
             self.process_dead_letters(dead_letters).await;
@@ -6992,6 +7615,7 @@ impl RabbitMqBroker {
                                 log_offset,
                                 log_bytes,
                                 body_len,
+                                ..
                             } = item.storage
                         {
                             let pe = PersistedQueueEntry {
@@ -7057,9 +7681,11 @@ impl RabbitMqBroker {
                 }
             }
 
-            if !kv_ops.is_empty() {
-                self.kv.write_batch(&kv_ops)?;
-            }
+            let kv_receipt = if !kv_ops.is_empty() {
+                Some(self.kv.enqueue_batch(kv_ops)?)
+            } else {
+                None
+            };
             for msg_id in repl_acks {
                 state.pending_replicated_cmds.push(RmqCommand::Ack {
                     vhost: vhost.to_owned(),
@@ -7074,10 +7700,13 @@ impl RabbitMqBroker {
             } else {
                 None
             };
-            (guard, repl_cmds)
+            (guard, kv_receipt, repl_cmds)
         };
 
-        let (dl_guard, repl_cmds) = dl_guard;
+        let (dl_guard, kv_receipt, repl_cmds) = dl_guard;
+        if let Some(receipt) = kv_receipt {
+            receipt.wait().await?;
+        }
         self.flush_replicated_cmds(repl_cmds);
         if !dead_letters.is_empty() {
             self.process_dead_letters(dead_letters).await;
@@ -7115,6 +7744,100 @@ impl RabbitMqBroker {
             }
         }
         self.apply_ack(conn_id, channel_id, delivery_tag, multiple)
+    }
+
+    /// Pipelined batch `Basic.Ack` handler that processes consecutive acks on the same channel
+    /// under one lock acquisition and enqueues KV deletes non-blockingly onto the WAL writer.
+    pub fn basic_ack_batch(
+        &self,
+        conn_id: u64,
+        channel_id: u16,
+        acks: &[(u64, bool)],
+    ) -> RmqResult<()> {
+        if acks.is_empty() {
+            return Ok(());
+        }
+        if acks.len() == 1 {
+            let (dtag, mult) = acks[0];
+            return self.basic_ack(conn_id, channel_id, dtag, mult);
+        }
+        let mut events = Vec::new();
+        let repl_cmds = {
+            let mut state = self.state.lock();
+            let is_tx = {
+                let Some(ch) = state.channels.get(&(conn_id, channel_id)) else {
+                    return Err(AmqpError::channel_error(60, 80, "channel not open"));
+                };
+                ch.tx_mode
+            };
+            if is_tx {
+                drop(state);
+                for &(dtag, mult) in acks {
+                    self.basic_ack(conn_id, channel_id, dtag, mult)?;
+                }
+                return Ok(());
+            }
+
+            let mut all_acked = Vec::new();
+            let (vhost, subscribed_queues) = {
+                let ch = state
+                    .channels
+                    .get_mut(&(conn_id, channel_id))
+                    .expect("channel open");
+                for &(delivery_tag, multiple) in acks {
+                    validate_delivery_tag(ch, delivery_tag, multiple, 60, 80)?;
+                    all_acked.extend(take_unacked_entries(ch, delivery_tag, multiple));
+                }
+                let subs: Vec<String> = ch.consumers.values().cloned().collect();
+                (ch.vhost.clone(), subs)
+            };
+
+            let track_repl = self.has_replication_hook();
+            let mut kv_ops = Vec::new();
+            let mut affected_queues: HashSet<String> = subscribed_queues.into_iter().collect();
+
+            for entry in all_acked {
+                affected_queues.insert(entry.queue_name.clone());
+                let mut replicated_ack: Option<(String, u64)> = None;
+                if let Some(q) = state
+                    .queues
+                    .get_mut(&(vhost.clone(), entry.queue_name.clone()))
+                {
+                    if q.instance_id != entry.queue_instance_id {
+                        continue;
+                    }
+                    q.unacked_count = q.unacked_count.saturating_sub(1);
+                    q.messages_acked += 1;
+                    if q.meta.queue_type != QueueType::Stream {
+                        if entry.item.persisted_in_kv {
+                            kv_ops.push(del_qmsg_op(&vhost, &entry.queue_name, entry.item.msg_id));
+                        }
+                        if track_repl {
+                            replicated_ack = Some((entry.queue_name.clone(), entry.item.msg_id));
+                        }
+                    }
+                }
+                if let Some((qname, msg_id)) = replicated_ack {
+                    state.pending_replicated_cmds.push(RmqCommand::Ack {
+                        vhost: vhost.clone(),
+                        queue: qname,
+                        message_id: msg_id,
+                    });
+                }
+            }
+
+            if !kv_ops.is_empty() {
+                let _ = self.kv.enqueue_batch(kv_ops)?;
+            }
+
+            for qname in affected_queues {
+                self.dispatch_queue_locked(&mut state, &vhost, &qname, &mut events);
+            }
+            std::mem::take(&mut state.pending_replicated_cmds)
+        };
+        flush_events(events);
+        self.flush_replicated_cmds(repl_cmds);
+        Ok(())
     }
 
     fn apply_ack(
@@ -7173,7 +7896,10 @@ impl RabbitMqBroker {
             }
 
             if !kv_ops.is_empty() {
-                self.kv.write_batch(&kv_ops)?;
+                // `Basic.Ack` is one-way in AMQP 0-9-1; enqueueing applies the delete to the
+                // linearizable overlay immediately and lets the WAL Group Commit writer batch it
+                // with concurrent publishes/acks without stalling `self.state.lock()`.
+                let _ = self.kv.enqueue_batch(kv_ops)?;
             }
 
             for qname in affected_queues {
@@ -7263,7 +7989,7 @@ impl RabbitMqBroker {
         let mut events = Vec::new();
         let mut dead_letters = Vec::new();
 
-        let (dl_guard, repl_cmds) = {
+        let (dl_guard, kv_receipt, repl_cmds) = {
             let mut state = self.state.lock();
             let (vhost, removed, subscribed_queues) = {
                 let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) else {
@@ -7331,6 +8057,7 @@ impl RabbitMqBroker {
                                     log_offset,
                                     log_bytes,
                                     body_len,
+                                    ..
                                 } = item.storage
                             {
                                 let pe = PersistedQueueEntry {
@@ -7407,9 +8134,11 @@ impl RabbitMqBroker {
                 }
             }
 
-            if !kv_ops.is_empty() {
-                self.kv.write_batch(&kv_ops)?;
-            }
+            let kv_receipt = if !kv_ops.is_empty() {
+                Some(self.kv.enqueue_batch(kv_ops)?)
+            } else {
+                None
+            };
 
             for qname in affected_queues {
                 self.dispatch_queue_locked(&mut state, &vhost, &qname, &mut events);
@@ -7421,9 +8150,12 @@ impl RabbitMqBroker {
             } else {
                 None
             };
-            (guard, repl_cmds)
+            (guard, kv_receipt, repl_cmds)
         };
 
+        if let Some(receipt) = kv_receipt {
+            receipt.wait().await?;
+        }
         flush_events(events);
         self.flush_replicated_cmds(repl_cmds);
         if !dead_letters.is_empty() {
@@ -7507,6 +8239,7 @@ impl RabbitMqBroker {
                                 log_offset,
                                 log_bytes,
                                 body_len,
+                                ..
                             } = item.storage
                         {
                             let pe = PersistedQueueEntry {
@@ -7561,7 +8294,7 @@ impl RabbitMqBroker {
         queue_name: &str,
         events: &mut Vec<OutboundEvent>,
     ) {
-        self.dispatch_queue_locked_inner(state, vhost, queue_name, now_millis(), true, events);
+        let _ = self.dispatch_queue_locked_inner(state, vhost, queue_name, now_millis(), true, events);
     }
 
     fn dispatch_queue_locked_at(
@@ -7571,8 +8304,8 @@ impl RabbitMqBroker {
         queue_name: &str,
         now_ms: u64,
         events: &mut Vec<OutboundEvent>,
-    ) {
-        self.dispatch_queue_locked_inner(state, vhost, queue_name, now_ms, true, events);
+    ) -> Option<KvCommitReceipt> {
+        self.dispatch_queue_locked_inner(state, vhost, queue_name, now_ms, true, events)
     }
 
     fn dispatch_queue_locked_inner(
@@ -7583,7 +8316,7 @@ impl RabbitMqBroker {
         now_ms: u64,
         replicate: bool,
         events: &mut Vec<OutboundEvent>,
-    ) {
+    ) -> Option<KvCommitReceipt> {
         let is_stream = state
             .queues
             .get(&(vhost.to_owned(), queue_name.to_owned()))
@@ -7597,13 +8330,11 @@ impl RabbitMqBroker {
             {
                 self.dispatch_stream_queue_locked(state, vhost, queue_name, &slog, events);
             }
-            return;
+            return None;
         }
 
         // Compute effective queue limits ONCE outside the delivery loop (hot-path optimization).
-        let Some(limits) = state.effective_queue_limits(vhost, queue_name) else {
-            return;
-        };
+        let limits = state.effective_queue_limits(vhost, queue_name)?;
         let track_repl = replicate && self.has_replication_hook();
         let mut kv_deletes = Vec::new();
         let mut repl_acks = Vec::new();
@@ -7899,11 +8630,17 @@ impl RabbitMqBroker {
             }
         }
 
-        if !kv_deletes.is_empty()
-            && let Err(e) = self.kv.write_batch(&kv_deletes)
-        {
-            warn!(error = %e, "failed to delete auto-acked message entries from KV");
-        }
+        let receipt = if !kv_deletes.is_empty() {
+            match self.kv.enqueue_batch(kv_deletes) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    warn!(error = %e, "failed to delete auto-acked message entries from KV");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         for msg_id in repl_acks {
             state.pending_replicated_cmds.push(RmqCommand::Ack {
                 vhost: vhost.to_owned(),
@@ -7911,6 +8648,7 @@ impl RabbitMqBroker {
                 message_id: msg_id,
             });
         }
+        receipt
     }
 
     /// Non-destructive independent-cursor delivery for AMQP 0-9-1 consumers attached to a `Stream` queue.
@@ -8594,6 +9332,9 @@ impl RabbitMqBroker {
 
     fn load_storage_payload(&self, storage: &MessageStorage) -> RmqResult<(BasicProperties, Bytes)> {
         match storage {
+            MessageStorage::Disk {
+                cached: Some(mem), ..
+            } => Ok((mem.properties.clone(), mem.body.clone())),
             MessageStorage::Disk { log_offset, .. } => {
                 let (props, body) = load_log_payload(&self.log, *log_offset)?;
                 Ok((props, body))

@@ -18,13 +18,14 @@ pub struct InMemoryPayload {
     pub body: Bytes,
 }
 
-/// Either an on-disk `SegmentLog` reference (no payload pinned in RAM) or an in-memory payload.
+/// Either an on-disk `SegmentLog` reference (with optional hot payload cache) or an in-memory payload.
 #[derive(Debug, Clone)]
 pub enum MessageStorage {
     Disk {
         log_offset: u64,
         log_bytes: u32,
         body_len: usize,
+        cached: Option<Arc<InMemoryPayload>>,
     },
     Memory(Arc<InMemoryPayload>),
 }

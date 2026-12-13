@@ -22,8 +22,8 @@ pub const HASH_INDEX_ENTRY_SIZE: usize = 20;
 
 /// Default slot count per segment (fast initialization; scales linearly across rolled segments).
 pub const DEFAULT_HASH_SLOT_NUM: u32 = 65_536;
-/// Default index capacity per segment (index numbers `1..max_index_num`).
-pub const DEFAULT_MAX_INDEX_NUM: u32 = 262_144;
+/// Default index capacity per segment (index numbers `1..max_index_num`, ~20 MiB per segment).
+pub const DEFAULT_MAX_INDEX_NUM: u32 = 1_048_576;
 /// Default maximum retained `.hidx` segments before oldest sealed files are evicted (`0` = unlimited).
 pub const DEFAULT_MAX_FILES: usize = 64;
 
@@ -147,6 +147,7 @@ struct HashIndexSegment {
 
 struct HashIndexState {
     segments: Vec<HashIndexSegment>,
+    active_slots: Vec<i32>,
     last_file_ts: u64,
     next_seq: u64,
 }
@@ -174,6 +175,7 @@ impl HashIndexLog {
         fs::create_dir_all(&dir)?;
 
         let discovered = discover_hash_index_files(&dir)?;
+        let is_brand_new = discovered.is_empty();
         let mut segments = Vec::with_capacity(discovered.len().max(1));
         let mut last_file_ts: u64 = 0;
         let mut max_seq: u64 = 0;
@@ -220,6 +222,18 @@ impl HashIndexLog {
             RustMqError::StorageCorrupt("hash index segment sequence overflow".into())
         })?;
 
+        let active_slots = if is_brand_new {
+            vec![0i32; config.hash_slot_num as usize]
+        } else {
+            load_slot_table(
+                &segments
+                    .last()
+                    .expect("active hash index segment must exist")
+                    .file,
+                config.hash_slot_num,
+            )?
+        };
+
         Ok(Self {
             dir,
             config,
@@ -227,6 +241,7 @@ impl HashIndexLog {
             entry_table_offset,
             state: RwLock::new(HashIndexState {
                 segments,
+                active_slots,
                 last_file_ts,
                 next_seq,
             }),
@@ -258,14 +273,12 @@ impl HashIndexLog {
             self.roll_segment_locked(&mut state)?;
         }
 
+        let mut prev_slot_index = state.active_slots[slot_pos as usize];
         let active = state
             .segments
             .last_mut()
             .expect("active hash index segment must exist");
 
-        let mut raw_slot = [0u8; HASH_SLOT_SIZE];
-        read_exact_at(&active.file, abs_slot_pos, &mut raw_slot)?;
-        let mut prev_slot_index = i32::from_be_bytes(raw_slot);
         // Guard against any stale slot head left by an interrupted write prior to header commit.
         if prev_slot_index < 0 || prev_slot_index >= active.header.index_count {
             prev_slot_index = 0;
@@ -324,6 +337,152 @@ impl HashIndexLog {
         write_all_at(&active.file, 0, &new_header.to_bytes())?;
         write_all_at(&active.file, abs_slot_pos, &entry_idx.to_be_bytes())?;
         active.header = new_header;
+        state.active_slots[slot_pos as usize] = entry_idx;
+        Ok(())
+    }
+
+    /// Indexes a batch of `(key, phy_offset, store_timestamp_ms)` tuples using the in-memory
+    /// active slot table and coalesced sequential writes (1 entry write + 1 header write +
+    /// coalesced slot update per active segment chunk), preserving exact `.hidx` disk format.
+    pub fn put_keys_batch(&self, items: &[(String, u64, i64)]) -> Result<()> {
+        let refs: Vec<(&str, u64, i64)> = items
+            .iter()
+            .map(|(k, phy, ts)| (k.as_str(), *phy, *ts))
+            .collect();
+        self.put_keys_batch_slices(&refs)
+    }
+
+    /// Zero-clone slice variant of [`Self::put_keys_batch`].
+    pub fn put_keys_batch_slices(&self, items: &[(&str, u64, i64)]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut hashed: Vec<(i32, u64, i64)> = Vec::with_capacity(items.len());
+        for &(key, phy_offset, store_ts) in items {
+            hashed.push((index_key_hash(key), phy_offset, store_ts));
+        }
+        self.put_hashes_batch(&hashed)
+    }
+
+    /// Indexes pre-hashed `(key_hash, phy_offset, store_timestamp_ms)` tuples directly without
+    /// requiring callers to allocate composite key strings.
+    pub fn put_hashes_batch(&self, items: &[(i32, u64, i64)]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut prepared: Vec<(i32, u32, i64, i64)> = Vec::with_capacity(items.len());
+        for &(kh, phy_offset, store_ts) in items {
+            let phy_i64 = i64::try_from(phy_offset).map_err(|_| {
+                RustMqError::Config(format!(
+                    "physical offset {phy_offset} exceeds i64::MAX for RocketMQ HashIndex"
+                ))
+            })?;
+            let sp = (kh as u32) % self.config.hash_slot_num;
+            prepared.push((kh, sp, phy_i64, store_ts));
+        }
+
+        let mut state = self.state.write();
+        let mut cursor = 0usize;
+        let mut entry_buf: Vec<u8> = Vec::with_capacity(prepared.len().min(2048) * HASH_INDEX_ENTRY_SIZE);
+        let mut dirty_slots: Vec<(u32, i32)> = Vec::with_capacity(prepared.len().min(2048));
+        let mut slot_table_buf: Vec<u8> = Vec::new();
+
+        while cursor < prepared.len() {
+            let cur_count = state
+                .segments
+                .last()
+                .expect("active hash index segment must exist")
+                .header
+                .index_count;
+            if cur_count >= self.config.max_index_num as i32 {
+                self.roll_segment_locked(&mut state)?;
+            }
+
+            let cur_header = state
+                .segments
+                .last()
+                .expect("active hash index segment must exist")
+                .header;
+            let remaining = (self.config.max_index_num as i32 - cur_header.index_count) as usize;
+            let take = remaining.min(prepared.len() - cursor);
+            let first_entry_idx = cur_header.index_count;
+
+            let mut header = cur_header;
+            entry_buf.clear();
+            dirty_slots.clear();
+
+            for &(key_hash, slot_pos, phy_offset_i64, store_timestamp_ms) in
+                &prepared[cursor..cursor + take]
+            {
+                let mut prev_slot_index = state.active_slots[slot_pos as usize];
+                if prev_slot_index < 0 || prev_slot_index >= header.index_count {
+                    prev_slot_index = 0;
+                }
+
+                let entry_idx = header.index_count;
+                let is_first = entry_idx == 1;
+                if is_first {
+                    header.begin_timestamp = store_timestamp_ms;
+                    header.end_timestamp = store_timestamp_ms;
+                    header.begin_phy_offset = phy_offset_i64;
+                    header.end_phy_offset = phy_offset_i64;
+                } else {
+                    header.end_timestamp = header.end_timestamp.max(store_timestamp_ms);
+                    header.end_phy_offset = header.end_phy_offset.max(phy_offset_i64);
+                }
+                if prev_slot_index == 0 {
+                    header.hash_slot_count =
+                        (header.hash_slot_count + 1).min(self.config.hash_slot_num as i32);
+                }
+
+                let diff_secs = store_timestamp_ms.saturating_sub(header.begin_timestamp) / 1000;
+                let time_diff = diff_secs.clamp(0, i64::from(i32::MAX)) as i32;
+                let entry = HashIndexEntry {
+                    key_hash,
+                    phy_offset: phy_offset_i64,
+                    time_diff,
+                    prev_slot_index,
+                };
+                entry_buf.extend_from_slice(&entry.to_bytes());
+                header.index_count = entry_idx + 1;
+                state.active_slots[slot_pos as usize] = entry_idx;
+                dirty_slots.push((slot_pos, entry_idx));
+            }
+
+            let active_file = Arc::clone(
+                &state
+                    .segments
+                    .last()
+                    .expect("active hash index segment must exist")
+                    .file,
+            );
+            // Crash-safe write order: contiguous entries -> header -> slot table.
+            let first_entry_pos = self.entry_byte_offset(first_entry_idx as u32);
+            write_all_at(&active_file, first_entry_pos, &entry_buf)?;
+            write_all_at(&active_file, 0, &header.to_bytes())?;
+
+            if dirty_slots.len() >= 128 && self.config.hash_slot_num <= 262_144 {
+                let table_len = (self.config.hash_slot_num as usize) * HASH_SLOT_SIZE;
+                slot_table_buf.clear();
+                slot_table_buf.reserve(table_len);
+                for &slot_val in &state.active_slots {
+                    slot_table_buf.extend_from_slice(&slot_val.to_be_bytes());
+                }
+                write_all_at(&active_file, HASH_INDEX_HEADER_SIZE as u64, &slot_table_buf)?;
+            } else {
+                for &(slot_pos, entry_idx) in &dirty_slots {
+                    let abs_slot_pos = self.slot_byte_offset(slot_pos);
+                    write_all_at(&active_file, abs_slot_pos, &entry_idx.to_be_bytes())?;
+                }
+            }
+
+            state
+                .segments
+                .last_mut()
+                .expect("active hash index segment must exist")
+                .header = header;
+            cursor += take;
+        }
         Ok(())
     }
 
@@ -488,6 +647,7 @@ impl HashIndexLog {
             RustMqError::StorageCorrupt("hash index segment sequence overflow".into())
         })?;
         state.segments.push(next_seg);
+        state.active_slots.fill(0);
 
         // Enforce max_files cap by evicting oldest sealed segments while keeping active intact.
         let mut evicted_paths = Vec::new();
@@ -518,6 +678,17 @@ impl HashIndexLog {
         );
         Ok(())
     }
+}
+
+fn load_slot_table(file: &File, hash_slot_num: u32) -> Result<Vec<i32>> {
+    let slot_count = hash_slot_num as usize;
+    let mut raw = vec![0u8; slot_count * HASH_SLOT_SIZE];
+    read_exact_at(file, HASH_INDEX_HEADER_SIZE as u64, &mut raw)?;
+    let mut slots = Vec::with_capacity(slot_count);
+    for &chunk in raw.as_chunks::<HASH_SLOT_SIZE>().0 {
+        slots.push(i32::from_be_bytes(chunk));
+    }
+    Ok(slots)
 }
 
 fn validate_and_compute_layout(config: HashIndexConfig) -> Result<(u64, u64)> {
@@ -988,5 +1159,44 @@ mod tests {
             HashIndexLog::open(dir.path(), small_config(16, 8, 4)),
             Err(RustMqError::StorageCorrupt(_))
         ));
+    }
+
+    #[test]
+    fn put_keys_batch_handles_large_slot_flush_rollover_and_restart_recovery() {
+        let dir = tempdir().unwrap();
+        let cfg = small_config(256, 200, 16);
+        let base_ts = 1_700_000_000_000i64;
+        {
+            let idx = HashIndexLog::open(dir.path(), cfg).unwrap();
+            // Small batch (< 128 dirty slots) exercises per-slot writes.
+            let small: Vec<(String, u64, i64)> = (0..10u64)
+                .map(|i| (format!("small-{i}"), 100 + i, base_ts + (i as i64) * 1000))
+                .collect();
+            idx.put_keys_batch(&small).unwrap();
+
+            // Large batch (> 128 dirty slots and > max_index_num=200) exercises coalesced full
+            // slot-table flush + automatic segment rollover.
+            let large: Vec<(String, u64, i64)> = (0..260u64)
+                .map(|i| (format!("batch-k-{i}"), 10_000 + i, base_ts + ((i + 20) as i64) * 1000))
+                .collect();
+            idx.put_keys_batch(&large).unwrap();
+            assert!(idx.file_count() >= 2);
+            idx.sync().unwrap();
+        }
+
+        // Reopen from disk and verify every key is recoverable across rolled segments.
+        let reopened = HashIndexLog::open(dir.path(), cfg).unwrap();
+        assert_eq!(
+            reopened.query_key("small-5", 4, 0, i64::MAX).unwrap(),
+            vec![105]
+        );
+        assert_eq!(
+            reopened.query_key("batch-k-0", 4, 0, i64::MAX).unwrap(),
+            vec![10_000]
+        );
+        assert_eq!(
+            reopened.query_key("batch-k-259", 4, 0, i64::MAX).unwrap(),
+            vec![10_259]
+        );
     }
 }

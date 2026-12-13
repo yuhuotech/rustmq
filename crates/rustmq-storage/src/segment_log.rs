@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -9,17 +10,83 @@ use std::time::{Duration, Instant, SystemTime};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rustmq_common::{Result, RustMqError, crc32_parts};
 use rustmq_config::FlushPolicy;
 use serde::Serialize;
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tracing::{debug, info, warn};
 
 const RECORD_MAGIC: u16 = 0x524D; // "RM"
 const RECORD_HEADER_SIZE: usize = 12; // magic(2) + flags(2) + len(4) + crc32(4)
 const SEGMENT_EXT: &str = "seg";
 const IO_CHANNEL_CAPACITY: usize = 16_384;
+const HOT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const HOT_CACHE_MAX_ENTRIES: usize = 65_536;
+const HOT_CACHE_MAX_RECORD_BYTES: usize = 256 * 1024;
+
+/// Sorted ring-buffer tail cache (strictly ascending offsets): O(1) push/evict with zero hashing
+/// and O(log N) binary-search lookup on cache-hot contiguous slices.
+struct HotTailCache {
+    entries: VecDeque<(u64, u16, u32, Bytes)>,
+    total_bytes: usize,
+}
+
+impl HotTailCache {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::with_capacity(2048),
+            total_bytes: 0,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, offset: u64, flags: u16, total_bytes: u32, payload: Bytes) {
+        let sz = payload.len();
+        if sz > HOT_CACHE_MAX_RECORD_BYTES {
+            return;
+        }
+        while let Some(&(back_off, _, _, ref back_payload)) = self.entries.back() {
+            if back_off < offset {
+                break;
+            }
+            let drop_sz = back_payload.len();
+            self.entries.pop_back();
+            self.total_bytes = self.total_bytes.saturating_sub(drop_sz);
+        }
+        while (self.total_bytes + sz > HOT_CACHE_MAX_BYTES
+            || self.entries.len() >= HOT_CACHE_MAX_ENTRIES)
+            && let Some((_, _, _, old_payload)) = self.entries.pop_front()
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(old_payload.len());
+        }
+        self.entries.push_back((offset, flags, total_bytes, payload));
+        self.total_bytes += sz;
+    }
+
+    #[inline]
+    fn get(&self, offset: u64) -> Option<LogRecord> {
+        let idx = self.entries.binary_search_by_key(&offset, |e| e.0).ok()?;
+        let (off, flags, total_bytes, ref payload) = self.entries[idx];
+        Some(LogRecord {
+            offset: off,
+            flags,
+            total_bytes,
+            payload: payload.clone(),
+        })
+    }
+
+    fn evict_before(&mut self, min_offset: u64) {
+        while let Some(&(front_off, _, _, ref front_payload)) = self.entries.front() {
+            if front_off >= min_offset {
+                break;
+            }
+            let drop_sz = front_payload.len();
+            self.entries.pop_front();
+            self.total_bytes = self.total_bytes.saturating_sub(drop_sz);
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SegmentLogConfig {
@@ -75,9 +142,11 @@ struct SegmentCatalog {
     segments: Vec<SegmentEntry>,
 }
 
+type PreparedRecord = (u16, u32, Bytes);
+
 enum WriteCommand {
     Append {
-        payloads: Vec<(u16, Bytes)>,
+        payloads: Vec<PreparedRecord>,
         reply: oneshot::Sender<Result<Vec<LogLocation>>>,
     },
     TruncateBefore {
@@ -96,11 +165,35 @@ enum WriteCommand {
     },
 }
 
+struct DirectPendingBatch {
+    encoded: Vec<u8>,
+    prepared: Vec<PreparedRecord>,
+    reply: oneshot::Sender<Result<Vec<LogLocation>>>,
+}
+
+struct DirectWriter {
+    worker: Arc<Mutex<WriterWorker>>,
+    write_turn: AsyncMutex<()>,
+    pending: Mutex<VecDeque<DirectPendingBatch>>,
+}
+
+enum WriterMode {
+    Threaded {
+        tx: Sender<WriteCommand>,
+        io_thread: Mutex<Option<JoinHandle<()>>>,
+    },
+    /// Fast direct page-cache append path for `FlushPolicy::Async`: uncontended writes commit
+    /// inline with zero wakeup latency, while concurrent writers coalesce into one `write_all`
+    /// syscall via leader-follower batching without spinning. Segment rolls/sync/truncate use
+    /// `spawn_blocking`.
+    Direct(DirectWriter),
+}
+
 /// High-throughput, crash-safe sequential segmented log.
 ///
 /// Writes are serialized on a dedicated OS thread with automatic Group Commit batching
-/// so Tokio worker threads never block on `fsync`. Reads are completely lock-free via
-/// `ArcSwap` + positioned `pread`.
+/// (`Sync`/`GroupCommit`) or a lock-short direct page-cache path (`Async`) so Tokio worker
+/// threads never block on `fsync`. Reads are lock-free via `ArcSwap` + `HotTailCache` + `pread`.
 pub struct SegmentLog {
     dir: PathBuf,
     config: SegmentLogConfig,
@@ -108,9 +201,9 @@ pub struct SegmentLog {
     min_offset: Arc<AtomicU64>,
     committed_offset: Arc<AtomicU64>,
     total_fsyncs: Arc<AtomicU64>,
+    hot_cache: Arc<RwLock<HotTailCache>>,
     closed: Arc<AtomicBool>,
-    tx: Sender<WriteCommand>,
-    io_thread: Mutex<Option<JoinHandle<()>>>,
+    writer: WriterMode,
 }
 
 impl SegmentLog {
@@ -203,15 +296,8 @@ impl SegmentLog {
         let min_offset = Arc::new(AtomicU64::new(min_off));
         let committed_offset = Arc::new(AtomicU64::new(active_end_offset));
         let total_fsyncs = Arc::new(AtomicU64::new(0));
+        let hot_cache = Arc::new(RwLock::new(HotTailCache::new()));
         let closed = Arc::new(AtomicBool::new(false));
-
-        let (tx, rx) = bounded(IO_CHANNEL_CAPACITY);
-        let thread_name = format!(
-            "rustmq-seglog-{}",
-            dir.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("io")
-        );
 
         let worker = WriterWorker {
             dir: dir.clone(),
@@ -220,16 +306,36 @@ impl SegmentLog {
             min_offset: Arc::clone(&min_offset),
             committed_offset: Arc::clone(&committed_offset),
             total_fsyncs: Arc::clone(&total_fsyncs),
+            hot_cache: Arc::clone(&hot_cache),
             active_file: active_writer,
             active_base_offset: active_base,
             active_local_pos,
             write_buf: Vec::with_capacity(64 * 1024),
         };
 
-        let handle = thread::Builder::new()
-            .name(thread_name)
-            .spawn(move || worker.run(rx))
-            .map_err(RustMqError::Io)?;
+        let writer = if config.flush_policy == FlushPolicy::Async {
+            WriterMode::Direct(DirectWriter {
+                worker: Arc::new(Mutex::new(worker)),
+                write_turn: AsyncMutex::new(()),
+                pending: Mutex::new(VecDeque::with_capacity(32)),
+            })
+        } else {
+            let (tx, rx) = bounded(IO_CHANNEL_CAPACITY);
+            let thread_name = format!(
+                "rustmq-seglog-{}",
+                dir.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("io")
+            );
+            let handle = thread::Builder::new()
+                .name(thread_name)
+                .spawn(move || worker.run(rx))
+                .map_err(RustMqError::Io)?;
+            WriterMode::Threaded {
+                tx,
+                io_thread: Mutex::new(Some(handle)),
+            }
+        };
 
         info!(
             dir = %dir.display(),
@@ -246,9 +352,9 @@ impl SegmentLog {
             min_offset,
             committed_offset,
             total_fsyncs,
+            hot_cache,
             closed,
-            tx,
-            io_thread: Mutex::new(Some(handle)),
+            writer,
         })
     }
 
@@ -262,6 +368,11 @@ impl SegmentLog {
 
     pub fn committed_offset(&self) -> u64 {
         self.committed_offset.load(Ordering::Acquire)
+    }
+
+    /// Maximum single-record payload byte length allowed by this log's configured segment size.
+    pub fn max_payload_bytes(&self) -> usize {
+        max_payload_bytes(self.config.segment_size)
     }
 
     /// Returns `(base_offset, end_offset)` for every sealed segment in ascending offset order.
@@ -286,14 +397,14 @@ impl SegmentLog {
         }
     }
 
-    async fn send_cmd(&self, cmd: WriteCommand) -> Result<()> {
-        match self.tx.try_send(cmd) {
+    async fn send_cmd(tx: &Sender<WriteCommand>, cmd: WriteCommand) -> Result<()> {
+        match tx.try_send(cmd) {
             Ok(()) => Ok(()),
             Err(TrySendError::Disconnected(_)) => Err(RustMqError::Shutdown(
                 "segment log writer thread stopped".into(),
             )),
             Err(TrySendError::Full(cmd)) => {
-                let tx = self.tx.clone();
+                let tx = tx.clone();
                 tokio::task::spawn_blocking(move || tx.send(cmd))
                     .await
                     .map_err(|_| {
@@ -330,6 +441,7 @@ impl SegmentLog {
         }
 
         let max_payload = max_payload_bytes(self.config.segment_size);
+        let mut total_encoded_bytes = 0usize;
         for (_, payload) in &payloads {
             if payload.len() > max_payload {
                 return Err(RustMqError::RecordTooLarge {
@@ -337,18 +449,79 @@ impl SegmentLog {
                     max_size: max_payload,
                 });
             }
+            total_encoded_bytes += RECORD_HEADER_SIZE + payload.len();
         }
 
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.send_cmd(WriteCommand::Append {
-            payloads,
-            reply: reply_tx,
-        })
-        .await?;
+        match &self.writer {
+            WriterMode::Direct(dw) => {
+                // Pre-compute CRC32C and assemble one contiguous wire buffer outside any lock
+                // so concurrent Tokio workers parallelize encoding across all cores.
+                let mut encoded = Vec::with_capacity(total_encoded_bytes);
+                let mut prepared = Vec::with_capacity(payloads.len());
+                for (flags, payload) in payloads {
+                    let crc = compute_record_crc(flags, &payload);
+                    encode_record_with_crc(&mut encoded, flags, crc, &payload);
+                    prepared.push((flags, crc, payload));
+                }
 
-        reply_rx
-            .await
-            .map_err(|_| RustMqError::Shutdown("segment log writer dropped reply".into()))?
+                // Uncontended fast path: grab `write_turn` immediately with zero oneshot or select,
+                // commit inline, and release `write_turn` immediately so any concurrent waiter
+                // wakes on its own turn without starving this caller's response latency.
+                if let Ok(turn) = dw.write_turn.try_lock() {
+                    let res = self.commit_direct_inline(dw, encoded, prepared).await;
+                    drop(turn);
+                    return res;
+                }
+
+                // Contended path: enqueue into leader-follower queue to coalesce with concurrent
+                // writers into a single `write_all` syscall without spinning on the worker mutex.
+                let (reply_tx, mut reply_rx) = oneshot::channel();
+                dw.pending.lock().push_back(DirectPendingBatch {
+                    encoded,
+                    prepared,
+                    reply: reply_tx,
+                });
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut reply_rx => {
+                            return res.map_err(|_| RustMqError::Shutdown("segment log direct writer dropped reply".into()))?;
+                        }
+                        _turn = dw.write_turn.lock() => {
+                            self.drain_direct_one_wave_locked(dw).await;
+                            drop(_turn);
+                            if let Ok(res) = reply_rx.try_recv() {
+                                return res;
+                            }
+                        }
+                    }
+                }
+            }
+            WriterMode::Threaded { tx, .. } => {
+                // Pre-compute CRC32C outside the single writer IO thread across all Tokio worker cores.
+                let prepared: Vec<PreparedRecord> = payloads
+                    .into_iter()
+                    .map(|(flags, payload)| {
+                        let crc = compute_record_crc(flags, &payload);
+                        (flags, crc, payload)
+                    })
+                    .collect();
+                let (reply_tx, reply_rx) = oneshot::channel();
+                Self::send_cmd(
+                    tx,
+                    WriteCommand::Append {
+                        payloads: prepared,
+                        reply: reply_tx,
+                    },
+                )
+                .await?;
+
+                reply_rx
+                    .await
+                    .map_err(|_| RustMqError::Shutdown("segment log writer dropped reply".into()))?
+            }
+        }
     }
 
     /// Forces an immediate fsync of all currently written data.
@@ -356,12 +529,196 @@ impl SegmentLog {
         if self.closed.load(Ordering::Acquire) {
             return Err(RustMqError::Shutdown("segment log is closed".into()));
         }
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.send_cmd(WriteCommand::Sync { reply: reply_tx })
-            .await?;
-        reply_rx
-            .await
-            .map_err(|_| RustMqError::Shutdown("segment log writer dropped reply".into()))?
+        match &self.writer {
+            WriterMode::Direct(dw) => {
+                let worker_ref = Arc::clone(&dw.worker);
+                tokio::task::spawn_blocking(move || worker_ref.lock().flush_and_sync())
+                    .await
+                    .map_err(|_| RustMqError::Shutdown("segment log sync task panicked".into()))?
+            }
+            WriterMode::Threaded { tx, .. } => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                Self::send_cmd(tx, WriteCommand::Sync { reply: reply_tx }).await?;
+                reply_rx
+                    .await
+                    .map_err(|_| RustMqError::Shutdown("segment log writer dropped reply".into()))?
+            }
+        }
+    }
+
+    async fn commit_direct_inline(
+        &self,
+        dw: &DirectWriter,
+        encoded: Vec<u8>,
+        prepared: Vec<PreparedRecord>,
+    ) -> Result<Vec<LogLocation>> {
+        let need_roll = {
+            let mut w = dw.worker.lock();
+            if self.closed.load(Ordering::Acquire) {
+                return Err(RustMqError::Shutdown("segment log is closed".into()));
+            }
+            let req_bytes = encoded.len() as u64;
+            if w.active_local_pos + req_bytes <= self.config.segment_size {
+                let base = w.active_base_offset + w.active_local_pos;
+                if let Err(e) = w.active_file.write_all(&encoded) {
+                    let safe_local = w.active_local_pos;
+                    let _ = w.active_file.set_len(safe_local);
+                    let _ = w.active_file.seek(SeekFrom::Start(safe_local));
+                    return Err(RustMqError::Io(e));
+                }
+                w.active_local_pos += req_bytes;
+
+                let mut locs = Vec::with_capacity(prepared.len());
+                let mut cur_off = base;
+                {
+                    let mut hc = w.hot_cache.write();
+                    for (flags, _, payload) in prepared {
+                        let total_bytes = (RECORD_HEADER_SIZE + payload.len()) as u32;
+                        locs.push(LogLocation {
+                            offset: cur_off,
+                            total_bytes,
+                        });
+                        hc.insert(cur_off, flags, total_bytes, payload);
+                        cur_off += u64::from(total_bytes);
+                    }
+                }
+                w.committed_offset
+                    .store(w.active_base_offset + w.active_local_pos, Ordering::Release);
+                return Ok(locs);
+            }
+            true
+        };
+        debug_assert!(need_roll);
+        let worker_ref = Arc::clone(&dw.worker);
+        let closed_ref = Arc::clone(&self.closed);
+        tokio::task::spawn_blocking(move || {
+            let mut w = worker_ref.lock();
+            if closed_ref.load(Ordering::Acquire) {
+                return Err(RustMqError::Shutdown("segment log is closed".into()));
+            }
+            w.process_direct_append(prepared)
+        })
+        .await
+        .map_err(|_| RustMqError::Shutdown("segment log direct writer panicked".into()))?
+    }
+
+    async fn drain_direct_one_wave_locked(&self, dw: &DirectWriter) {
+        let mut wave: Vec<DirectPendingBatch> = Vec::new();
+        let mut wave_bytes = 0usize;
+        {
+            let mut q = dw.pending.lock();
+            while let Some(front) = q.front() {
+                if !wave.is_empty()
+                    && wave_bytes + front.encoded.len() > self.config.group_commit_max_batch_bytes
+                {
+                    break;
+                }
+                let item = q.pop_front().expect("front exists");
+                wave_bytes += item.encoded.len();
+                wave.push(item);
+            }
+        }
+        if wave.is_empty() {
+            return;
+        }
+
+        // Fast coalesced path: combine all queued waves into a single `write_all` syscall
+        // whenever the entire wave fits inside the current active segment.
+        let mut roll_wave: Option<Vec<DirectPendingBatch>> = None;
+        {
+            let mut w = dw.worker.lock();
+            if self.closed.load(Ordering::Acquire) {
+                for item in wave {
+                    let _ = item
+                        .reply
+                        .send(Err(RustMqError::Shutdown("segment log is closed".into())));
+                }
+                return;
+            }
+            if w.active_local_pos + (wave_bytes as u64) <= self.config.segment_size {
+                let base = w.active_base_offset + w.active_local_pos;
+                let write_res = if wave.len() == 1 {
+                    w.active_file.write_all(&wave[0].encoded)
+                } else {
+                    w.write_buf.clear();
+                    if w.write_buf.capacity() < wave_bytes {
+                        let need = wave_bytes - w.write_buf.capacity();
+                        w.write_buf.reserve(need);
+                    }
+                    for item in &wave {
+                        w.write_buf.extend_from_slice(&item.encoded);
+                    }
+                    let ws = &mut *w;
+                    let r = ws.active_file.write_all(&ws.write_buf);
+                    ws.write_buf.clear();
+                    r
+                };
+                if let Err(e) = write_res {
+                    let safe_local = w.active_local_pos;
+                    let _ = w.active_file.set_len(safe_local);
+                    let _ = w.active_file.seek(SeekFrom::Start(safe_local));
+                    let msg = e.to_string();
+                    for item in wave {
+                        let _ = item
+                            .reply
+                            .send(Err(RustMqError::Io(io::Error::other(msg.clone()))));
+                    }
+                    return;
+                }
+                w.active_local_pos += wave_bytes as u64;
+                let mut all_locs: Vec<Vec<LogLocation>> = Vec::with_capacity(wave.len());
+                let mut cur_off = base;
+                {
+                    let mut hc = w.hot_cache.write();
+                    for item in &wave {
+                        let mut locs = Vec::with_capacity(item.prepared.len());
+                        for (flags, _, payload) in &item.prepared {
+                            let total_bytes = (RECORD_HEADER_SIZE + payload.len()) as u32;
+                            locs.push(LogLocation {
+                                offset: cur_off,
+                                total_bytes,
+                            });
+                            hc.insert(cur_off, *flags, total_bytes, payload.clone());
+                            cur_off += u64::from(total_bytes);
+                        }
+                        all_locs.push(locs);
+                    }
+                }
+                w.committed_offset
+                    .store(w.active_base_offset + w.active_local_pos, Ordering::Release);
+                drop(w);
+                for (item, locs) in wave.into_iter().zip(all_locs) {
+                    let _ = item.reply.send(Ok(locs));
+                }
+            } else {
+                roll_wave = Some(wave);
+            }
+        }
+
+        if let Some(wave) = roll_wave {
+            let worker_ref = Arc::clone(&dw.worker);
+            let closed_ref = Arc::clone(&self.closed);
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut w = worker_ref.lock();
+                if closed_ref.load(Ordering::Acquire) {
+                    for item in wave {
+                        let _ = item
+                            .reply
+                            .send(Err(RustMqError::Shutdown("segment log is closed".into())));
+                    }
+                    return;
+                }
+                let mut pending_appends: Vec<PendingAppend> = wave
+                    .into_iter()
+                    .map(|item| PendingAppend {
+                        payloads: item.prepared,
+                        reply: item.reply,
+                    })
+                    .collect();
+                w.process_append_batch(&mut pending_appends);
+            })
+            .await;
+        }
     }
 
     /// Deletes fully sealed segments whose end offset is `<= min_keep_offset`.
@@ -370,15 +727,30 @@ impl SegmentLog {
         if self.closed.load(Ordering::Acquire) {
             return Err(RustMqError::Shutdown("segment log is closed".into()));
         }
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.send_cmd(WriteCommand::TruncateBefore {
-            min_keep_offset,
-            reply: reply_tx,
-        })
-        .await?;
-        reply_rx
-            .await
-            .map_err(|_| RustMqError::Shutdown("segment log writer dropped reply".into()))?
+        match &self.writer {
+            WriterMode::Direct(dw) => {
+                let worker_ref = Arc::clone(&dw.worker);
+                tokio::task::spawn_blocking(move || {
+                    worker_ref.lock().handle_truncate_before(min_keep_offset)
+                })
+                .await
+                .map_err(|_| RustMqError::Shutdown("segment log truncate task panicked".into()))?
+            }
+            WriterMode::Threaded { tx, .. } => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                Self::send_cmd(
+                    tx,
+                    WriteCommand::TruncateBefore {
+                        min_keep_offset,
+                        reply: reply_tx,
+                    },
+                )
+                .await?;
+                reply_rx
+                    .await
+                    .map_err(|_| RustMqError::Shutdown("segment log writer dropped reply".into()))?
+            }
+        }
     }
 
     /// Deletes fully sealed segments whose file modification time is older than `max_age`.
@@ -387,15 +759,30 @@ impl SegmentLog {
         if self.closed.load(Ordering::Acquire) {
             return Err(RustMqError::Shutdown("segment log is closed".into()));
         }
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.send_cmd(WriteCommand::TruncateOlderThan {
-            max_age,
-            reply: reply_tx,
-        })
-        .await?;
-        reply_rx
-            .await
-            .map_err(|_| RustMqError::Shutdown("segment log writer dropped reply".into()))?
+        match &self.writer {
+            WriterMode::Direct(dw) => {
+                let worker_ref = Arc::clone(&dw.worker);
+                tokio::task::spawn_blocking(move || {
+                    worker_ref.lock().handle_truncate_older_than(max_age)
+                })
+                .await
+                .map_err(|_| RustMqError::Shutdown("segment log truncate task panicked".into()))?
+            }
+            WriterMode::Threaded { tx, .. } => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                Self::send_cmd(
+                    tx,
+                    WriteCommand::TruncateOlderThan {
+                        max_age,
+                        reply: reply_tx,
+                    },
+                )
+                .await?;
+                reply_rx
+                    .await
+                    .map_err(|_| RustMqError::Shutdown("segment log writer dropped reply".into()))?
+            }
+        }
     }
 
     /// Lock-free positioned read of the record starting at `offset`, validating Magic and CRC32.
@@ -410,29 +797,55 @@ impl SegmentLog {
             });
         }
 
+        if let Some(rec) = self.hot_cache.read().get(offset) {
+            return Ok(rec);
+        }
+
         let catalog = self.catalog.load();
-        let idx = catalog
-            .segments
-            .partition_point(|seg| seg.base_offset <= offset);
-        if idx == 0 {
-            return Err(RustMqError::OffsetOutOfRange {
-                requested: offset,
-                min_offset: min_off,
-                max_offset: committed,
-            });
+        read_at_from_catalog(&catalog, offset, min_off, committed)
+    }
+
+    /// Reads multiple records at arbitrary offsets using a single `HotTailCache` read lock
+    /// acquisition and at most one catalog snapshot for cache misses.
+    pub fn read_many_at(&self, offsets: &[u64]) -> Vec<Result<LogRecord>> {
+        if offsets.is_empty() {
+            return Vec::new();
+        }
+        let committed = self.committed_offset.load(Ordering::Acquire);
+        let min_off = self.min_offset.load(Ordering::Acquire);
+        let mut results: Vec<Option<Result<LogRecord>>> = Vec::with_capacity(offsets.len());
+        let mut miss_indices: Vec<usize> = Vec::new();
+
+        {
+            let hc = self.hot_cache.read();
+            for (idx, &offset) in offsets.iter().enumerate() {
+                if offset < min_off || offset >= committed {
+                    results.push(Some(Err(RustMqError::OffsetOutOfRange {
+                        requested: offset,
+                        min_offset: min_off,
+                        max_offset: committed,
+                    })));
+                } else if let Some(rec) = hc.get(offset) {
+                    results.push(Some(Ok(rec)));
+                } else {
+                    results.push(None);
+                    miss_indices.push(idx);
+                }
+            }
         }
 
-        let seg = &catalog.segments[idx - 1];
-        let seg_end = seg.sealed_end_offset.unwrap_or(committed);
-        if offset >= seg_end {
-            return Err(RustMqError::OffsetOutOfRange {
-                requested: offset,
-                min_offset: min_off,
-                max_offset: committed,
-            });
+        if !miss_indices.is_empty() {
+            let catalog = self.catalog.load();
+            for idx in miss_indices {
+                let offset = offsets[idx];
+                results[idx] = Some(read_at_from_catalog(&catalog, offset, min_off, committed));
+            }
         }
 
-        read_record_from_segment(seg, offset, seg_end)
+        results
+            .into_iter()
+            .map(|r| r.expect("every slot populated"))
+            .collect()
     }
 
     /// Reads up to `max_records` contiguous records starting at `start_offset`, crossing segment
@@ -496,31 +909,51 @@ impl SegmentLog {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let _ = self.send_cmd(WriteCommand::Shutdown { reply: reply_tx }).await;
-        let res = reply_rx.await.unwrap_or(Ok(()));
-        let handle = self.io_thread.lock().take();
-        if let Some(handle) = handle {
-            let _ = tokio::task::spawn_blocking(move || handle.join()).await;
+        match &self.writer {
+            WriterMode::Direct(dw) => {
+                let worker_ref = Arc::clone(&dw.worker);
+                tokio::task::spawn_blocking(move || worker_ref.lock().flush_and_sync())
+                    .await
+                    .map_err(|_| RustMqError::Shutdown("segment log close task panicked".into()))?
+            }
+            WriterMode::Threaded { tx, io_thread } => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let _ = Self::send_cmd(tx, WriteCommand::Shutdown { reply: reply_tx }).await;
+                let res = reply_rx.await.unwrap_or(Ok(()));
+                let handle = io_thread.lock().take();
+                if let Some(handle) = handle {
+                    let _ = tokio::task::spawn_blocking(move || handle.join()).await;
+                }
+                res
+            }
         }
-        res
     }
 }
 
 impl Drop for SegmentLog {
     fn drop(&mut self) {
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            let (reply_tx, _reply_rx) = oneshot::channel();
-            let _ = self.tx.send(WriteCommand::Shutdown { reply: reply_tx });
-        }
-        if let Some(handle) = self.io_thread.lock().take() {
-            let _ = handle.join();
+        let was_closed = self.closed.swap(true, Ordering::AcqRel);
+        match &self.writer {
+            WriterMode::Direct(dw) => {
+                if !was_closed {
+                    let _ = dw.worker.lock().flush_and_sync();
+                }
+            }
+            WriterMode::Threaded { tx, io_thread } => {
+                if !was_closed {
+                    let (reply_tx, _reply_rx) = oneshot::channel();
+                    let _ = tx.send(WriteCommand::Shutdown { reply: reply_tx });
+                }
+                if let Some(handle) = io_thread.lock().take() {
+                    let _ = handle.join();
+                }
+            }
         }
     }
 }
 
 struct PendingAppend {
-    payloads: Vec<(u16, Bytes)>,
+    payloads: Vec<PreparedRecord>,
     reply: oneshot::Sender<Result<Vec<LogLocation>>>,
 }
 
@@ -531,6 +964,7 @@ struct WriterWorker {
     min_offset: Arc<AtomicU64>,
     committed_offset: Arc<AtomicU64>,
     total_fsyncs: Arc<AtomicU64>,
+    hot_cache: Arc<RwLock<HotTailCache>>,
     active_file: File,
     active_base_offset: u64,
     active_local_pos: u64,
@@ -558,7 +992,7 @@ impl WriterWorker {
                 WriteCommand::Append { payloads, reply } => {
                     let mut batch_bytes: usize = payloads
                         .iter()
-                        .map(|(_, p)| RECORD_HEADER_SIZE + p.len())
+                        .map(|(_, _, p)| RECORD_HEADER_SIZE + p.len())
                         .sum();
                     pending_appends.push(PendingAppend { payloads, reply });
 
@@ -579,7 +1013,7 @@ impl WriterWorker {
                             Ok(WriteCommand::Append { payloads, reply }) => {
                                 batch_bytes += payloads
                                     .iter()
-                                    .map(|(_, p)| RECORD_HEADER_SIZE + p.len())
+                                    .map(|(_, _, p)| RECORD_HEADER_SIZE + p.len())
                                     .sum::<usize>();
                                 pending_appends.push(PendingAppend { payloads, reply });
                             }
@@ -597,7 +1031,7 @@ impl WriterWorker {
                                     Ok(WriteCommand::Append { payloads, reply }) => {
                                         batch_bytes += payloads
                                             .iter()
-                                            .map(|(_, p)| RECORD_HEADER_SIZE + p.len())
+                                            .map(|(_, _, p)| RECORD_HEADER_SIZE + p.len())
                                             .sum::<usize>();
                                         pending_appends.push(PendingAppend { payloads, reply });
                                     }
@@ -638,6 +1072,17 @@ impl WriterWorker {
         }
     }
 
+    fn process_direct_append(&mut self, payloads: Vec<PreparedRecord>) -> Result<Vec<LogLocation>> {
+        let (tx, mut rx) = oneshot::channel();
+        let mut batch = vec![PendingAppend {
+            payloads,
+            reply: tx,
+        }];
+        self.process_append_batch(&mut batch);
+        rx.try_recv()
+            .unwrap_or_else(|_| Err(RustMqError::Shutdown("direct segment append dropped reply".into())))
+    }
+
     fn process_append_batch(&mut self, batch: &mut Vec<PendingAppend>) {
         let mut results: Vec<Vec<LogLocation>> = Vec::with_capacity(batch.len());
         let mut committed_reqs: usize = 0;
@@ -652,7 +1097,7 @@ impl WriterWorker {
             let req_total_bytes: u64 = req
                 .payloads
                 .iter()
-                .map(|(_, p)| (RECORD_HEADER_SIZE + p.len()) as u64)
+                .map(|(_, _, p)| (RECORD_HEADER_SIZE + p.len()) as u64)
                 .sum();
             let projected_local = self.active_local_pos + (self.write_buf.len() as u64);
 
@@ -690,7 +1135,7 @@ impl WriterWorker {
             }
 
             let mut req_locs = Vec::with_capacity(req.payloads.len());
-            for (flags, payload) in &req.payloads {
+            for (flags, crc, payload) in &req.payloads {
                 let total_len = RECORD_HEADER_SIZE + payload.len();
                 let cur_local = self.active_local_pos + (self.write_buf.len() as u64);
 
@@ -710,7 +1155,7 @@ impl WriterWorker {
                 let offset = self.active_base_offset
                     + self.active_local_pos
                     + (self.write_buf.len() as u64);
-                encode_record(&mut self.write_buf, *flags, payload);
+                encode_record_with_crc(&mut self.write_buf, *flags, *crc, payload);
                 req_locs.push(LogLocation {
                     offset,
                     total_bytes: total_len as u32,
@@ -742,6 +1187,14 @@ impl WriterWorker {
 
         match err {
             None => {
+                {
+                    let mut hc = self.hot_cache.write();
+                    for (req, locs) in batch.iter().zip(results.iter()) {
+                        for ((flags, _, payload), loc) in req.payloads.iter().zip(locs.iter()) {
+                            hc.insert(loc.offset, *flags, loc.total_bytes, payload.clone());
+                        }
+                    }
+                }
                 for (req, locs) in batch.drain(..).zip(results) {
                     let _ = req.reply.send(Ok(locs));
                 }
@@ -999,6 +1452,7 @@ impl WriterWorker {
 
         // Update min_offset and catalog BEFORE unlinking files so no new reader picks them up.
         self.min_offset.store(new_min, Ordering::Release);
+        self.hot_cache.write().evict_before(new_min);
         self.catalog
             .store(Arc::new(SegmentCatalog { segments: kept }));
 
@@ -1075,14 +1529,48 @@ fn max_payload_bytes(segment_size: u64) -> usize {
     (segment_size.min(u32::MAX as u64) as usize).saturating_sub(RECORD_HEADER_SIZE)
 }
 
-fn encode_record(buf: &mut Vec<u8>, flags: u16, payload: &[u8]) {
+fn read_at_from_catalog(
+    catalog: &SegmentCatalog,
+    offset: u64,
+    min_off: u64,
+    committed: u64,
+) -> Result<LogRecord> {
+    let idx = catalog
+        .segments
+        .partition_point(|seg| seg.base_offset <= offset);
+    if idx == 0 {
+        return Err(RustMqError::OffsetOutOfRange {
+            requested: offset,
+            min_offset: min_off,
+            max_offset: committed,
+        });
+    }
+
+    let seg = &catalog.segments[idx - 1];
+    let seg_end = seg.sealed_end_offset.unwrap_or(committed);
+    if offset >= seg_end {
+        return Err(RustMqError::OffsetOutOfRange {
+            requested: offset,
+            min_offset: min_off,
+            max_offset: committed,
+        });
+    }
+
+    read_record_from_segment(seg, offset, seg_end)
+}
+
+#[inline]
+fn compute_record_crc(flags: u16, payload: &[u8]) -> u32 {
     let flags_bytes = flags.to_le_bytes();
     let len_bytes = (payload.len() as u32).to_le_bytes();
-    let crc = crc32_parts(&[&flags_bytes, &len_bytes, payload]);
+    crc32_parts(&[&flags_bytes, &len_bytes, payload])
+}
 
+#[inline]
+fn encode_record_with_crc(buf: &mut Vec<u8>, flags: u16, crc: u32, payload: &[u8]) {
     buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
-    buf.extend_from_slice(&flags_bytes);
-    buf.extend_from_slice(&len_bytes);
+    buf.extend_from_slice(&flags.to_le_bytes());
+    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     buf.extend_from_slice(&crc.to_le_bytes());
     buf.extend_from_slice(payload);
 }
@@ -1575,6 +2063,99 @@ mod tests {
         );
         assert!(files[1].exists(), "middle sealed segment must not be unlinked");
 
+        log.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_direct_path_supports_read_many_sync_truncate_and_reopen() {
+        let dir = tempdir().unwrap();
+        let cfg = SegmentLogConfig {
+            segment_size: 256,
+            flush_policy: FlushPolicy::Async,
+            group_commit_interval_ms: 0,
+            group_commit_max_batch_bytes: 256 * 1024,
+        };
+        let log = SegmentLog::open(dir.path(), cfg.clone()).unwrap();
+
+        assert!(log.read_many_at(&[]).is_empty());
+
+        let batch: Vec<Bytes> = (0..12u32)
+            .map(|i| Bytes::from(format!("direct-msg-{i:02}-0123456789")))
+            .collect();
+        let locs = log.append_batch(batch.clone()).await.unwrap();
+        assert_eq!(locs.len(), 12);
+
+        // Read all valid offsets plus an out-of-range offset via single-lock read_many_at.
+        let mut query_offsets: Vec<u64> = locs.iter().map(|l| l.offset).collect();
+        query_offsets.push(log.committed_offset() + 64);
+        let res = log.read_many_at(&query_offsets);
+        assert_eq!(res.len(), 13);
+        for (i, r) in res[..12].iter().enumerate() {
+            assert_eq!(r.as_ref().unwrap().payload, batch[i]);
+        }
+        assert!(matches!(res[12], Err(RustMqError::OffsetOutOfRange { .. })));
+
+        // Explicit sync & truncate_before work on Direct mode without blocking Tokio.
+        log.sync().await.unwrap();
+        let sealed = log.sealed_segments();
+        assert!(!sealed.is_empty());
+        let first_end = sealed[0].1;
+        let removed = log.truncate_before(first_end).await.unwrap();
+        assert_eq!(removed, 1);
+
+        // Reopen with cold HotTailCache and verify read_many_at falls back cleanly to catalog pread.
+        let live_offsets: Vec<u64> = locs
+            .iter()
+            .filter(|l| l.offset >= first_end)
+            .map(|l| l.offset)
+            .collect();
+        log.close().await.unwrap();
+        assert!(log.sync().await.is_err());
+        assert!(log.truncate_before(first_end).await.is_err());
+
+        let reopened = SegmentLog::open(dir.path(), cfg).unwrap();
+        let cold = reopened.read_many_at(&live_offsets);
+        assert_eq!(cold.len(), live_offsets.len());
+        for r in cold {
+            assert!(r.is_ok());
+        }
+        // Drop without explicit close exercises Drop for Direct mode.
+        drop(reopened);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn async_direct_path_coalesces_concurrent_writers_and_rolls_safely() {
+        let dir = tempdir().unwrap();
+        let cfg = SegmentLogConfig {
+            segment_size: 4096,
+            flush_policy: FlushPolicy::Async,
+            group_commit_interval_ms: 0,
+            group_commit_max_batch_bytes: 256 * 1024,
+        };
+        let log = Arc::new(SegmentLog::open(dir.path(), cfg).unwrap());
+        let mut handles = Vec::new();
+        for w in 0..8u32 {
+            let log_ref = Arc::clone(&log);
+            handles.push(tokio::spawn(async move {
+                let mut locs = Vec::new();
+                for i in 0..40u32 {
+                    let payload = Bytes::from(format!("worker-{w:02}-msg-{i:03}-padding-0123456789"));
+                    let loc = log_ref.append(payload).await.unwrap();
+                    locs.push((loc.offset, w, i));
+                }
+                locs
+            }));
+        }
+        let mut all = Vec::new();
+        for h in handles {
+            all.extend(h.await.unwrap());
+        }
+        assert_eq!(all.len(), 320);
+        for (off, w, i) in all {
+            let rec = log.read_at(off).unwrap();
+            let expected = format!("worker-{w:02}-msg-{i:03}-padding-0123456789");
+            assert_eq!(rec.payload.as_ref(), expected.as_bytes());
+        }
         log.close().await.unwrap();
     }
 }

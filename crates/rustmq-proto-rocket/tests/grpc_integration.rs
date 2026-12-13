@@ -2720,3 +2720,236 @@ async fn grpc_round_robin_queue0_gzip_body_cap_dlq_trace_fields_and_illegal_invi
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn grpc_notify_client_termination_cancels_long_poll_and_auto_detects_tls_and_h2c() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::rustls::client::danger::{
+        HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+    };
+    use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use tokio_rustls::rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+
+    #[derive(Debug)]
+    struct AcceptEphemeralSelfSigned;
+    impl ServerCertVerifier for AcceptEphemeralSelfSigned {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> std::result::Result<ServerCertVerified, tokio_rustls::rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![
+                SignatureScheme::ECDSA_NISTP256_SHA256,
+                SignatureScheme::ECDSA_NISTP384_SHA384,
+                SignatureScheme::ED25519,
+                SignatureScheme::RSA_PSS_SHA256,
+                SignatureScheme::RSA_PKCS1_SHA256,
+            ]
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let cfg = make_cfg(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_addr = listener.local_addr().unwrap();
+    broker.update_cluster_brokers(vec![ClusterBrokerEndpoint {
+        broker_name: broker.broker_name().to_string(),
+        broker_id: 0,
+        broker_addr: "127.0.0.1:10911".to_string(),
+        grpc_addr: grpc_addr.to_string(),
+    }]);
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(start_grpc_proxy(listener, Arc::clone(&broker), shutdown_rx));
+
+    // 1) Plaintext h2c client: verify NotifyClientTermination aborts a 20s long-poll immediately!
+    let channel = Channel::from_shared(format!("http://{}", grpc_addr))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = MessagingServiceClient::new(channel.clone());
+    let mut client2 = MessagingServiceClient::new(channel);
+
+    let topic = Resource {
+        resource_namespace: String::new(),
+        name: "term-cancel-topic".into(),
+    };
+    let group = Resource {
+        resource_namespace: String::new(),
+        name: "cg-term-cancel".into(),
+    };
+    let route = client
+        .query_route(with_client_id(
+            QueryRouteRequest {
+                topic: Some(topic.clone()),
+                endpoints: None,
+            },
+            "push-term-client",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mq0 = route.message_queues[0].clone();
+    let mq0_late = mq0.clone();
+
+    let started = std::time::Instant::now();
+    let recv_task = tokio::spawn(async move {
+        let mut stream = client
+            .receive_message(with_client_id(
+                ReceiveMessageRequest {
+                    group: Some(group),
+                    message_queue: Some(mq0),
+                    filter_expression: None,
+                    batch_size: 4,
+                    invisible_duration: Some(ProtoDuration {
+                        seconds: 10,
+                        nanos: 0,
+                    }),
+                    auto_renew: false,
+                    long_polling_timeout: Some(ProtoDuration {
+                        seconds: 20,
+                        nanos: 0,
+                    }),
+                    attempt_id: None,
+                },
+                "push-term-client",
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut got_code = None;
+        while let Some(item) = stream.next().await {
+            if let Some(receive_message_response::Content::Status(st)) = item.unwrap().content {
+                got_code = Some(st.code);
+            }
+        }
+        got_code
+    });
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let term_resp = client2
+        .notify_client_termination(with_client_id(
+            NotifyClientTerminationRequest {
+                group: Some(Resource {
+                    resource_namespace: String::new(),
+                    name: "cg-term-cancel".into(),
+                }),
+            },
+            "push-term-client",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(term_resp.status.unwrap().code, Code::Ok as i32);
+
+    let recv_code = tokio::time::timeout(Duration::from_secs(2), recv_task)
+        .await
+        .expect("ReceiveMessage long-poll must abort promptly on NotifyClientTermination")
+        .unwrap();
+    assert_eq!(recv_code, Some(Code::MessageNotFound as i32));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "PushConsumer termination took {:?}, expected < 2s",
+        started.elapsed()
+    );
+
+    // Late-racing ReceiveMessage arriving right after NotifyClientTermination must also abort immediately.
+    let late_start = std::time::Instant::now();
+    let mut late_stream = client2
+        .receive_message(with_client_id(
+            ReceiveMessageRequest {
+                group: Some(Resource {
+                    resource_namespace: String::new(),
+                    name: "cg-term-cancel".into(),
+                }),
+                message_queue: Some(mq0_late),
+                filter_expression: None,
+                batch_size: 4,
+                invisible_duration: Some(ProtoDuration {
+                    seconds: 10,
+                    nanos: 0,
+                }),
+                auto_renew: false,
+                long_polling_timeout: Some(ProtoDuration {
+                    seconds: 20,
+                    nanos: 0,
+                }),
+                attempt_id: None,
+            },
+            "push-term-client",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut late_code = None;
+    while let Some(frame) = late_stream.next().await {
+        if let Some(receive_message_response::Content::Status(st)) = frame.unwrap().content {
+            late_code = Some(st.code);
+        }
+    }
+    assert_eq!(late_code, Some(Code::MessageNotFound as i32));
+    assert!(late_start.elapsed() < Duration::from_secs(1));
+
+    // 2) Same listener also auto-detects TLS ClientHello (0x16) and negotiates ALPN h2!
+    #[allow(deprecated)]
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let mut tls_cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptEphemeralSelfSigned))
+        .with_no_client_auth();
+    tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let tcp = tokio::net::TcpStream::connect(grpc_addr).await.unwrap();
+    let mut tls_stream = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    assert_eq!(
+        tls_stream.get_ref().1.alpn_protocol(),
+        Some(b"h2".as_slice()),
+        "auto-detected TLS on gRPC proxy must negotiate ALPN h2"
+    );
+    // Send HTTP/2 connection preface + empty SETTINGS frame and read server SETTINGS frame.
+    tls_stream
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+        .await
+        .unwrap();
+    tls_stream.flush().await.unwrap();
+    let mut hdr = [0u8; 9];
+    tls_stream.read_exact(&mut hdr).await.unwrap();
+    assert_eq!(hdr[3], 0x04, "expected HTTP/2 SETTINGS frame over auto-TLS");
+    tls_stream.shutdown().await.unwrap();
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

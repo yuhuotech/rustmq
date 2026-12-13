@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -5,11 +6,100 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rustmq_common::{Result, RustMqError};
 use tracing::warn;
 
 const INDEX_EXT: &str = "idx";
+const TAIL_CACHE_MAX_ENTRIES: usize = 16_384;
+
+struct IndexTailCache<const ENTRY_SIZE: usize> {
+    base_index: u64,
+    entries: VecDeque<[u8; ENTRY_SIZE]>,
+}
+
+impl<const ENTRY_SIZE: usize> IndexTailCache<ENTRY_SIZE> {
+    fn new(next_index: u64) -> Self {
+        Self {
+            base_index: next_index,
+            entries: VecDeque::with_capacity(256),
+        }
+    }
+
+    fn push(&mut self, assigned_index: u64, entry: [u8; ENTRY_SIZE]) {
+        if self.entries.is_empty() || self.base_index + (self.entries.len() as u64) != assigned_index {
+            self.entries.clear();
+            self.base_index = assigned_index;
+        }
+        if self.entries.len() >= TAIL_CACHE_MAX_ENTRIES {
+            self.entries.pop_front();
+            self.base_index += 1;
+        }
+        self.entries.push_back(entry);
+    }
+
+    fn push_batch(&mut self, first_assigned: u64, entries: &[[u8; ENTRY_SIZE]]) {
+        if entries.is_empty() {
+            return;
+        }
+        if entries.len() >= TAIL_CACHE_MAX_ENTRIES {
+            let skip = entries.len() - TAIL_CACHE_MAX_ENTRIES;
+            self.entries.clear();
+            self.base_index = first_assigned + skip as u64;
+            self.entries.extend(entries[skip..].iter().copied());
+            return;
+        }
+        if self.entries.is_empty() || self.base_index + (self.entries.len() as u64) != first_assigned {
+            self.entries.clear();
+            self.base_index = first_assigned;
+        }
+        let excess = (self.entries.len() + entries.len()).saturating_sub(TAIL_CACHE_MAX_ENTRIES);
+        for _ in 0..excess {
+            self.entries.pop_front();
+            self.base_index += 1;
+        }
+        self.entries.extend(entries.iter().copied());
+    }
+
+    fn get(&self, logical_index: u64) -> Option<[u8; ENTRY_SIZE]> {
+        if logical_index < self.base_index {
+            return None;
+        }
+        let rel = (logical_index - self.base_index) as usize;
+        self.entries.get(rel).copied()
+    }
+
+    fn get_batch(&self, start_index: u64, count: usize) -> Option<Vec<[u8; ENTRY_SIZE]>> {
+        if start_index < self.base_index {
+            return None;
+        }
+        let rel = (start_index - self.base_index) as usize;
+        if rel.saturating_add(count) > self.entries.len() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(count);
+        for i in rel..rel + count {
+            out.push(self.entries[i]);
+        }
+        Some(out)
+    }
+
+    fn evict_before(&mut self, min_index: u64) {
+        if min_index <= self.base_index {
+            return;
+        }
+        let drop_n = (min_index - self.base_index) as usize;
+        if drop_n >= self.entries.len() {
+            self.entries.clear();
+            self.base_index = min_index;
+        } else {
+            for _ in 0..drop_n {
+                self.entries.pop_front();
+            }
+            self.base_index = min_index;
+        }
+    }
+}
 
 /// Standard RocketMQ ConsumeQueue entry size: 8B commit_log_offset + 4B size + 8B tags_code.
 pub const CONSUME_QUEUE_ENTRY_SIZE: usize = 20;
@@ -54,6 +144,7 @@ struct WriterState {
     active_file: File,
     active_base_index: u64,
     active_entries: u64,
+    write_buf: Vec<u8>,
 }
 
 /// Fixed-width segmented offset index providing O(1) lock-free random reads.
@@ -65,6 +156,7 @@ pub struct FixedIndexLog<const ENTRY_SIZE: usize> {
     catalog: ArcSwap<IndexCatalog>,
     min_index: AtomicU64,
     next_index: AtomicU64,
+    tail_cache: RwLock<IndexTailCache<ENTRY_SIZE>>,
     writer: Mutex<WriterState>,
 }
 
@@ -143,10 +235,12 @@ impl<const ENTRY_SIZE: usize> FixedIndexLog<ENTRY_SIZE> {
             catalog: ArcSwap::from_pointee(IndexCatalog { segments }),
             min_index: AtomicU64::new(min_idx),
             next_index: AtomicU64::new(next_idx),
+            tail_cache: RwLock::new(IndexTailCache::new(next_idx)),
             writer: Mutex::new(WriterState {
                 active_file: active_file.expect("active index file must exist"),
                 active_base_index: active_base,
                 active_entries,
+                write_buf: Vec::with_capacity(4096),
             }),
         })
     }
@@ -173,6 +267,7 @@ impl<const ENTRY_SIZE: usize> FixedIndexLog<ENTRY_SIZE> {
             return Err(RustMqError::Io(e));
         }
         w.active_entries += 1;
+        self.tail_cache.write().push(assigned, *entry);
         self.next_index.store(assigned + 1, Ordering::Release);
         Ok(assigned)
     }
@@ -196,11 +291,17 @@ impl<const ENTRY_SIZE: usize> FixedIndexLog<ENTRY_SIZE> {
             }
             let space = (self.entries_per_segment - w.active_entries) as usize;
             let chunk_len = space.min(entries.len() - offset);
-            let mut flat = Vec::with_capacity(chunk_len * ENTRY_SIZE);
-            for item in &entries[offset..offset + chunk_len] {
-                flat.extend_from_slice(item);
+            let ws = &mut *w;
+            ws.write_buf.clear();
+            let needed = chunk_len * ENTRY_SIZE;
+            if ws.write_buf.capacity() < needed {
+                ws.write_buf.reserve(needed);
             }
-            if let Err(e) = w.active_file.write_all(&flat) {
+            for item in &entries[offset..offset + chunk_len] {
+                ws.write_buf.extend_from_slice(item);
+            }
+            let write_res = ws.active_file.write_all(&ws.write_buf);
+            if let Err(e) = write_res {
                 let valid_len = w.active_entries * (ENTRY_SIZE as u64);
                 let _ = w.active_file.set_len(valid_len);
                 let _ = w.active_file.seek(SeekFrom::Start(valid_len));
@@ -212,6 +313,7 @@ impl<const ENTRY_SIZE: usize> FixedIndexLog<ENTRY_SIZE> {
             offset += chunk_len;
         }
 
+        self.tail_cache.write().push_batch(first_assigned, entries);
         self.next_index
             .store(w.active_base_index + w.active_entries, Ordering::Release);
         Ok(first_assigned)
@@ -233,6 +335,9 @@ impl<const ENTRY_SIZE: usize> FixedIndexLog<ENTRY_SIZE> {
                 min_offset: min_idx,
                 max_offset: max_idx,
             });
+        }
+        if let Some(hit) = self.tail_cache.read().get(logical_index) {
+            return Ok(hit);
         }
 
         let cat = self.catalog.load();
@@ -272,6 +377,9 @@ impl<const ENTRY_SIZE: usize> FixedIndexLog<ENTRY_SIZE> {
         let to_read = available.min(max_count);
         if to_read == 0 {
             return Ok(Vec::new());
+        }
+        if let Some(hit) = self.tail_cache.read().get_batch(start_index, to_read) {
+            return Ok(hit);
         }
 
         let cat = self.catalog.load();
@@ -352,6 +460,7 @@ impl<const ENTRY_SIZE: usize> FixedIndexLog<ENTRY_SIZE> {
             .map(|s| s.base_index)
             .unwrap_or(w.active_base_index);
         self.min_index.store(new_min, Ordering::Release);
+        self.tail_cache.write().evict_before(new_min);
         self.catalog.store(Arc::new(IndexCatalog { segments: kept }));
 
         let deleted = to_delete.len();

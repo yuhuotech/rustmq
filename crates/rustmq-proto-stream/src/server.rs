@@ -26,7 +26,7 @@ use crate::protocol::{
 };
 
 /// Maximum number of stream entries read per broker batch into a single Osiris chunk.
-const MAX_DELIVER_BATCH_ENTRIES: usize = 256;
+const MAX_DELIVER_BATCH_ENTRIES: usize = 1024;
 
 /// `Deliver` command header overhead before the inline Osiris chunk (`key:2 + ver:2 + sub_id:1`).
 const DELIVER_HEADER_OVERHEAD: usize = 5;
@@ -395,7 +395,7 @@ where
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<Bytes>(OUTBOUND_QUEUE_CAP);
 
     let mut writer_guard = TaskAbortGuard(Some(tokio::spawn(async move {
-        let mut buf_writer = BufWriter::new(writer);
+        let mut buf_writer = BufWriter::with_capacity(256 * 1024, writer);
         while let Some(frame) = outbound_rx.recv().await {
             tokio::time::timeout(WRITE_TIMEOUT, buf_writer.write_all(&frame))
                 .await
@@ -456,7 +456,7 @@ where
 
     const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-    let mut read_buf = BytesMut::with_capacity(8 * 1024);
+    let mut read_buf = BytesMut::with_capacity(256 * 1024);
     let mut last_rx = Instant::now();
     let mut heartbeat_interval: Option<tokio::time::Interval> = None;
     let handshake_sleep = tokio::time::sleep(HANDSHAKE_TIMEOUT);
@@ -1386,66 +1386,70 @@ async fn handle_publish(
     let mut confirmed: Vec<u64> = Vec::with_capacity(messages.len());
     let mut errors: Vec<PublishErrorEntry> = Vec::new();
 
-    let mut named_failed_code: Option<ResponseCode> = None;
-    for msg in messages {
-        if let Some(err_code) = named_failed_code {
-            errors.push(PublishErrorEntry {
-                publishing_id: msg.publishing_id,
-                code: err_code,
-            });
-            continue;
+    if has_ref {
+        let mut batch_items: Vec<(u64, BasicProperties, Vec<Bytes>)> =
+            Vec::with_capacity(messages.len());
+        for msg in &messages {
+            let mut props = BasicProperties::default();
+            if let Some(fv) = msg.filter_value.clone() {
+                let mut headers = FieldTable::new();
+                headers.insert("x-stream-filter-value".into(), FieldValue::LongString(fv));
+                props.headers = Some(headers);
+            }
+            batch_items.push((msg.publishing_id, props, msg.payload_slice().to_vec()));
         }
-        let mut props = BasicProperties::default();
-        if let Some(fv) = msg.filter_value.clone() {
-            let mut headers = FieldTable::new();
-            headers.insert("x-stream-filter-value".into(), FieldValue::LongString(fv));
-            props.headers = Some(headers);
-        }
-
-        let payloads = msg.payload_slice();
-        if has_ref {
-            match conn
-                .broker
-                .stream_append_dedup(
-                    vhost,
-                    &publisher.stream,
-                    &publisher.reference,
-                    msg.publishing_id,
-                    props,
-                    payloads,
-                )
-                .await
-            {
-                Ok(_) => confirmed.push(msg.publishing_id),
-                Err(e) => {
-                    let code = map_amqp_error(&e);
-                    // Halt remaining entries in this named-publisher batch so `last_seq` never
-                    // advances past an earlier failed `publishing_id` (which would drop retries).
-                    named_failed_code = Some(code);
+        match conn
+            .broker
+            .stream_append_dedup_batch(vhost, &publisher.stream, &publisher.reference, &batch_items)
+            .await
+        {
+            Ok(()) => {
+                for msg in &messages {
+                    confirmed.push(msg.publishing_id);
+                }
+            }
+            Err(e) => {
+                let code = map_amqp_error(&e);
+                for msg in &messages {
                     errors.push(PublishErrorEntry {
                         publishing_id: msg.publishing_id,
                         code,
                     });
                 }
             }
-        } else {
-            let mut entry_err = None;
-            for body in payloads {
-                if let Err(e) = conn
-                    .broker
-                    .stream_append(vhost, &publisher.stream, props.clone(), body.clone())
-                    .await
-                {
-                    entry_err = Some(e);
-                    break;
+        }
+    } else {
+        let total_entries: usize = messages.iter().map(|m| m.payload_slice().len()).sum();
+        let mut batch_entries: Vec<(BasicProperties, Bytes)> = Vec::with_capacity(total_entries);
+        for msg in &messages {
+            let mut props = BasicProperties::default();
+            if let Some(fv) = msg.filter_value.clone() {
+                let mut headers = FieldTable::new();
+                headers.insert("x-stream-filter-value".into(), FieldValue::LongString(fv));
+                props.headers = Some(headers);
+            }
+            for body in msg.payload_slice() {
+                batch_entries.push((props.clone(), body.clone()));
+            }
+        }
+        match conn
+            .broker
+            .stream_append_batch(vhost, &publisher.stream, &batch_entries)
+            .await
+        {
+            Ok(_) => {
+                for msg in &messages {
+                    confirmed.push(msg.publishing_id);
                 }
             }
-            match entry_err {
-                None => confirmed.push(msg.publishing_id),
-                Some(e) => errors.push(PublishErrorEntry {
-                    publishing_id: msg.publishing_id,
-                    code: map_amqp_error(&e),
-                }),
+            Err(e) => {
+                let code = map_amqp_error(&e);
+                for msg in &messages {
+                    errors.push(PublishErrorEntry {
+                        publishing_id: msg.publishing_id,
+                        code,
+                    });
+                }
             }
         }
     }

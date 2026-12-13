@@ -433,6 +433,7 @@ fn make_disk_item(id: u64, priority: u8, offset: u64, exp: Option<u64>) -> Queue
             log_offset: offset,
             log_bytes: 64,
             body_len: 10,
+            cached: None,
         },
     }
 }

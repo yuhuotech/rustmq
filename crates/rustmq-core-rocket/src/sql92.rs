@@ -3,7 +3,9 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 
+use dashmap::DashMap;
 use rustmq_common::{Result, RustMqError};
 
 /// Evaluates a standard RocketMQ Tag expression (`*` or `TagA || TagB`) against a message tag.
@@ -39,6 +41,9 @@ pub fn match_tag_expression(expr: &str, msg_tag: Option<&str>) -> bool {
 const MAX_SQL92_INPUT_LEN: usize = 16 * 1024;
 const MAX_SQL92_TOKENS: usize = 2048;
 const MAX_SQL92_DEPTH: usize = 64;
+const MAX_SQL92_CACHE_ENTRIES: usize = 4096;
+
+static SQL92_CACHE: OnceLock<DashMap<String, Arc<Sql92Expr>>> = OnceLock::new();
 
 /// Compiled SQL92 boolean expression AST.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +52,20 @@ pub struct Sql92Expr {
 }
 
 impl Sql92Expr {
+    /// Parses (or retrieves from a bounded AST cache) a SQL92 boolean filter expression.
+    pub fn parse_cached(input: &str) -> Result<Arc<Self>> {
+        let cache = SQL92_CACHE.get_or_init(DashMap::new);
+        if let Some(hit) = cache.get(input) {
+            return Ok(Arc::clone(hit.value()));
+        }
+        let parsed = Arc::new(Self::parse(input)?);
+        if cache.len() >= MAX_SQL92_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(input.to_owned(), Arc::clone(&parsed));
+        Ok(parsed)
+    }
+
     /// Parses a SQL92 boolean filter expression, failing fast on invalid syntax or resource limits.
     pub fn parse(input: &str) -> Result<Self> {
         if input.len() > MAX_SQL92_INPUT_LEN {

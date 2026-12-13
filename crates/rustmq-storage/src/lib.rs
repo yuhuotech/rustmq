@@ -10,5 +10,5 @@ pub use hash_index::{
     HashIndexHeader, HashIndexLog, index_key_hash,
 };
 pub use hub::{StorageHub, StorageHubStats};
-pub use kv::{KvBatchOp, KvNamespace, KvStore, RedbKvStore};
+pub use kv::{KvBatchOp, KvCommitReceipt, KvNamespace, KvStore, RedbKvStore};
 pub use segment_log::{LogLocation, LogRecord, SegmentLog, SegmentLogConfig, SegmentLogStats};

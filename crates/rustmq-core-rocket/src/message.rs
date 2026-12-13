@@ -96,6 +96,12 @@ impl MessageExt {
 
     /// Encodes this message in authentic Apache RocketMQ V1 `MessageDecoder` big-endian binary format.
     pub fn encode(&self) -> Result<Bytes> {
+        self.encode_mut().map(BytesMut::freeze)
+    }
+
+    /// Encodes this message into a mutable `BytesMut` buffer so callers can encode in parallel
+    /// outside queue locks and patch `queue_offset`/`born_timestamp`/`store_timestamp` in place.
+    pub fn encode_mut(&self) -> Result<BytesMut> {
         let topic_bytes = self.topic.as_bytes();
         if topic_bytes.len() > u8::MAX as usize {
             return Err(RustMqError::Protocol(format!(
@@ -104,6 +110,7 @@ impl MessageExt {
             )));
         }
 
+        let mut props_len: usize = 0;
         for (k, v) in &self.properties {
             if k.is_empty()
                 || k.contains(NAME_VALUE_SEPARATOR)
@@ -115,13 +122,12 @@ impl MessageExt {
                     "RocketMQ message property key/value must not be empty or contain delimiter bytes (0x01/0x02)".into(),
                 ));
             }
+            props_len += k.len() + 1 + v.len() + 1;
         }
-        let props_str = encode_properties(&self.properties);
-        let props_bytes = props_str.as_bytes();
-        if props_bytes.len() > i16::MAX as usize {
+        if props_len > i16::MAX as usize {
             return Err(RustMqError::Protocol(format!(
                 "RocketMQ properties length {} exceeds 32767 bytes",
-                props_bytes.len()
+                props_len
             )));
         }
 
@@ -161,7 +167,7 @@ impl MessageExt {
             + 1 // topicLength
             + topic_bytes.len()
             + 2 // propertiesLength
-            + props_bytes.len();
+            + props_len;
 
         let total_size_i32 = i32::try_from(total_size).map_err(|_| {
             RustMqError::RecordTooLarge {
@@ -194,11 +200,172 @@ impl MessageExt {
         buf.put_slice(&self.body);
         buf.put_u8(topic_bytes.len() as u8);
         buf.put_slice(topic_bytes);
-        buf.put_i16(props_bytes.len() as i16);
-        buf.put_slice(props_bytes);
+        buf.put_i16(props_len as i16);
+        for (k, v) in &self.properties {
+            buf.put_slice(k.as_bytes());
+            buf.put_u8(NAME_VALUE_SEPARATOR as u8);
+            buf.put_slice(v.as_bytes());
+            buf.put_u8(PROPERTY_SEPARATOR as u8);
+        }
 
         debug_assert_eq!(buf.len(), total_size);
-        Ok(buf.freeze())
+        Ok(buf)
+    }
+
+    /// Encodes a V1 `MessageExt` directly into `buf` from raw validated `key\x01value\x02`
+    /// property bytes plus up to a few extra `(key, value)` pairs without building a `BTreeMap`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_raw_props_into(
+        buf: &mut BytesMut,
+        topic: &str,
+        queue_id: i32,
+        flag: i32,
+        sys_flag_in: i32,
+        born_timestamp: i64,
+        born_host: SocketAddr,
+        store_host: SocketAddr,
+        body: &[u8],
+        body_crc: i32,
+        raw_props: &[u8],
+        extra_props: &[(&str, &str)],
+    ) -> Result<usize> {
+        let topic_bytes = topic.as_bytes();
+        if topic_bytes.len() > u8::MAX as usize {
+            return Err(RustMqError::Protocol(format!(
+                "RocketMQ topic length {} exceeds 255 bytes",
+                topic_bytes.len()
+            )));
+        }
+
+        let need_sep = !raw_props.is_empty() && *raw_props.last().unwrap() != PROPERTY_SEPARATOR as u8;
+        let mut props_len = raw_props.len() + usize::from(need_sep);
+        for &(k, v) in extra_props {
+            props_len += k.len() + 1 + v.len() + 1;
+        }
+        if props_len > i16::MAX as usize {
+            return Err(RustMqError::Protocol(format!(
+                "RocketMQ properties length {} exceeds 32767 bytes",
+                props_len
+            )));
+        }
+
+        let mut sys_flag = sys_flag_in;
+        let born_v6 = born_host.is_ipv6();
+        let store_v6 = store_host.is_ipv6();
+        if born_v6 {
+            sys_flag |= SYS_FLAG_BORNHOST_V6;
+        } else {
+            sys_flag &= !SYS_FLAG_BORNHOST_V6;
+        }
+        if store_v6 {
+            sys_flag |= SYS_FLAG_STOREHOST_V6;
+        } else {
+            sys_flag &= !SYS_FLAG_STOREHOST_V6;
+        }
+
+        let born_host_len = if born_v6 { 20 } else { 8 };
+        let store_host_len = if store_v6 { 20 } else { 8 };
+        let body_len = body.len();
+        let total_size = 4
+            + 4
+            + 4
+            + 4
+            + 4
+            + 8
+            + 8
+            + 4
+            + 8
+            + born_host_len
+            + 8
+            + store_host_len
+            + 4
+            + 8
+            + 4
+            + body_len
+            + 1
+            + topic_bytes.len()
+            + 2
+            + props_len;
+
+        let total_size_i32 = i32::try_from(total_size).map_err(|_| RustMqError::RecordTooLarge {
+            size: total_size,
+            max_size: i32::MAX as usize,
+        })?;
+
+        let start_len = buf.len();
+        buf.reserve(total_size);
+        buf.put_i32(total_size_i32);
+        buf.put_i32(MESSAGE_MAGIC_CODE);
+        buf.put_i32(body_crc);
+        buf.put_i32(queue_id);
+        buf.put_i32(flag);
+        buf.put_i64(0); // queueOffset patched in place
+        buf.put_i64(0); // physicalOffset patched on read
+        buf.put_i32(sys_flag);
+        buf.put_i64(born_timestamp);
+        put_socket_addr(buf, born_host);
+        buf.put_i64(0); // storeTimestamp patched in place
+        put_socket_addr(buf, store_host);
+        buf.put_i32(0); // reconsumeTimes
+        buf.put_i64(0); // preparedTransactionOffset
+        buf.put_i32(body_len as i32);
+        buf.put_slice(body);
+        buf.put_u8(topic_bytes.len() as u8);
+        buf.put_slice(topic_bytes);
+        buf.put_i16(props_len as i16);
+        buf.put_slice(raw_props);
+        if need_sep {
+            buf.put_u8(PROPERTY_SEPARATOR as u8);
+        }
+        for &(k, v) in extra_props {
+            buf.put_slice(k.as_bytes());
+            buf.put_u8(NAME_VALUE_SEPARATOR as u8);
+            buf.put_slice(v.as_bytes());
+            buf.put_u8(PROPERTY_SEPARATOR as u8);
+        }
+
+        debug_assert_eq!(buf.len() - start_len, total_size);
+        Ok(total_size)
+    }
+
+    /// Patches `queueOffset`, `bornTimestamp`, and `storeTimestamp` in an encoded V1 `MessageExt`
+    /// buffer in O(1) without re-encoding body or properties.
+    #[inline]
+    pub fn patch_offsets_and_timestamps(
+        buf: &mut [u8],
+        queue_offset: i64,
+        born_timestamp: i64,
+        store_timestamp: i64,
+        born_v6: bool,
+    ) {
+        buf[20..28].copy_from_slice(&queue_offset.to_be_bytes());
+        buf[40..48].copy_from_slice(&born_timestamp.to_be_bytes());
+        let store_ts_off = if born_v6 { 48 + 20 } else { 48 + 8 };
+        buf[store_ts_off..store_ts_off + 8].copy_from_slice(&store_timestamp.to_be_bytes());
+    }
+
+    /// Patches `queueOffset` and `physicalOffset` in an already-encoded `MessageExt` wire record.
+    /// Returns `false` if the slice header does not match a valid `MessageExt` frame.
+    #[inline]
+    pub fn patch_wire_queue_and_physical_offset(
+        buf: &mut [u8],
+        queue_offset: i64,
+        physical_offset: i64,
+    ) -> bool {
+        if buf.len() < 36 {
+            return false;
+        }
+        let total_size = i32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let magic = i32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        if total_size < 91
+            || total_size as usize != buf.len()
+            || (magic != MESSAGE_MAGIC_CODE && magic != MESSAGE_MAGIC_CODE_V2)
+        {
+            return false;
+        }
+        buf[20..28].copy_from_slice(&queue_offset.to_be_bytes());
+        buf[28..36].copy_from_slice(&physical_offset.to_be_bytes());
+        true
     }
 
     /// Decodes a single `MessageExt` from the start of `data`, returning `(message, bytes_consumed)`.
@@ -405,17 +572,38 @@ pub fn java_string_hash_code(s: &str) -> i32 {
     h
 }
 
+/// Appends an authentic RocketMQ offset `MessageId` directly into `out` without extra allocation.
+#[inline]
+pub fn encode_message_id_into(store_host: SocketAddr, physical_offset: i64, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut raw = [0u8; 28];
+    let len = match store_host.ip() {
+        IpAddr::V4(v4) => {
+            raw[0..4].copy_from_slice(&v4.octets());
+            raw[4..8].copy_from_slice(&(i32::from(store_host.port())).to_be_bytes());
+            raw[8..16].copy_from_slice(&physical_offset.to_be_bytes());
+            16
+        }
+        IpAddr::V6(v6) => {
+            raw[0..16].copy_from_slice(&v6.octets());
+            raw[16..20].copy_from_slice(&(i32::from(store_host.port())).to_be_bytes());
+            raw[20..28].copy_from_slice(&physical_offset.to_be_bytes());
+            28
+        }
+    };
+    out.reserve(len * 2);
+    for &b in &raw[..len] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+}
+
 /// Authentic RocketMQ offset `MessageId`: uppercase hex of
 /// `storeHost(4B IPv4 or 16B IPv6) + port(4B BE) + commitLogOffset(8B BE)`.
 pub fn encode_message_id(store_host: SocketAddr, physical_offset: i64) -> String {
-    let mut buf = Vec::with_capacity(if store_host.is_ipv6() { 28 } else { 16 });
-    match store_host.ip() {
-        IpAddr::V4(v4) => buf.extend_from_slice(&v4.octets()),
-        IpAddr::V6(v6) => buf.extend_from_slice(&v6.octets()),
-    }
-    buf.extend_from_slice(&(i32::from(store_host.port())).to_be_bytes());
-    buf.extend_from_slice(&physical_offset.to_be_bytes());
-    hex::encode_upper(buf)
+    let mut out = String::with_capacity(if store_host.is_ipv6() { 56 } else { 32 });
+    encode_message_id_into(store_host, physical_offset, &mut out);
+    out
 }
 
 /// Decodes an authentic RocketMQ offset `MessageId` (32 hex chars for IPv4, 56 hex chars for IPv6).
@@ -556,8 +744,86 @@ pub fn encode_batch_messages(items: &[BatchMessageItem]) -> Result<Bytes> {
     Ok(buf.freeze())
 }
 
+/// Borrowed wire slice for a single item inside a RocketMQ `SEND_BATCH_MESSAGE` payload.
+#[derive(Debug, Clone, Copy)]
+pub struct RawBatchItem<'a> {
+    pub flag: i32,
+    pub body: &'a [u8],
+    pub props_str: &'a str,
+}
+
+/// Zero-allocation parser for RocketMQ `SEND_BATCH_MESSAGE` payloads returning borrowed body and
+/// property string slices.
+pub fn parse_raw_batch_items(data: &[u8]) -> Result<Vec<RawBatchItem<'_>>> {
+    let mut items = Vec::with_capacity(16);
+    let mut cur = 0usize;
+    while cur < data.len() {
+        let item_start = cur;
+        let total_size = read_i32(data, &mut cur)?;
+        if total_size < 22 {
+            return Err(RustMqError::Protocol(format!(
+                "invalid batch message item totalSize: {total_size}"
+            )));
+        }
+        let item_end = item_start + (total_size as usize);
+        if item_end > data.len() {
+            return Err(RustMqError::Protocol(format!(
+                "truncated batch message item: expected end {item_end}, len {}",
+                data.len()
+            )));
+        }
+        let _magic = read_i32(data, &mut cur)?;
+        let _crc = read_i32(data, &mut cur)?;
+        let flag = read_i32(data, &mut cur)?;
+        let body_len = read_i32(data, &mut cur)?;
+        if body_len < 0 || cur + (body_len as usize) > item_end {
+            return Err(RustMqError::Protocol(format!(
+                "invalid batch item bodyLength: {body_len}"
+            )));
+        }
+        let body = &data[cur..cur + (body_len as usize)];
+        cur += body_len as usize;
+
+        let props_len = read_i16(data, &mut cur)?;
+        if props_len < 0 || cur + (props_len as usize) > item_end {
+            return Err(RustMqError::Protocol(format!(
+                "invalid batch item propertiesLength: {props_len}"
+            )));
+        }
+        let props_str = std::str::from_utf8(&data[cur..cur + (props_len as usize)])
+            .map_err(|e| RustMqError::Protocol(format!("invalid UTF-8 batch properties: {e}")))?;
+        cur += props_len as usize;
+
+        if cur != item_end {
+            return Err(RustMqError::Protocol(format!(
+                "batch item size mismatch: consumed {}, declared {total_size}",
+                cur - item_start
+            )));
+        }
+
+        items.push(RawBatchItem {
+            flag,
+            body,
+            props_str,
+        });
+    }
+    Ok(items)
+}
+
 /// Unpacks RocketMQ `SEND_BATCH_MESSAGE` payload into individual `BatchMessageItem` records.
 pub fn decode_batch_messages(data: &[u8]) -> Result<Vec<BatchMessageItem>> {
+    decode_batch_messages_impl(data, |start, end| Bytes::copy_from_slice(&data[start..end]))
+}
+
+/// Zero-copy variant of `decode_batch_messages` that slices each item's `body` directly from `Bytes`.
+pub fn decode_batch_messages_bytes(data: &Bytes) -> Result<Vec<BatchMessageItem>> {
+    decode_batch_messages_impl(data.as_ref(), |start, end| data.slice(start..end))
+}
+
+fn decode_batch_messages_impl<F>(data: &[u8], mut slice_body: F) -> Result<Vec<BatchMessageItem>>
+where
+    F: FnMut(usize, usize) -> Bytes,
+{
     let mut items = Vec::new();
     let mut cur = 0usize;
     while cur < data.len() {
@@ -584,7 +850,7 @@ pub fn decode_batch_messages(data: &[u8]) -> Result<Vec<BatchMessageItem>> {
                 "invalid batch item bodyLength: {body_len}"
             )));
         }
-        let body = Bytes::copy_from_slice(&data[cur..cur + (body_len as usize)]);
+        let body = slice_body(cur, cur + (body_len as usize));
         cur += body_len as usize;
 
         let props_len = read_i16(data, &mut cur)?;

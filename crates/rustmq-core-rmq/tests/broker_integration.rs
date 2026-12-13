@@ -2897,3 +2897,155 @@ async fn r3_self_review_rmq_cyclic_e2e_linear_time_and_quorum_zero_ttl_slow_comm
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn pipelined_publish_batch_ack_batch_and_stream_batch_coalescing() {
+    let dir = tempdir().unwrap();
+    let (storage, broker) = open_test_broker(dir.path());
+    let (conn, ch, mut rx) = register_and_open_channel(&broker, "/", "guest");
+    broker.confirm_select(conn, ch).unwrap();
+    broker
+        .declare_queue(
+            Some(conn),
+            Some("guest"),
+            "/",
+            "batch-durable-q",
+            QueueDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 1) Mixed batch: persistent fast items + mandatory unroutable fallback + persistent item.
+    let mut batch = Vec::new();
+    for i in 0..8u32 {
+        let props = BasicProperties {
+            delivery_mode: Some(2),
+            ..Default::default()
+        };
+        batch.push(PublishRequest {
+            exchange: String::new(),
+            routing_key: "batch-durable-q".into(),
+            mandatory: false,
+            immediate: false,
+            properties: props,
+            body: Bytes::from(format!("batch-msg-{i}")),
+        });
+    }
+    batch.push(PublishRequest {
+        exchange: String::new(),
+        routing_key: "no-such-route".into(),
+        mandatory: true,
+        immediate: false,
+        properties: BasicProperties::default(),
+        body: Bytes::from_static(b"returned"),
+    });
+    let tail_props = BasicProperties {
+        delivery_mode: Some(2),
+        ..Default::default()
+    };
+    batch.push(PublishRequest {
+        exchange: String::new(),
+        routing_key: "batch-durable-q".into(),
+        mandatory: false,
+        immediate: false,
+        properties: tail_props,
+        body: Bytes::from_static(b"batch-msg-tail"),
+    });
+
+    broker.basic_publish_batch(conn, 1, batch).await.unwrap();
+
+    let mut confirms = Vec::new();
+    let mut returns = 0usize;
+    while let Ok((_, _, ev)) = rx.try_recv() {
+        match ev {
+            ChannelEvent::ConfirmAck { delivery_tag, .. } => confirms.push(delivery_tag),
+            ChannelEvent::Return(_) => returns += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(confirms, (1..=10).collect::<Vec<u64>>());
+    assert_eq!(returns, 1);
+
+    // 2) Consume and batch-ack 9 delivered messages.
+    broker
+        .basic_consume(
+            conn,
+            1,
+            ConsumeOptions {
+                queue: "batch-durable-q".into(),
+                consumer_tag: "ct-batch".into(),
+                no_ack: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut dtags = Vec::new();
+    while let Ok((_, _, ev)) = rx.try_recv() {
+        if let ChannelEvent::Deliver(d) = ev {
+            dtags.push((d.delivery_tag, false));
+        }
+    }
+    assert_eq!(dtags.len(), 9);
+    broker.basic_ack_batch(conn, 1, &dtags).unwrap();
+    let stats = broker.get_queue_stats("/", "batch-durable-q").unwrap();
+    assert_eq!(stats.messages_ready, 0);
+    assert_eq!(stats.messages_unacknowledged, 0);
+
+    // 3) Stream batch append, concurrent coalescing, and named-publisher dedup batch.
+    let mut s_args = FieldTable::new();
+    s_args.insert("x-queue-type".into(), FieldValue::LongString("stream".into()));
+    broker
+        .declare_queue(
+            Some(conn),
+            Some("guest"),
+            "/",
+            "batch-stream",
+            QueueDeclareOptions {
+                durable: true,
+                arguments: s_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let b1 = vec![
+        (BasicProperties::default(), Bytes::from_static(b"s0")),
+        (BasicProperties::default(), Bytes::from_static(b"s1")),
+    ];
+    let b2 = vec![
+        (BasicProperties::default(), Bytes::from_static(b"s2")),
+        (BasicProperties::default(), Bytes::from_static(b"s3")),
+    ];
+    let (r1, r2) = tokio::join!(
+        broker.stream_append_batch("/", "batch-stream", &b1),
+        broker.stream_append_batch("/", "batch-stream", &b2)
+    );
+    r1.unwrap();
+    r2.unwrap();
+    assert_eq!(broker.stream_info("/", "batch-stream").unwrap().next_offset, 4);
+
+    let dedup_items = vec![
+        (10u64, BasicProperties::default(), vec![Bytes::from_static(b"d10")]),
+        (11u64, BasicProperties::default(), vec![Bytes::from_static(b"d11")]),
+    ];
+    broker
+        .stream_append_dedup_batch("/", "batch-stream", "pub-ref-1", &dedup_items)
+        .await
+        .unwrap();
+    // Re-submitting identical publishing IDs must be deduplicated cleanly.
+    broker
+        .stream_append_dedup_batch("/", "batch-stream", "pub-ref-1", &dedup_items)
+        .await
+        .unwrap();
+    assert_eq!(broker.stream_info("/", "batch-stream").unwrap().next_offset, 6);
+    assert_eq!(
+        broker
+            .stream_query_publisher_seq("/", "batch-stream", "pub-ref-1")
+            .unwrap(),
+        Some(11)
+    );
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

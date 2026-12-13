@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -6,18 +7,86 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static NEXT_STREAM_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 use bytes::{BufMut, Bytes, BytesMut};
-use parking_lot::Mutex as SyncMutex;
+use parking_lot::{Mutex as SyncMutex, RwLock};
 use rustmq_common::{Result, RustMqError, now_millis};
 use rustmq_config::FlushPolicy;
 use rustmq_storage::{FixedIndexLog, SegmentLog, SegmentLogConfig};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 
 use crate::types::BasicProperties;
 
 const STREAM_RECORD_VERSION: u8 = 1;
 const STREAM_INDEX_ENTRY_SIZE: usize = 16;
 const STREAM_INDEX_ENTRIES_PER_SEGMENT: u64 = 65_536;
+const STREAM_HOT_CACHE_MAX_ENTRIES: usize = 4096;
+const STREAM_HOT_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const STREAM_COALESCE_MAX_ITEMS: usize = 2048;
+
+struct PendingStreamBatch {
+    exchange: String,
+    routing_key: String,
+    items: Vec<(BasicProperties, Bytes)>,
+    encoded: Vec<Bytes>,
+    reply: oneshot::Sender<Result<u64>>,
+}
+
+struct StreamTailCache {
+    base_offset: u64,
+    records: VecDeque<StreamRecord>,
+    total_bytes: usize,
+}
+
+impl StreamTailCache {
+    fn new(next_offset: u64) -> Self {
+        Self {
+            base_offset: next_offset,
+            records: VecDeque::with_capacity(256),
+            total_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, rec: StreamRecord) {
+        let offset = rec.entry.offset;
+        let sz = rec.entry.body.len();
+        if sz > 256 * 1024 {
+            // Skip oversized bodies from hot tail cache; reset continuity so reads fall back cleanly.
+            self.records.clear();
+            self.total_bytes = 0;
+            self.base_offset = offset + 1;
+            return;
+        }
+        if self.records.is_empty() || self.base_offset + (self.records.len() as u64) != offset {
+            self.records.clear();
+            self.total_bytes = 0;
+            self.base_offset = offset;
+        }
+        while (self.records.len() >= STREAM_HOT_CACHE_MAX_ENTRIES
+            || self.total_bytes + sz > STREAM_HOT_CACHE_MAX_BYTES)
+            && let Some(old) = self.records.pop_front()
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(old.entry.body.len());
+            self.base_offset += 1;
+        }
+        self.total_bytes += sz;
+        self.records.push_back(rec);
+    }
+
+    fn read_batch(&self, start_offset: u64, count: usize) -> Option<Vec<StreamRecord>> {
+        if start_offset < self.base_offset || self.records.is_empty() {
+            return None;
+        }
+        let rel = (start_offset - self.base_offset) as usize;
+        if rel.saturating_add(count) > self.records.len() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(count);
+        for i in rel..rel + count {
+            out.push(self.records[i].clone());
+        }
+        Some(out)
+    }
+}
 
 /// Offset selector used by both AMQP 0-9-1 (`x-stream-offset`) and RabbitMQ Stream (port 5552).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,9 +155,13 @@ pub(crate) struct StreamQueueLog {
     flush_policy: FlushPolicy,
     log: SegmentLog,
     index: FixedIndexLog<STREAM_INDEX_ENTRY_SIZE>,
+    hot_records: RwLock<StreamTailCache>,
     /// Guards log+index appends and stores the last written timestamp so index timestamps
     /// remain monotonically non-decreasing for binary search (`StreamOffsetSpec::Timestamp`).
     write_lock: AsyncMutex<u64>,
+    /// Coalescing queue allowing concurrent stream publishers to share one `SegmentLog` +
+    /// `FixedIndexLog` batch append and sync per wave.
+    pending_batches: SyncMutex<VecDeque<PendingStreamBatch>>,
     /// Serializes named-publisher sequence deduplication + append + KV commit on this stream.
     pub_dedup_lock: AsyncMutex<()>,
     notify: Arc<Notify>,
@@ -112,7 +185,7 @@ impl StreamQueueLog {
             dir.join("index"),
             STREAM_INDEX_ENTRIES_PER_SEGMENT,
         )?;
-        let last_ts = if index.next_index() > index.min_index() {
+        let mut last_ts = if index.next_index() > index.min_index() {
             index
                 .read(index.next_index() - 1)
                 .map(|raw| decode_index_entry(&raw).1)
@@ -120,6 +193,40 @@ impl StreamQueueLog {
         } else {
             0
         };
+        // Crash recovery: replay any trailing durable SegmentLog records whose FixedIndexLog
+        // entries had not yet been synced to disk prior to an unclean shutdown.
+        let mut replay_off = if index.next_index() > index.min_index() {
+            let last_raw = index.read(index.next_index() - 1)?;
+            let (last_log_off, _) = decode_index_entry(&last_raw);
+            if last_log_off >= log.min_offset() && last_log_off < log.committed_offset() {
+                let rec = log.read_at(last_log_off)?;
+                last_log_off + u64::from(rec.total_bytes)
+            } else {
+                log.committed_offset()
+            }
+        } else {
+            log.min_offset()
+        };
+        let mut recovered_any = false;
+        while replay_off < log.committed_offset() {
+            let batch = log.scan_from(replay_off, 1024)?;
+            if batch.is_empty() {
+                break;
+            }
+            let ts = now_millis().max(last_ts);
+            let mut entries = Vec::with_capacity(batch.len());
+            for rec in &batch {
+                entries.push(encode_index_entry(rec.offset, ts));
+                replay_off = rec.offset + u64::from(rec.total_bytes);
+            }
+            index.append_batch(&entries)?;
+            last_ts = ts;
+            recovered_any = true;
+        }
+        if recovered_any {
+            index.sync()?;
+        }
+        let next_idx = index.next_index();
         Ok(Self {
             instance_id: NEXT_STREAM_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             vhost: vhost.to_owned(),
@@ -128,7 +235,9 @@ impl StreamQueueLog {
             flush_policy,
             log,
             index,
+            hot_records: RwLock::new(StreamTailCache::new(next_idx)),
             write_lock: AsyncMutex::new(last_ts),
+            pending_batches: SyncMutex::new(VecDeque::new()),
             pub_dedup_lock: AsyncMutex::new(()),
             notify: Arc::new(Notify::new()),
             deleted: AtomicBool::new(false),
@@ -195,29 +304,162 @@ impl StreamQueueLog {
         properties: &BasicProperties,
         body: &Bytes,
     ) -> Result<u64> {
-        let encoded = encode_stream_record(exchange, routing_key, properties, body)?;
+        self.append_batch(exchange, routing_key, &[(properties.clone(), body.clone())])
+            .await
+    }
 
-        // Serialize log + index appends so logical stream offsets match physical log order,
-        // and capture timestamp AFTER acquiring the lock so timestamps stay monotonic.
-        let mut last_ts = self.write_lock.lock().await;
-        if self.deleted.load(Ordering::Acquire) {
-            return Err(RustMqError::Shutdown(format!(
-                "stream queue '{}/{}' has been deleted",
-                self.vhost, self.name
-            )));
+    /// Appends a batch of messages to the stream, coalescing concurrent callers into a single
+    /// `SegmentLog::append_batch`, `FixedIndexLog::append_batch`, and sync + notify per wave.
+    pub(crate) async fn append_batch(
+        &self,
+        exchange: &str,
+        routing_key: &str,
+        items: &[(BasicProperties, Bytes)],
+    ) -> Result<u64> {
+        if items.is_empty() {
+            return Ok(self.next_offset());
         }
-        let timestamp_ms = now_millis().max(*last_ts);
-        let loc = self.log.append(encoded).await?;
-        let idx_entry = encode_index_entry(loc.offset, timestamp_ms);
-        let offset = self.index.append(&idx_entry)?;
-        *last_ts = timestamp_ms;
-        if matches!(self.flush_policy, FlushPolicy::Sync | FlushPolicy::GroupCommit) {
-            self.index.sync()?;
+        let max_payload = self.log.max_payload_bytes();
+        let mut encoded = Vec::with_capacity(items.len());
+        for (props, body) in items {
+            let rec = encode_stream_record(exchange, routing_key, props, body)?;
+            if rec.len() > max_payload {
+                return Err(RustMqError::RecordTooLarge {
+                    size: rec.len(),
+                    max_size: max_payload,
+                });
+            }
+            encoded.push(rec);
         }
-        drop(last_ts);
 
-        self.notify.notify_waiters();
-        Ok(offset)
+        let (tx, mut rx) = oneshot::channel();
+        self.pending_batches.lock().push_back(PendingStreamBatch {
+            exchange: exchange.to_owned(),
+            routing_key: routing_key.to_owned(),
+            items: items.to_vec(),
+            encoded,
+            reply: tx,
+        });
+
+        tokio::select! {
+            biased;
+            res = &mut rx => {
+                res.unwrap_or_else(|_| Err(RustMqError::Shutdown(format!(
+                    "stream queue '{}/{}' batch cancelled",
+                    self.vhost, self.name
+                ))))
+            }
+            mut last_ts = self.write_lock.lock() => {
+                self.flush_pending_batches_locked(&mut last_ts).await;
+                drop(last_ts);
+                rx.try_recv().unwrap_or_else(|_| Err(RustMqError::Shutdown(format!(
+                    "stream queue '{}/{}' batch cancelled",
+                    self.vhost, self.name
+                ))))
+            }
+        }
+    }
+
+    async fn flush_pending_batches_locked(&self, last_ts: &mut u64) {
+        loop {
+            let mut wave: Vec<PendingStreamBatch> = Vec::new();
+            let mut total_items = 0usize;
+            {
+                let mut q = self.pending_batches.lock();
+                while let Some(front) = q.front() {
+                    if !wave.is_empty() && total_items + front.items.len() > STREAM_COALESCE_MAX_ITEMS
+                    {
+                        break;
+                    }
+                    let batch = q.pop_front().expect("front exists");
+                    total_items += batch.items.len();
+                    wave.push(batch);
+                }
+            }
+            if wave.is_empty() {
+                break;
+            }
+
+            if self.deleted.load(Ordering::Acquire) {
+                for batch in wave {
+                    let _ = batch.reply.send(Err(RustMqError::Shutdown(format!(
+                        "stream queue '{}/{}' has been deleted",
+                        self.vhost, self.name
+                    ))));
+                }
+                continue;
+            }
+
+            let mut all_encoded = Vec::with_capacity(total_items);
+            for batch in &mut wave {
+                all_encoded.append(&mut batch.encoded);
+            }
+
+            let timestamp_ms = now_millis().max(*last_ts);
+            let locs = match self.log.append_batch(all_encoded).await {
+                Ok(locs) => locs,
+                Err(e) => {
+                    let msg = e.to_string();
+                    for batch in wave {
+                        let _ = batch.reply.send(Err(RustMqError::Io(std::io::Error::other(
+                            msg.clone(),
+                        ))));
+                    }
+                    continue;
+                }
+            };
+
+            let mut idx_entries = Vec::with_capacity(locs.len());
+            for loc in &locs {
+                idx_entries.push(encode_index_entry(loc.offset, timestamp_ms));
+            }
+            let wave_first_offset = match self.index.append_batch(&idx_entries) {
+                Ok(off) => off,
+                Err(e) => {
+                    let msg = e.to_string();
+                    for batch in wave {
+                        let _ = batch.reply.send(Err(RustMqError::Io(std::io::Error::other(
+                            msg.clone(),
+                        ))));
+                    }
+                    continue;
+                }
+            };
+            *last_ts = timestamp_ms;
+            // `self.log` already persisted the records durably under Sync/GroupCommit, and
+            // `StreamQueueLog::open` replays any trailing log records into `index` on recovery,
+            // so a second fsync on `index` per batch is unnecessary.
+            let _ = self.flush_policy;
+
+            let mut cursor_offset = wave_first_offset;
+            {
+                let mut hc = self.hot_records.write();
+                for batch in &wave {
+                    for (i, (props, body)) in batch.items.iter().enumerate() {
+                        hc.push(StreamRecord {
+                            entry: StreamEntry {
+                                offset: cursor_offset + i as u64,
+                                timestamp_ms,
+                                properties: props.clone(),
+                                body: body.clone(),
+                            },
+                            exchange: batch.exchange.clone(),
+                            routing_key: batch.routing_key.clone(),
+                        });
+                    }
+                    cursor_offset += batch.items.len() as u64;
+                }
+            }
+
+            let mut reply_offset = wave_first_offset;
+            for batch in wave {
+                let len = batch.items.len() as u64;
+                let _ = batch.reply.send(Ok(reply_offset));
+                reply_offset += len;
+            }
+
+            self.notify.notify_waiters();
+        }
     }
 
     /// Resolve a `StreamOffsetSpec` into a concrete logical stream offset.
@@ -273,8 +515,12 @@ impl StreamQueueLog {
         if effective_start >= next {
             return Ok(Vec::new());
         }
+        let to_read = ((next - effective_start) as usize).min(max_count);
+        if let Some(hit) = self.hot_records.read().read_batch(effective_start, to_read) {
+            return Ok(hit);
+        }
 
-        let raw_entries = self.index.read_batch(effective_start, max_count)?;
+        let raw_entries = self.index.read_batch(effective_start, to_read)?;
         let mut out = Vec::with_capacity(raw_entries.len());
         for (i, raw_idx) in raw_entries.iter().enumerate() {
             let offset = effective_start + i as u64;

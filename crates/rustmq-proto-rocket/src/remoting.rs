@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use rustmq_common::{Result, RustMqError};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -214,34 +214,55 @@ impl RemotingCommand {
     /// Encodes the full RocketMQ wire frame:
     /// `[4B total_len BE][4B (serialize_type << 24 | header_len) BE][header][body]`.
     pub fn encode_frame(&self) -> Result<Bytes> {
-        let header_bytes = match self.serialize_type {
-            SerializeType::Json => self.encode_json_header()?,
-            SerializeType::RocketMq => self.encode_rocketmq_header()?,
-        };
-        if header_bytes.len() > 0x00FF_FFFF {
-            return Err(RustMqError::Protocol(format!(
-                "Remoting header length {} exceeds 24-bit limit",
-                header_bytes.len()
-            )));
+        match self.serialize_type {
+            SerializeType::Json => {
+                let header_bytes = self.encode_json_header()?;
+                if header_bytes.len() > 0x00FF_FFFF {
+                    return Err(RustMqError::Protocol(format!(
+                        "Remoting header length {} exceeds 24-bit limit",
+                        header_bytes.len()
+                    )));
+                }
+                let total_len = 4 + header_bytes.len() + self.body.len();
+                if total_len > MAX_REMOTING_FRAME_SIZE {
+                    return Err(RustMqError::RecordTooLarge {
+                        size: total_len,
+                        max_size: MAX_REMOTING_FRAME_SIZE,
+                    });
+                }
+                let header_len_and_type = ((SerializeType::Json as u32) << 24)
+                    | ((header_bytes.len() as u32) & 0x00FF_FFFF);
+                let mut buf = BytesMut::with_capacity(4 + total_len);
+                buf.put_u32(total_len as u32);
+                buf.put_u32(header_len_and_type);
+                buf.put_slice(&header_bytes);
+                buf.put_slice(&self.body);
+                Ok(buf.freeze())
+            }
+            SerializeType::RocketMq => {
+                let (header_len, ext_len) = self.measure_rocketmq_header()?;
+                if header_len > 0x00FF_FFFF {
+                    return Err(RustMqError::Protocol(format!(
+                        "Remoting header length {header_len} exceeds 24-bit limit"
+                    )));
+                }
+                let total_len = 4 + header_len + self.body.len();
+                if total_len > MAX_REMOTING_FRAME_SIZE {
+                    return Err(RustMqError::RecordTooLarge {
+                        size: total_len,
+                        max_size: MAX_REMOTING_FRAME_SIZE,
+                    });
+                }
+                let header_len_and_type = ((SerializeType::RocketMq as u32) << 24)
+                    | ((header_len as u32) & 0x00FF_FFFF);
+                let mut buf = BytesMut::with_capacity(4 + total_len);
+                buf.put_u32(total_len as u32);
+                buf.put_u32(header_len_and_type);
+                self.write_rocketmq_header_to_buf(&mut buf, ext_len)?;
+                buf.put_slice(&self.body);
+                Ok(buf.freeze())
+            }
         }
-
-        let total_len = 4 + header_bytes.len() + self.body.len();
-        if total_len > MAX_REMOTING_FRAME_SIZE {
-            return Err(RustMqError::RecordTooLarge {
-                size: total_len,
-                max_size: MAX_REMOTING_FRAME_SIZE,
-            });
-        }
-
-        let header_len_and_type =
-            ((self.serialize_type as u32) << 24) | ((header_bytes.len() as u32) & 0x00FF_FFFF);
-
-        let mut buf = BytesMut::with_capacity(4 + total_len);
-        buf.put_u32(total_len as u32);
-        buf.put_u32(header_len_and_type);
-        buf.put_slice(&header_bytes);
-        buf.put_slice(&self.body);
-        Ok(buf.freeze())
     }
 
     /// Decodes a Remoting frame given the payload AFTER the 4-byte `total_len` prefix.
@@ -375,58 +396,80 @@ impl RemotingCommand {
         })
     }
 
-    /// Encodes header using exact Apache RocketMQ `RocketMQSerializable` compact binary layout:
-    /// `code(i16 BE) + language(u8) + version(i16 BE) + opaque(i32 BE) + flag(i32 BE) +
-    ///  remarkLen(i32 BE) + remarkBytes + extFieldsLen(i32 BE) +
-    ///  repeated[keyLen(i16 BE) + keyBytes + valLen(i32 BE) + valBytes]`.
-    fn encode_rocketmq_header(&self) -> Result<Vec<u8>> {
+    /// Measures `(header_len, ext_len)` for Apache RocketMQ `RocketMQSerializable` compact binary
+    /// layout without allocating intermediate buffers.
+    fn measure_rocketmq_header(&self) -> Result<(usize, usize)> {
         let remark_bytes = self.remark.as_deref().unwrap_or("").as_bytes();
-        let mut ext_buf = Vec::new();
+        let mut ext_len: usize = 0;
         for (k, v) in &self.ext_fields {
             let kb = k.as_bytes();
             let vb = v.as_bytes();
-            let k_len = i16::try_from(kb.len()).map_err(|_| {
-                RustMqError::Protocol(format!("extField key '{}' exceeds i16::MAX", k))
-            })?;
-            let v_len = i32::try_from(vb.len()).map_err(|_| {
-                RustMqError::Protocol(format!("extField value for '{}' exceeds i32::MAX", k))
-            })?;
-            ext_buf.extend_from_slice(&k_len.to_be_bytes());
-            ext_buf.extend_from_slice(kb);
-            ext_buf.extend_from_slice(&v_len.to_be_bytes());
-            ext_buf.extend_from_slice(vb);
+            if i16::try_from(kb.len()).is_err() {
+                return Err(RustMqError::Protocol(format!(
+                    "extField key '{}' exceeds i16::MAX",
+                    k
+                )));
+            }
+            if i32::try_from(vb.len()).is_err() {
+                return Err(RustMqError::Protocol(format!(
+                    "extField value for '{}' exceeds i32::MAX",
+                    k
+                )));
+            }
+            ext_len = ext_len
+                .checked_add(2 + kb.len() + 4 + vb.len())
+                .ok_or_else(|| {
+                    RustMqError::Protocol("RocketMQ binary header extFields exceeds i32::MAX".into())
+                })?;
         }
-
-        let code_i16 = i16::try_from(self.code).map_err(|_| {
-            RustMqError::Protocol(format!(
+        if i32::try_from(remark_bytes.len()).is_err() {
+            return Err(RustMqError::Protocol(
+                "RocketMQ binary header remark exceeds i32::MAX".into(),
+            ));
+        }
+        if i32::try_from(ext_len).is_err() {
+            return Err(RustMqError::Protocol(
+                "RocketMQ binary header extFields exceeds i32::MAX".into(),
+            ));
+        }
+        if i16::try_from(self.code).is_err() {
+            return Err(RustMqError::Protocol(format!(
                 "RocketMQ binary header code {} exceeds i16 range",
                 self.code
-            ))
-        })?;
-        let version_i16 = i16::try_from(self.version).map_err(|_| {
-            RustMqError::Protocol(format!(
+            )));
+        }
+        if i16::try_from(self.version).is_err() {
+            return Err(RustMqError::Protocol(format!(
                 "RocketMQ binary header version {} exceeds i16 range",
                 self.version
-            ))
-        })?;
-        let remark_len = i32::try_from(remark_bytes.len()).map_err(|_| {
-            RustMqError::Protocol("RocketMQ binary header remark exceeds i32::MAX".into())
-        })?;
-        let ext_len = i32::try_from(ext_buf.len()).map_err(|_| {
-            RustMqError::Protocol("RocketMQ binary header extFields exceeds i32::MAX".into())
-        })?;
+            )));
+        }
+        Ok((21 + remark_bytes.len() + ext_len, ext_len))
+    }
 
-        let mut out = Vec::with_capacity(21 + remark_bytes.len() + ext_buf.len());
-        out.extend_from_slice(&code_i16.to_be_bytes());
-        out.push(language_to_byte(&self.language));
-        out.extend_from_slice(&version_i16.to_be_bytes());
-        out.extend_from_slice(&self.opaque.to_be_bytes());
-        out.extend_from_slice(&self.flag.to_be_bytes());
-        out.extend_from_slice(&remark_len.to_be_bytes());
-        out.extend_from_slice(remark_bytes);
-        out.extend_from_slice(&ext_len.to_be_bytes());
-        out.extend_from_slice(&ext_buf);
-        Ok(out)
+    /// Writes Apache RocketMQ `RocketMQSerializable` compact binary header directly into `out`:
+    /// `code(i16 BE) + language(u8) + version(i16 BE) + opaque(i32 BE) + flag(i32 BE) +
+    ///  remarkLen(i32 BE) + remarkBytes + extFieldsLen(i32 BE) +
+    ///  repeated[keyLen(i16 BE) + keyBytes + valLen(i32 BE) + valBytes]`.
+    fn write_rocketmq_header_to_buf<B: BufMut>(&self, out: &mut B, ext_len: usize) -> Result<()> {
+        let remark_bytes = self.remark.as_deref().unwrap_or("").as_bytes();
+        out.put_i16(self.code as i16);
+        out.put_u8(language_to_byte(&self.language));
+        out.put_i16(self.version as i16);
+        out.put_i32(self.opaque);
+        out.put_i32(self.flag);
+        out.put_i32(remark_bytes.len() as i32);
+        out.put_slice(remark_bytes);
+        out.put_i32(ext_len as i32);
+        for (k, v) in &self.ext_fields {
+            let kb = k.as_bytes();
+            let vb = v.as_bytes();
+            out.put_i16(kb.len() as i16);
+            out.put_slice(kb);
+            out.put_i32(vb.len() as i32);
+            out.put_slice(vb);
+        }
+        Ok(())
     }
 
     fn decode_rocketmq_header(slice: &[u8], body: Bytes) -> Result<Self> {
@@ -502,6 +545,61 @@ impl RemotingCommand {
     }
 }
 
+/// Slab-buffered variant of [`read_command`] that reads directly into a reusable `BytesMut`
+/// without per-frame `vec![0u8; n]` zero-filling or `BufReader` intermediate copies.
+pub async fn read_command_from_buf<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut BytesMut,
+) -> Result<Option<RemotingCommand>> {
+    while buf.len() < 4 {
+        if buf.capacity() - buf.len() < 4096 {
+            buf.reserve(64 * 1024);
+        }
+        let n = reader.read_buf(buf).await?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(RustMqError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated RocketMQ Remoting frame length",
+            )));
+        }
+    }
+
+    let total_len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if !(4..=MAX_REMOTING_FRAME_SIZE).contains(&total_len) {
+        return Err(RustMqError::Protocol(format!(
+            "invalid RocketMQ Remoting frame length: {total_len}"
+        )));
+    }
+
+    let frame_len = 4 + total_len;
+    if buf.len() < frame_len {
+        let missing = frame_len - buf.len();
+        if total_len <= 1024 * 1024 {
+            buf.reserve(missing.max(64 * 1024));
+        }
+        while buf.len() < frame_len {
+            if buf.capacity() - buf.len() < 4096 {
+                buf.reserve((frame_len - buf.len()).min(64 * 1024));
+            }
+            let n = reader.read_buf(buf).await?;
+            if n == 0 {
+                return Err(RustMqError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated RocketMQ Remoting frame payload",
+                )));
+            }
+        }
+    }
+
+    buf.advance(4);
+    let payload = buf.split_to(total_len).freeze();
+    let cmd = RemotingCommand::decode_payload_bytes(payload)?;
+    Ok(Some(cmd))
+}
+
 /// Reads one length-prefixed RocketMQ Remoting frame asynchronously.
 /// Returns `Ok(None)` on clean EOF at a frame boundary.
 pub async fn read_command<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<RemotingCommand>> {
@@ -517,19 +615,109 @@ pub async fn read_command<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option
             "invalid RocketMQ Remoting frame length: {total_len}"
         )));
     }
-    let mut payload = Vec::with_capacity(total_len.min(64 * 1024));
-    reader
-        .take(total_len as u64)
-        .read_to_end(&mut payload)
-        .await?;
-    if payload.len() < total_len {
-        return Err(RustMqError::Io(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "truncated RocketMQ Remoting frame payload",
-        )));
-    }
+    let payload = if total_len <= 1024 * 1024 {
+        let mut buf = vec![0u8; total_len];
+        reader.read_exact(&mut buf).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                RustMqError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated RocketMQ Remoting frame payload",
+                ))
+            } else {
+                RustMqError::Io(e)
+            }
+        })?;
+        buf
+    } else {
+        // Large frames read incrementally to avoid huge upfront allocations on truncated inputs.
+        let mut buf = Vec::with_capacity(64 * 1024);
+        reader.take(total_len as u64).read_to_end(&mut buf).await?;
+        if buf.len() < total_len {
+            return Err(RustMqError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated RocketMQ Remoting frame payload",
+            )));
+        }
+        buf
+    };
     let cmd = RemotingCommand::decode_payload_bytes(Bytes::from(payload))?;
     Ok(Some(cmd))
+}
+
+/// Writes one RocketMQ Remoting frame asynchronously into `writer` without flushing,
+/// writing the frame header directly (stack buffer for <=512B RocketMQ headers) and streaming
+/// `cmd.body` directly without copying large pull response bodies into a temporary buffer.
+pub async fn write_command_buffered<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    cmd: &RemotingCommand,
+) -> Result<()> {
+    match cmd.serialize_type {
+        SerializeType::RocketMq => {
+            let (header_len, ext_len) = cmd.measure_rocketmq_header()?;
+            if header_len > 0x00FF_FFFF {
+                return Err(RustMqError::Protocol(format!(
+                    "Remoting header length {header_len} exceeds 24-bit limit"
+                )));
+            }
+            let total_len = 4 + header_len + cmd.body.len();
+            if total_len > MAX_REMOTING_FRAME_SIZE {
+                return Err(RustMqError::RecordTooLarge {
+                    size: total_len,
+                    max_size: MAX_REMOTING_FRAME_SIZE,
+                });
+            }
+            let header_len_and_type =
+                ((SerializeType::RocketMq as u32) << 24) | ((header_len as u32) & 0x00FF_FFFF);
+            let prefix_len = 8 + header_len;
+            if prefix_len <= 512 {
+                let mut stack_buf = [0u8; 512];
+                {
+                    let mut slice = &mut stack_buf[..prefix_len];
+                    slice.put_u32(total_len as u32);
+                    slice.put_u32(header_len_and_type);
+                    cmd.write_rocketmq_header_to_buf(&mut slice, ext_len)?;
+                }
+                writer.write_all(&stack_buf[..prefix_len]).await?;
+            } else {
+                let mut hdr_buf = BytesMut::with_capacity(prefix_len);
+                hdr_buf.put_u32(total_len as u32);
+                hdr_buf.put_u32(header_len_and_type);
+                cmd.write_rocketmq_header_to_buf(&mut hdr_buf, ext_len)?;
+                writer.write_all(&hdr_buf).await?;
+            }
+            if !cmd.body.is_empty() {
+                writer.write_all(&cmd.body).await?;
+            }
+            Ok(())
+        }
+        SerializeType::Json => {
+            let header_bytes = cmd.encode_json_header()?;
+            if header_bytes.len() > 0x00FF_FFFF {
+                return Err(RustMqError::Protocol(format!(
+                    "Remoting header length {} exceeds 24-bit limit",
+                    header_bytes.len()
+                )));
+            }
+            let total_len = 4 + header_bytes.len() + cmd.body.len();
+            if total_len > MAX_REMOTING_FRAME_SIZE {
+                return Err(RustMqError::RecordTooLarge {
+                    size: total_len,
+                    max_size: MAX_REMOTING_FRAME_SIZE,
+                });
+            }
+            let header_len_and_type =
+                ((SerializeType::Json as u32) << 24) | ((header_bytes.len() as u32) & 0x00FF_FFFF);
+            let mut prefix = [0u8; 8];
+            prefix[0..4].copy_from_slice(&(total_len as u32).to_be_bytes());
+            prefix[4..8].copy_from_slice(&header_len_and_type.to_be_bytes());
+            writer.write_all(&prefix).await?;
+            writer.write_all(&header_bytes).await?;
+            if !cmd.body.is_empty() {
+                writer.write_all(&cmd.body).await?;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Writes one RocketMQ Remoting frame asynchronously and flushes the stream.
@@ -537,8 +725,7 @@ pub async fn write_command<W: AsyncWrite + Unpin>(
     writer: &mut W,
     cmd: &RemotingCommand,
 ) -> Result<()> {
-    let frame = cmd.encode_frame()?;
-    writer.write_all(&frame).await?;
+    write_command_buffered(writer, cmd).await?;
     writer.flush().await?;
     Ok(())
 }
@@ -676,5 +863,43 @@ mod tests {
             assert!(resp.is_response());
         }
         assert!(RemotingCommand::decode_payload_bytes(Bytes::from_static(&[0, 1])).is_err());
+    }
+
+    #[tokio::test]
+    async fn read_command_from_buf_and_write_buffered_cover_stack_heap_and_json() {
+        use super::{read_command_from_buf, write_command_buffered};
+        use bytes::BytesMut;
+
+        let mut wire = Vec::new();
+        let small_rk = RemotingCommand::new_request(request_code::SEND_MESSAGE_V2, 1, SerializeType::RocketMq)
+            .with_ext("a", "pg")
+            .with_body(Bytes::from_static(b"small-body"));
+        let mut large_hdr_rk =
+            RemotingCommand::new_request(request_code::SEND_MESSAGE_V2, 2, SerializeType::RocketMq)
+                .with_body(Bytes::from_static(b"large-hdr-body"));
+        large_hdr_rk.remark = Some("r".repeat(600));
+        let json_cmd = RemotingCommand::new_request(request_code::HEART_BEAT, 3, SerializeType::Json)
+            .with_ext("k", "v")
+            .with_body(Bytes::from_static(b"json-body"));
+
+        write_command_buffered(&mut wire, &small_rk).await.unwrap();
+        write_command_buffered(&mut wire, &large_hdr_rk).await.unwrap();
+        write_command_buffered(&mut wire, &json_cmd).await.unwrap();
+
+        let mut cursor: &[u8] = &wire;
+        let mut buf = BytesMut::with_capacity(64);
+        assert_eq!(read_command_from_buf(&mut cursor, &mut buf).await.unwrap().unwrap(), small_rk);
+        assert_eq!(read_command_from_buf(&mut cursor, &mut buf).await.unwrap().unwrap(), large_hdr_rk);
+        assert_eq!(read_command_from_buf(&mut cursor, &mut buf).await.unwrap().unwrap(), json_cmd);
+        assert!(read_command_from_buf(&mut cursor, &mut buf).await.unwrap().is_none());
+
+        // Truncated length prefix and truncated payload return IO error.
+        let mut trunc_len: &[u8] = &[0, 0];
+        let mut buf2 = BytesMut::new();
+        assert!(read_command_from_buf(&mut trunc_len, &mut buf2).await.is_err());
+
+        let mut trunc_body: &[u8] = &[0, 0, 0, 20, 1, 0, 0, 4];
+        let mut buf3 = BytesMut::new();
+        assert!(read_command_from_buf(&mut trunc_body, &mut buf3).await.is_err());
     }
 }
