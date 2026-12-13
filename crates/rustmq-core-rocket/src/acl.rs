@@ -2,6 +2,7 @@
 //! Topic/Group (`PUB`/`SUB`/`DENY`) authorization.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -22,7 +23,7 @@ pub const ACL_SIGNATURE: &str = "Signature";
 pub const GRPC_ACL_MAX_CLOCK_SKEW_SECS: i64 = 900;
 
 /// Persistent RocketMQ ACL credential entry matching `RocketMqAclAccountConfig`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AclCredential {
     pub access_key: String,
     pub secret_key: String,
@@ -36,6 +37,20 @@ pub struct AclCredential {
     pub topic_perms: BTreeMap<String, String>,
     #[serde(default)]
     pub group_perms: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for AclCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AclCredential")
+            .field("access_key", &self.access_key)
+            .field("secret_key", &"[REDACTED]")
+            .field("admin", &self.admin)
+            .field("default_topic_perm", &self.default_topic_perm)
+            .field("default_group_perm", &self.default_group_perm)
+            .field("topic_perms", &self.topic_perms)
+            .field("group_perms", &self.group_perms)
+            .finish()
+    }
 }
 
 impl From<&RocketMqAclAccountConfig> for AclCredential {
@@ -83,8 +98,13 @@ impl AclCredential {
             } else if let Some(g) = t
                 .strip_prefix(RETRY_GROUP_TOPIC_PREFIX)
                 .or_else(|| t.strip_prefix(DLQ_GROUP_TOPIC_PREFIX))
-                .filter(|g| !g.is_empty())
             {
+                if g.is_empty() {
+                    return Err(BrokerError::NoPermission(format!(
+                        "ACL access_key '{}' denied: malformed retry/DLQ topic '{t}' with empty group",
+                        self.access_key
+                    )));
+                }
                 self.group_perms
                     .get(g)
                     .map(String::as_str)
@@ -632,5 +652,32 @@ mod tests {
         assert!(
             super::verify_grpc_v2_signature_for_session("wrong-secret", &now_dt, &sig_hex).is_err()
         );
+    }
+
+    #[test]
+    fn bare_retry_dlq_prefixes_fail_closed_and_debug_redacts_secret_key() {
+        let cred = AclCredential {
+            access_key: "scoped-ak".into(),
+            secret_key: "super-sensitive-secret-123".into(),
+            admin: false,
+            default_topic_perm: "PUB|SUB".into(),
+            default_group_perm: "DENY".into(),
+            topic_perms: BTreeMap::new(),
+            group_perms: BTreeMap::new(),
+        };
+        assert!(
+            cred.check_permissions(Some("%RETRY%"), None, false, true).is_err(),
+            "bare %RETRY% must fail-closed instead of falling back to default_topic_perm"
+        );
+        assert!(
+            cred.check_permissions(Some("%DLQ%"), None, true, false).is_err(),
+            "bare %DLQ% must fail-closed instead of falling back to default_topic_perm"
+        );
+        let debug_str = format!("{cred:?}");
+        assert!(
+            !debug_str.contains("super-sensitive-secret-123"),
+            "AclCredential Debug output must redact secret_key: {debug_str}"
+        );
+        assert!(debug_str.contains("[REDACTED]"));
     }
 }

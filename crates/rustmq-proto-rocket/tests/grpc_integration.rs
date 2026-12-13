@@ -2367,3 +2367,96 @@ async fn grpc_revoked_telemetry_listener_does_not_blackhole_healthy_replica_tx_r
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn grpc_producer_heartbeat_enforces_group_pub_acl() {
+    use std::collections::BTreeMap;
+
+    use rustmq_config::RocketMqAclAccountConfig;
+    use rustmq_core_rocket::acl::compute_grpc_v2_authorization;
+    use tonic::metadata::MetadataValue;
+
+    fn signed_req<T>(body: T, ak: &str, sk: &str, client_id: &str) -> tonic::Request<T> {
+        let dt = rustmq_core_rocket::format_grpc_v2_utc_now();
+        let auth = compute_grpc_v2_authorization(ak, sk, &dt);
+        let mut req = tonic::Request::new(body);
+        req.metadata_mut()
+            .insert("x-mq-client-id", MetadataValue::try_from(client_id).unwrap());
+        req.metadata_mut()
+            .insert("x-mq-date-time", MetadataValue::try_from(dt.as_str()).unwrap());
+        req.metadata_mut()
+            .insert("authorization", MetadataValue::try_from(auth.as_str()).unwrap());
+        req
+    }
+
+    let dir = tempdir().unwrap();
+    let mut cfg = make_cfg(dir.path());
+    cfg.rocketmq.acl_enabled = true;
+    cfg.rocketmq.acl_accounts = vec![RocketMqAclAccountConfig {
+        access_key: "scoped-ak".into(),
+        secret_key: "scoped-sk".into(),
+        admin: false,
+        default_topic_perm: "DENY".into(),
+        default_group_perm: "DENY".into(),
+        topic_perms: BTreeMap::new(),
+        group_perms: BTreeMap::from([("allowed-pg".into(), "PUB".into())]),
+    }];
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(start_grpc_proxy(listener, Arc::clone(&broker), shutdown_rx));
+    let endpoint = format!("http://{addr}");
+    let mut client = MessagingServiceClient::connect(endpoint).await.unwrap();
+
+    let denied = client
+        .heartbeat(signed_req(
+            HeartbeatRequest {
+                group: Some(Resource {
+                    resource_namespace: String::new(),
+                    name: "denied-pg".into(),
+                }),
+                client_type: ClientType::Producer as i32,
+            },
+            "scoped-ak",
+            "scoped-sk",
+            "hb-client-1",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        denied.status.unwrap().code,
+        Code::Forbidden as i32,
+        "Producer Heartbeat must enforce PUB ACL on group"
+    );
+    assert!(
+        broker.producer_connections("denied-pg").is_empty(),
+        "denied Producer Heartbeat must not register producer into denied-pg"
+    );
+
+    let allowed = client
+        .heartbeat(signed_req(
+            HeartbeatRequest {
+                group: Some(Resource {
+                    resource_namespace: String::new(),
+                    name: "allowed-pg".into(),
+                }),
+                client_type: ClientType::Producer as i32,
+            },
+            "scoped-ak",
+            "scoped-sk",
+            "hb-client-1",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(allowed.status.unwrap().code, Code::Ok as i32);
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

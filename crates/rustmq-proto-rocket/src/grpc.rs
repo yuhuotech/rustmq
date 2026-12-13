@@ -329,13 +329,14 @@ impl MessagingService for RocketMqGrpcService {
             .unwrap_or_else(|| "127.0.0.1:0".to_string());
         let req = request.into_inner();
         let group_name = self.qualify_resource(req.group.as_ref());
-        let is_consumer = !matches!(ClientType::try_from(req.client_type), Ok(ClientType::Producer));
+        let is_producer = matches!(ClientType::try_from(req.client_type), Ok(ClientType::Producer));
+        let has_group = !group_name.is_empty();
         if let Err(st) = self.authorize_grpc(
             &metadata,
             None,
-            (is_consumer && !group_name.is_empty()).then_some(group_name.as_str()),
-            false,
-            is_consumer && !group_name.is_empty(),
+            has_group.then_some(group_name.as_str()),
+            is_producer && has_group,
+            !is_producer && has_group,
         ) {
             return Ok(Response::new(HeartbeatResponse { status: Some(st) }));
         }

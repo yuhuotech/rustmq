@@ -1572,3 +1572,199 @@ async fn remoting_blocks_cross_tenant_tx_and_reply_hijack_and_forged_reply_push(
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn remoting_acl_blocks_view_half_tx_forged_retry_prop_and_unscoped_consume_stats() {
+    use rustmq_config::RocketMqAclAccountConfig;
+    use rustmq_core_rocket::constants::{PROPERTY_RETRY_TOPIC, PROPERTY_TRANSACTION_PREPARED};
+    use rustmq_core_rocket::{PutMessageRequest, SubscriptionGroupConfig};
+
+    let dir = tempdir().unwrap();
+    let mut cfg = make_cfg(dir.path());
+    cfg.rocketmq.acl_enabled = true;
+    cfg.rocketmq.acl_accounts = vec![
+        RocketMqAclAccountConfig {
+            access_key: "admin-ak".into(),
+            secret_key: "admin-sk".into(),
+            admin: true,
+            default_topic_perm: "PUB|SUB".into(),
+            default_group_perm: "PUB|SUB".into(),
+            topic_perms: BTreeMap::new(),
+            group_perms: BTreeMap::new(),
+        },
+        RocketMqAclAccountConfig {
+            access_key: "user-ak".into(),
+            secret_key: "user-sk".into(),
+            admin: false,
+            default_topic_perm: "DENY".into(),
+            default_group_perm: "DENY".into(),
+            topic_perms: BTreeMap::from([("public-topic".into(), "PUB|SUB".into())]),
+            group_perms: BTreeMap::from([("shared-cg".into(), "PUB|SUB".into())]),
+        },
+    ];
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+    broker
+        .upsert_topic(TopicConfig::new("public-topic", 1, 1))
+        .unwrap();
+    broker
+        .upsert_topic(TopicConfig::new("secret-topic", 1, 1))
+        .unwrap();
+    broker
+        .upsert_subscription_group(SubscriptionGroupConfig::default_for_group("shared-cg"))
+        .unwrap();
+    broker
+        .upsert_subscription_group(SubscriptionGroupConfig::default_for_group("victim-cg"))
+        .unwrap();
+
+    // Seed:
+    // 1. Uncommitted 2PC half message for public-topic (still uncommitted in RMQ_SYS_TRANS_HALF_TOPIC).
+    let half_res = broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg".into(),
+            topic: "public-topic".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: SYS_FLAG_TRANSACTION_PREPARED_TYPE,
+            flag: 0,
+            born_timestamp: 0,
+            born_host: "127.0.0.1:1000".parse().unwrap(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"uncommitted-half"),
+            properties: BTreeMap::from([(PROPERTY_TRANSACTION_PREPARED.into(), "true".into())]),
+        })
+        .await
+        .unwrap();
+
+    // 2. Secret-topic message with forged RETRY_TOPIC=public-topic property.
+    let forged_res = broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg".into(),
+            topic: "secret-topic".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: 0,
+            born_host: "127.0.0.1:1000".parse().unwrap(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"secret-forged"),
+            properties: BTreeMap::from([(PROPERTY_RETRY_TOPIC.into(), "public-topic".into())]),
+        })
+        .await
+        .unwrap();
+
+    // 3. Victim group's %RETRY%victim-cg record whose original topic is public-topic.
+    let retry_victim = "%RETRY%victim-cg".to_string();
+    let retry_res = broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg".into(),
+            topic: retry_victim,
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: 0,
+            born_host: "127.0.0.1:1000".parse().unwrap(),
+            reconsume_times: 1,
+            body: Bytes::from_static(b"victim-retry-secret"),
+            properties: BTreeMap::from([(PROPERTY_RETRY_TOPIC.into(), "public-topic".into())]),
+        })
+        .await
+        .unwrap();
+
+    // 4. Populate offsets for shared-cg on both public-topic and secret-topic.
+    broker
+        .update_consumer_offset("shared-cg", "public-topic", 0, 1)
+        .unwrap();
+    broker
+        .update_consumer_offset("shared-cg", "secret-topic", 0, 5)
+        .unwrap();
+
+    let br_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let br_addr = br_listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let br_task = tokio::spawn(start_broker_remoting(
+        br_listener,
+        Arc::clone(&broker),
+        shutdown_rx,
+    ));
+    let mut conn = TcpStream::connect(br_addr).await.unwrap();
+
+    // A. Non-admin VIEW_MESSAGE_BY_ID on uncommitted half-tx offset must be DENIED.
+    let view_half = sign_as(
+        "user-ak",
+        "user-sk",
+        RemotingCommand::new_request(request_code::VIEW_MESSAGE_BY_ID, 1, SerializeType::Json)
+            .with_ext("offset", half_res.commit_log_offset.to_string()),
+    );
+    assert_eq!(
+        rpc(&mut conn, &view_half).await.code,
+        response_code::NO_PERMISSION,
+        "non-admin must not dirty-read uncommitted half-tx records via VIEW_MESSAGE_BY_ID"
+    );
+
+    // B. Non-admin VIEW_MESSAGE_BY_ID on secret-topic with forged RETRY_TOPIC=public-topic must be DENIED.
+    let view_forged = sign_as(
+        "user-ak",
+        "user-sk",
+        RemotingCommand::new_request(request_code::VIEW_MESSAGE_BY_ID, 2, SerializeType::Json)
+            .with_ext("offset", forged_res.commit_log_offset.to_string()),
+    );
+    assert_eq!(
+        rpc(&mut conn, &view_forged).await.code,
+        response_code::NO_PERMISSION,
+        "forged RETRY_TOPIC property on normal topic must not bypass msg.topic ACL"
+    );
+
+    // C. Non-admin VIEW_MESSAGE_BY_ID on %RETRY%victim-cg must check victim-cg SUB perm as well.
+    let view_retry = sign_as(
+        "user-ak",
+        "user-sk",
+        RemotingCommand::new_request(request_code::VIEW_MESSAGE_BY_ID, 3, SerializeType::Json)
+            .with_ext("offset", retry_res.commit_log_offset.to_string()),
+    );
+    assert_eq!(
+        rpc(&mut conn, &view_retry).await.code,
+        response_code::NO_PERMISSION,
+        "VIEW_MESSAGE_BY_ID on %RETRY%victim-cg must enforce SUB permission on victim-cg"
+    );
+
+    // D. GET_CONSUME_STATS with explicit denied topic must return NO_PERMISSION.
+    let stats_denied = sign_as(
+        "user-ak",
+        "user-sk",
+        RemotingCommand::new_request(request_code::GET_CONSUME_STATS, 4, SerializeType::Json)
+            .with_ext("consumerGroup", "shared-cg")
+            .with_ext("topic", "secret-topic"),
+    );
+    assert_eq!(
+        rpc(&mut conn, &stats_denied).await.code,
+        response_code::NO_PERMISSION,
+        "GET_CONSUME_STATS must enforce topic SUB ACL when topic is provided"
+    );
+
+    // E. GET_CONSUME_STATS without topic must filter out unauthorized secret-topic entries.
+    let stats_all = sign_as(
+        "user-ak",
+        "user-sk",
+        RemotingCommand::new_request(request_code::GET_CONSUME_STATS, 5, SerializeType::Json)
+            .with_ext("consumerGroup", "shared-cg"),
+    );
+    let stats_resp = rpc(&mut conn, &stats_all).await;
+    assert_eq!(stats_resp.code, response_code::SUCCESS);
+    let body_text = String::from_utf8_lossy(&stats_resp.body);
+    assert!(body_text.contains("public-topic"), "expected public-topic in {body_text}");
+    assert!(
+        !body_text.contains("secret-topic"),
+        "GET_CONSUME_STATS without topic must not leak unauthorized secret-topic: {body_text}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    br_task.await.unwrap().unwrap();
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

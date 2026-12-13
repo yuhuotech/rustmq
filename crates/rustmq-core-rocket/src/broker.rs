@@ -3055,16 +3055,72 @@ impl RocketMqBroker {
         Ok(dlq_res)
     }
 
+    fn resolve_send_msg_back_topic(
+        orig: &MessageExt,
+        group: Option<&str>,
+        origin_topic: Option<&str>,
+    ) -> BrokerResult<String> {
+        // Reject internal/system staging records (e.g. uncommitted 2PC Half/Op, schedule staging)
+        // and dead-letter topics so CommitLog offsets cannot be used to dirty-read or replay them.
+        if is_system_topic(&orig.topic) || orig.topic.starts_with(DLQ_GROUP_TOPIC_PREFIX) {
+            return Err(BrokerError::InvalidArgument(format!(
+                "cannot send_msg_back internal or DLQ record from topic '{}'",
+                orig.topic
+            )));
+        }
+        if let Some(retry_owner) = orig.topic.strip_prefix(RETRY_GROUP_TOPIC_PREFIX) {
+            if retry_owner.is_empty() {
+                return Err(BrokerError::InvalidArgument(
+                    "malformed %RETRY% topic with empty group".into(),
+                ));
+            }
+            if let Some(caller_group) = group
+                && !caller_group.is_empty()
+                && caller_group != retry_owner
+            {
+                return Err(BrokerError::NoPermission(format!(
+                    "group '{caller_group}' cannot send_msg_back retry record owned by '{retry_owner}'"
+                )));
+            }
+            return orig
+                .properties
+                .get(PROPERTY_RETRY_TOPIC)
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .ok_or_else(|| {
+                    BrokerError::InvalidArgument(format!(
+                        "retry record in '{}' is missing {PROPERTY_RETRY_TOPIC}",
+                        orig.topic
+                    ))
+                });
+        }
+        if !orig.topic.is_empty() {
+            Ok(orig.topic.clone())
+        } else if let Some(t) = origin_topic.filter(|s| !s.is_empty()) {
+            Ok(t.to_string())
+        } else {
+            Err(BrokerError::InvalidArgument(
+                "send_msg_back record has empty topic".into(),
+            ))
+        }
+    }
+
     /// Reads the CommitLog record at `commit_log_offset` and returns its effective target topic
     /// (for ACL verification before mutating retry/DLQ state).
     pub fn peek_message_topic_at(&self, commit_log_offset: i64) -> BrokerResult<String> {
         let orig = self.read_message_at(commit_log_offset, None)?;
-        Ok(orig
-            .properties
-            .get(PROPERTY_RETRY_TOPIC)
-            .or_else(|| orig.properties.get(PROPERTY_REAL_TOPIC))
-            .cloned()
-            .unwrap_or(orig.topic))
+        Self::resolve_send_msg_back_topic(&orig, None, None)
+    }
+
+    /// Reads the CommitLog record at `commit_log_offset`, enforces send-back ownership for `group`,
+    /// and returns its effective logical topic for ACL verification.
+    pub fn peek_message_topic_for_send_back(
+        &self,
+        commit_log_offset: i64,
+        group: &str,
+    ) -> BrokerResult<String> {
+        let orig = self.read_message_at(commit_log_offset, None)?;
+        Self::resolve_send_msg_back_topic(&orig, Some(group), None)
     }
 
     // -------------------------------------------------------------------------
@@ -3076,26 +3132,13 @@ impl RocketMqBroker {
     /// once `reconsumeTimes >= maxReconsumeTimes`.
     pub async fn send_msg_back(&self, req: SendMsgBackRequest) -> BrokerResult<PutMessageResult> {
         let orig = self.read_message_at(req.commit_log_offset, None)?;
+        let orig_topic = Self::resolve_send_msg_back_topic(
+            &orig,
+            Some(&req.group),
+            req.origin_topic.as_deref(),
+        )?;
         let sub_group = self.ensure_subscription_group(&req.group)?;
         let max_reconsume = req.max_reconsume_times.unwrap_or(sub_group.retry_max_times);
-        let orig_topic = orig
-            .properties
-            .get(PROPERTY_RETRY_TOPIC)
-            .or_else(|| {
-                if is_system_topic(&orig.topic) {
-                    orig.properties.get(PROPERTY_REAL_TOPIC)
-                } else {
-                    None
-                }
-            })
-            .cloned()
-            .unwrap_or_else(|| {
-                if !orig.topic.is_empty() {
-                    orig.topic.clone()
-                } else {
-                    req.origin_topic.clone().unwrap_or_default()
-                }
-            });
 
         if req.delay_level < 0 || orig.reconsume_times >= max_reconsume {
             let next_reconsume = orig.reconsume_times.saturating_add(1);
@@ -3652,8 +3695,10 @@ impl RocketMqBroker {
 
     /// Resolves a message by broker offset `MessageId` or `UNIQ_KEY` using `HashIndexLog`.
     pub fn view_message_by_id(&self, topic: Option<&str>, msg_id: &str) -> BrokerResult<MessageExt> {
+        let topic_filter = topic.filter(|t| !t.is_empty());
         if let Ok((_, physical_offset)) = decode_message_id(msg_id)
             && let Ok(msg) = self.read_message_at(physical_offset, None)
+            && topic_filter.is_none_or(|t| msg.topic == t)
         {
             return Ok(msg);
         }
@@ -5224,6 +5269,11 @@ fn validate_topic_name(topic: &str) -> BrokerResult<()> {
         return Err(BrokerError::InvalidArgument(format!(
             "invalid topic name length: '{}'",
             topic
+        )));
+    }
+    if topic == RETRY_GROUP_TOPIC_PREFIX || topic == DLQ_GROUP_TOPIC_PREFIX {
+        return Err(BrokerError::InvalidArgument(format!(
+            "invalid bare retry/DLQ topic name: '{topic}'"
         )));
     }
     if topic.contains('/') || topic.contains('\\') || topic.contains('\0') || topic.contains("..") {

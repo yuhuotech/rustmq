@@ -10,12 +10,13 @@ use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use rustmq_common::Result;
 use rustmq_core_rocket::constants::{
-    AUTO_CREATE_TOPIC_KEY_TOPIC, MESSAGE_TYPE_REPLY, MESSAGE_TYPE_REQUEST, PERM_READ, PERM_WRITE,
-    PROPERTY_CORRELATION_ID, PROPERTY_DLQ_ORIGIN_MESSAGE_ID, PROPERTY_DLQ_ORIGIN_TOPIC,
-    PROPERTY_FIRST_POP_TIME, PROPERTY_INNER_MULTI_DISPATCH, PROPERTY_MESSAGE_REPLY_TO_CLIENT,
-    PROPERTY_MESSAGE_TYPE, PROPERTY_POP_CK, PROPERTY_PRODUCER_GROUP, PROPERTY_REAL_QUEUE_ID,
-    PROPERTY_REAL_TOPIC, PROPERTY_RETRY_TOPIC, RETRY_GROUP_TOPIC_PREFIX,
-    SYS_FLAG_TRANSACTION_COMMIT_TYPE, SYS_FLAG_TRANSACTION_ROLLBACK_TYPE, is_lmq, is_system_topic,
+    AUTO_CREATE_TOPIC_KEY_TOPIC, DLQ_GROUP_TOPIC_PREFIX, MESSAGE_TYPE_REPLY, MESSAGE_TYPE_REQUEST,
+    PERM_READ, PERM_WRITE, PROPERTY_CORRELATION_ID, PROPERTY_DLQ_ORIGIN_MESSAGE_ID,
+    PROPERTY_DLQ_ORIGIN_TOPIC, PROPERTY_FIRST_POP_TIME, PROPERTY_INNER_MULTI_DISPATCH,
+    PROPERTY_MESSAGE_REPLY_TO_CLIENT, PROPERTY_MESSAGE_TYPE, PROPERTY_POP_CK,
+    PROPERTY_PRODUCER_GROUP, PROPERTY_REAL_QUEUE_ID, PROPERTY_REAL_TOPIC, PROPERTY_RETRY_TOPIC,
+    RETRY_GROUP_TOPIC_PREFIX, SYS_FLAG_TRANSACTION_COMMIT_TYPE,
+    SYS_FLAG_TRANSACTION_ROLLBACK_TYPE, is_lmq, is_system_topic,
 };
 use rustmq_core_rocket::{
     AclCredential, BrokerError, BrokerResult, ClientHeartbeat, ConsumerGroupHeartbeat,
@@ -560,8 +561,20 @@ fn authorize_broker_command(broker: &RocketMqBroker, cmd: &RemotingCommand) -> B
                 true,
             )
         }
-        request_code::GET_CONSUME_STATS
-        | request_code::GET_CONSUMER_LIST_BY_GROUP
+        request_code::GET_CONSUME_STATS => {
+            let group = cmd
+                .ext_fields
+                .get("consumerGroup")
+                .map(String::as_str)
+                .unwrap_or("");
+            let topic = cmd
+                .ext_fields
+                .get("topic")
+                .map(String::as_str)
+                .filter(|t| !t.is_empty());
+            broker.authorize_acl(&cmd.ext_fields, &cmd.body, topic, Some(group), false, true)
+        }
+        request_code::GET_CONSUMER_LIST_BY_GROUP
         | request_code::GET_CONSUMER_CONNECTION_LIST
         | request_code::GET_CONSUMER_RUNNING_INFO => {
             let group = cmd
@@ -1206,29 +1219,41 @@ fn handle_view_message_by_id(broker: &RocketMqBroker, cmd: &RemotingCommand) -> 
     match result {
         Ok(msg) => {
             if broker.acl_enabled() {
-                let effective_topic = msg
-                    .properties
-                    .get(PROPERTY_RETRY_TOPIC)
-                    .map(String::as_str)
-                    .or_else(|| {
-                        if is_system_topic(&msg.topic)
-                            || msg.topic.starts_with(RETRY_GROUP_TOPIC_PREFIX)
+                if is_system_topic(&msg.topic) {
+                    // Uncommitted 2PC Half/Op records and internal schedule staging records
+                    // are strictly admin-only.
+                    if let Err(err) = broker.authorize_acl_admin(&cmd.ext_fields, &cmd.body) {
+                        return error_response(cmd, err);
+                    }
+                } else {
+                    let cred = match broker.authenticate_acl_cred(&cmd.ext_fields, &cmd.body) {
+                        Ok(c) => c,
+                        Err(err) => return error_response(cmd, err),
+                    };
+                    // Always check SUB on the physical record topic (for %RETRY%/%DLQ% this
+                    // enforces the owning consumer group's SUB permission; for normal topics
+                    // it prevents client-forged RETRY_TOPIC properties from bypassing ACL).
+                    if let Err(err) = cred.check_permissions(Some(&msg.topic), None, false, true) {
+                        return error_response(cmd, err);
+                    }
+                    if msg.topic.starts_with(RETRY_GROUP_TOPIC_PREFIX)
+                        || msg.topic.starts_with(DLQ_GROUP_TOPIC_PREFIX)
+                    {
+                        let orig_topic = msg
+                            .properties
+                            .get(PROPERTY_RETRY_TOPIC)
+                            .or_else(|| msg.properties.get(PROPERTY_DLQ_ORIGIN_TOPIC))
+                            .or_else(|| msg.properties.get(PROPERTY_REAL_TOPIC))
+                            .map(String::as_str)
+                            .filter(|s| !s.is_empty());
+                        if let Some(effective) = orig_topic
+                            && effective != msg.topic
+                            && let Err(err) =
+                                cred.check_permissions(Some(effective), None, false, true)
                         {
-                            msg.properties.get(PROPERTY_REAL_TOPIC).map(String::as_str)
-                        } else {
-                            None
+                            return error_response(cmd, err);
                         }
-                    })
-                    .unwrap_or(&msg.topic);
-                if let Err(err) = broker.authorize_acl(
-                    &cmd.ext_fields,
-                    &cmd.body,
-                    Some(effective_topic),
-                    None,
-                    false,
-                    true,
-                ) {
-                    return error_response(cmd, err);
+                    }
                 }
             }
             match msg.encode() {
@@ -1417,7 +1442,7 @@ async fn handle_send_msg_back(
         .and_then(|v| v.parse::<i32>().ok());
 
     if broker.acl_enabled() {
-        let real_topic = match broker.peek_message_topic_at(commit_log_offset) {
+        let real_topic = match broker.peek_message_topic_for_send_back(commit_log_offset, &group) {
             Ok(t) => t,
             Err(e) => return error_response(cmd, e),
         };
@@ -2047,10 +2072,29 @@ fn handle_get_consume_stats(broker: &RocketMqBroker, cmd: &RemotingCommand) -> R
         .get("consumerGroup")
         .map(String::as_str)
         .unwrap_or("");
-    let topic = cmd.ext_fields.get("topic").map(String::as_str);
+    let topic = cmd
+        .ext_fields
+        .get("topic")
+        .map(String::as_str)
+        .filter(|t| !t.is_empty());
+    let caller_cred = if broker.acl_enabled() && topic.is_none() {
+        match broker.authenticate_acl_cred(&cmd.ext_fields, &cmd.body) {
+            Ok(c) => Some(c),
+            Err(err) => return error_response(cmd, err),
+        }
+    } else {
+        None
+    };
     let stats = broker.consume_stats(group, topic);
     let mut json_map = serde_json::Map::new();
     for (mq, wrapper) in stats.offset_table {
+        if let Some(ref cred) = caller_cred
+            && cred
+                .check_permissions(Some(&mq.topic), None, false, true)
+                .is_err()
+        {
+            continue;
+        }
         let k = serde_json::to_string(&mq).unwrap_or_default();
         let v = serde_json::to_value(&wrapper).unwrap_or(serde_json::Value::Null);
         json_map.insert(k, v);

@@ -1858,3 +1858,119 @@ async fn upsert_topic_rejects_out_of_range_queue_counts_and_clamps_negative_reco
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn send_msg_back_rejects_half_tx_dlq_and_cross_group_retry_and_view_enforces_topic() {
+    use rustmq_core_rocket::constants::{PROPERTY_RETRY_TOPIC, PROPERTY_TRANSACTION_PREPARED};
+
+    let dir = tempdir().unwrap();
+    let cfg = make_cfg(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    // 1. Prepare an uncommitted 2PC half transaction message (stored under RMQ_SYS_TRANS_HALF_TOPIC).
+    let mut half_req = put_req("secret-tx-topic", Some(0), b"uncommitted-secret");
+    half_req.sys_flag = SYS_FLAG_TRANSACTION_PREPARED_TYPE;
+    half_req
+        .properties
+        .insert(PROPERTY_TRANSACTION_PREPARED.into(), "true".into());
+    let half_res = broker.put_message(half_req).await.unwrap();
+
+    // peek_message_topic_at and send_msg_back MUST reject uncommitted 2PC staging records!
+    assert!(
+        broker.peek_message_topic_at(half_res.commit_log_offset).is_err(),
+        "peek_message_topic_at must reject internal staging/half-tx records"
+    );
+    assert!(
+        broker
+            .send_msg_back(SendMsgBackRequest {
+                commit_log_offset: half_res.commit_log_offset,
+                group: "cg-attacker".into(),
+                delay_level: -1,
+                origin_msg_id: None,
+                origin_topic: None,
+                max_reconsume_times: None,
+            })
+            .await
+            .is_err(),
+        "send_msg_back must reject uncommitted 2PC half-tx CommitLog offsets"
+    );
+
+    // 2. Normal message sent back by group-a creates a %RETRY%group-a record and a %DLQ%group-a record.
+    let norm = broker
+        .put_message(put_req("biz-topic", Some(0), b"biz-data"))
+        .await
+        .unwrap();
+    let dlq_res = broker
+        .send_msg_back(SendMsgBackRequest {
+            commit_log_offset: norm.commit_log_offset,
+            group: "cg-owner".into(),
+            delay_level: -1,
+            origin_msg_id: None,
+            origin_topic: None,
+            max_reconsume_times: None,
+        })
+        .await
+        .unwrap();
+    // DLQ records must not be send_msg_back'd again.
+    assert!(
+        broker.peek_message_topic_at(dlq_res.commit_log_offset).is_err(),
+        "peek_message_topic_at must reject %DLQ% records"
+    );
+    assert!(
+        broker
+            .send_msg_back(SendMsgBackRequest {
+                commit_log_offset: dlq_res.commit_log_offset,
+                group: "cg-other".into(),
+                delay_level: -1,
+                origin_msg_id: None,
+                origin_topic: None,
+                max_reconsume_times: None,
+            })
+            .await
+            .is_err(),
+        "send_msg_back must reject %DLQ% records"
+    );
+
+    // Cross-group %RETRY% hijack: group-b must not send_msg_back group-a's %RETRY% record.
+    let retry_t = retry_topic("cg-owner");
+    broker
+        .upsert_topic(TopicConfig::new(&retry_t, 1, 1))
+        .unwrap();
+    let mut retry_req = put_req(&retry_t, Some(0), b"owner-retry-data");
+    retry_req
+        .properties
+        .insert(PROPERTY_RETRY_TOPIC.into(), "biz-topic".into());
+    let retry_res = broker.put_message(retry_req).await.unwrap();
+    assert!(
+        broker
+            .send_msg_back(SendMsgBackRequest {
+                commit_log_offset: retry_res.commit_log_offset,
+                group: "cg-other".into(),
+                delay_level: -1,
+                origin_msg_id: None,
+                origin_topic: None,
+                max_reconsume_times: None,
+            })
+            .await
+            .is_err(),
+        "send_msg_back must reject cross-group %RETRY% hijack"
+    );
+
+    // 3. view_message_by_id must honor the caller-supplied topic filter even on offset-ID fast path.
+    let err = broker.view_message_by_id(Some("other-topic"), &norm.offset_msg_id);
+    assert!(
+        matches!(err, Err(BrokerError::QueryNotFound(_))),
+        "view_message_by_id must reject offset msgId belonging to a different topic, got: {err:?}"
+    );
+    assert_eq!(
+        broker
+            .view_message_by_id(Some("biz-topic"), &norm.offset_msg_id)
+            .unwrap()
+            .topic,
+        "biz-topic"
+    );
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
