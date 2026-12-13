@@ -1,11 +1,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static NEXT_STREAM_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 use bytes::{BufMut, Bytes, BytesMut};
+use parking_lot::Mutex as SyncMutex;
 use rustmq_common::{Result, RustMqError, now_millis};
 use rustmq_config::FlushPolicy;
 use rustmq_storage::{FixedIndexLog, SegmentLog, SegmentLogConfig};
@@ -61,6 +62,18 @@ pub struct StreamInfo {
     pub total_bytes: u64,
 }
 
+/// Removes a tombstoned stream directory ONLY when the very last `Arc<StreamQueueLog>`
+/// drops and after `log` / `index` file handles declared before it have been released.
+struct StreamDirCleanup(SyncMutex<Option<PathBuf>>);
+
+impl Drop for StreamDirCleanup {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.get_mut().take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
 /// Dedicated per-stream non-destructive append-only log backed by `SegmentLog` + `FixedIndexLog<16>`.
 ///
 /// Each 16-byte index slot stores `(log_offset: u64 BE, timestamp_ms: u64 BE)`, enabling
@@ -79,6 +92,9 @@ pub(crate) struct StreamQueueLog {
     /// Serializes named-publisher sequence deduplication + append + KV commit on this stream.
     pub_dedup_lock: AsyncMutex<()>,
     notify: Arc<Notify>,
+    deleted: AtomicBool,
+    /// Declared LAST so `log` and `index` drop before recursive directory cleanup runs.
+    tombstone_cleanup: StreamDirCleanup,
 }
 
 impl StreamQueueLog {
@@ -115,11 +131,27 @@ impl StreamQueueLog {
             write_lock: AsyncMutex::new(last_ts),
             pub_dedup_lock: AsyncMutex::new(()),
             notify: Arc::new(Notify::new()),
+            deleted: AtomicBool::new(false),
+            tombstone_cleanup: StreamDirCleanup(SyncMutex::new(None)),
         })
     }
 
     pub(crate) fn instance_id(&self) -> u64 {
         self.instance_id
+    }
+
+    pub(crate) fn is_deleted(&self) -> bool {
+        self.deleted.load(Ordering::Acquire)
+    }
+
+    /// Marks this stream instance as deleted, records the renamed tombstone directory for
+    /// deferred cleanup once all in-flight readers/writers release their `Arc`, and wakes waiters.
+    pub(crate) fn mark_deleted(&self, tombstone_dir: Option<PathBuf>) {
+        self.deleted.store(true, Ordering::Release);
+        if let Some(dir) = tombstone_dir {
+            *self.tombstone_cleanup.0.lock() = Some(dir);
+        }
+        self.notify.notify_waiters();
     }
 
     pub(crate) fn pub_dedup_lock(&self) -> &AsyncMutex<()> {
@@ -168,6 +200,12 @@ impl StreamQueueLog {
         // Serialize log + index appends so logical stream offsets match physical log order,
         // and capture timestamp AFTER acquiring the lock so timestamps stay monotonic.
         let mut last_ts = self.write_lock.lock().await;
+        if self.deleted.load(Ordering::Acquire) {
+            return Err(RustMqError::Shutdown(format!(
+                "stream queue '{}/{}' has been deleted",
+                self.vhost, self.name
+            )));
+        }
         let timestamp_ms = now_millis().max(*last_ts);
         let loc = self.log.append(encoded).await?;
         let idx_entry = encode_index_entry(loc.offset, timestamp_ms);

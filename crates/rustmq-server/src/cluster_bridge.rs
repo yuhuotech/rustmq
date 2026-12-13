@@ -639,6 +639,8 @@ mod tests {
                     routing_key: "q-dedup".into(),
                     properties: Box::new(props),
                     body: b"once-only".to_vec(),
+                    message_id: None,
+                    expire_at_ms: None,
                 },
             };
             let bytes = serde_json::to_vec(&env).unwrap();

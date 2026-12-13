@@ -297,6 +297,8 @@ async fn apply_replicated_command_covers_all_variants_and_hooks() {
             routing_key: "rk".into(),
             properties: Box::new(persistent_props),
             body: b"p1".to_vec(),
+            message_id: None,
+            expire_at_ms: None,
         })
         .await
         .unwrap();
@@ -308,6 +310,8 @@ async fn apply_replicated_command_covers_all_variants_and_hooks() {
             routing_key: "rk".into(),
             properties: Box::new(BasicProperties::default()),
             body: b"t2".to_vec(),
+            message_id: None,
+            expire_at_ms: None,
         })
         .await
         .unwrap();
@@ -319,6 +323,8 @@ async fn apply_replicated_command_covers_all_variants_and_hooks() {
             routing_key: "q.stream".into(),
             properties: Box::new(BasicProperties::default()),
             body: b"s1".to_vec(),
+            message_id: None,
+            expire_at_ms: None,
         })
         .await
         .unwrap();
@@ -331,6 +337,8 @@ async fn apply_replicated_command_covers_all_variants_and_hooks() {
             routing_key: "q.missing".into(),
             properties: Box::new(BasicProperties::default()),
             body: b"ignored".to_vec(),
+            message_id: None,
+            expire_at_ms: None,
         })
         .await
         .unwrap();

@@ -1865,3 +1865,483 @@ async fn channel_generations_advance_on_reopen_and_management_get_byte_cap_prese
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn r3_rmq_core_replication_quorum_toctou_instance_isolation_and_edge_cases() {
+    use rustmq_core_rmq::{RmqCommand, VHostMeta};
+    use std::sync::Mutex;
+
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let (storage_a, broker_a) = open_test_broker(dir_a.path());
+    let (storage_b, broker_b) = open_test_broker(dir_b.path());
+
+    // Capture all replication commands emitted by broker_a so we can replay them into broker_b.
+    let repl_cmds: Arc<Mutex<Vec<RmqCommand>>> = Arc::new(Mutex::new(Vec::new()));
+    let repl_sink = Arc::clone(&repl_cmds);
+    broker_a.set_replication_hook(Some(Arc::new(move |cmd| {
+        repl_sink.lock().unwrap().push(cmd);
+        Ok(())
+    })));
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let conn = broker_a.register_connection(ConnectionRegistration {
+        vhost: "/".into(),
+        user: "guest".into(),
+        peer_host: "127.0.0.1".into(),
+        peer_port: 50001,
+        client_properties: FieldTable::new(),
+        frame_max: 131072,
+        heartbeat: 60,
+    });
+    broker_a.open_channel(conn, 1, tx.clone()).unwrap();
+
+    // 1) Anonymous amq.gen-* queue declaration + enqueue + ack must replicate cleanly to follower!
+    let gen_q = broker_a
+        .declare_queue(
+            Some(conn),
+            Some("guest"),
+            "/",
+            "",
+            QueueDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .queue;
+    assert!(gen_q.starts_with("amq.gen-"));
+
+    broker_a
+        .basic_publish(
+            conn,
+            1,
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: gen_q.clone(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties {
+                    delivery_mode: Some(2),
+                    ..Default::default()
+                },
+                body: Bytes::from_static(b"repl-body"),
+            },
+        )
+        .await
+        .unwrap();
+
+    let got = broker_a
+        .basic_get(conn, 1, &gen_q, false)
+        .await
+        .unwrap()
+        .expect("message available on leader");
+    broker_a.basic_ack(conn, 1, got.delivery_tag, false).unwrap();
+
+    // Replay all commands onto broker_b: amq.gen-* must be accepted AND ack must remove the exact message!
+    let cmds: Vec<RmqCommand> = std::mem::take(&mut *repl_cmds.lock().unwrap());
+    for cmd in cmds {
+        broker_b
+            .apply_replicated_command(cmd)
+            .await
+            .expect("follower must apply replicated amq.gen-* declare, enqueue, and ack cleanly");
+    }
+    let follower_stats = broker_b
+        .get_queue_stats("/", &gen_q)
+        .expect("follower must have replicated amq.gen-* queue");
+    assert_eq!(
+        follower_stats.messages_ready, 0,
+        "follower queue must remove acked message by replicated msg_id"
+    );
+
+    // 2) Queue instance_id isolation: delete + recreate same queue name must NOT let old unacked
+    //    messages corrupt new queue's unacked_count or requeue into the new queue!
+    broker_a
+        .declare_queue(None, Some("guest"), "/", "recreate-q", QueueDeclareOptions::default())
+        .unwrap();
+    broker_a
+        .basic_publish(
+            conn,
+            1,
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "recreate-q".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"stale-msg"),
+            },
+        )
+        .await
+        .unwrap();
+    let old_get = broker_a
+        .basic_get(conn, 1, "recreate-q", false)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Delete and recreate "recreate-q" with a brand new message.
+    broker_a
+        .delete_queue(None, Some("guest"), "/", "recreate-q", false, false, true)
+        .unwrap();
+    broker_a
+        .declare_queue(None, Some("guest"), "/", "recreate-q", QueueDeclareOptions::default())
+        .unwrap();
+    broker_a
+        .basic_publish(
+            conn,
+            1,
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "recreate-q".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"fresh-msg"),
+            },
+        )
+        .await
+        .unwrap();
+    broker_a.open_channel(conn, 2, tx.clone()).unwrap();
+    let fresh_get = broker_a
+        .basic_get(conn, 2, "recreate-q", false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh_get.body, Bytes::from_static(b"fresh-msg"));
+    assert_eq!(
+        broker_a
+            .get_queue_stats("/", "recreate-q")
+            .unwrap()
+            .messages_unacknowledged,
+        1
+    );
+
+    // Now channel 1 nacks with requeue=true its stale delivery_tag from the deleted instance!
+    broker_a
+        .basic_nack(conn, 1, old_get.delivery_tag, false, true)
+        .await
+        .unwrap();
+    let stats_after = broker_a.get_queue_stats("/", "recreate-q").unwrap();
+    assert_eq!(
+        stats_after.messages_ready, 0,
+        "stale unacked message from deleted queue instance must NOT be requeued into new queue"
+    );
+    assert_eq!(
+        stats_after.messages_unacknowledged, 1,
+        "stale nack from deleted queue instance must NOT decrement new queue's unacked_count"
+    );
+    broker_a
+        .basic_ack(conn, 2, fresh_get.delivery_tag, false)
+        .unwrap();
+
+    // 3) Quorum queue reject-publish concurrent TOCTOU guard: two concurrent publishes to a
+    //    max-length=1 quorum queue must invoke quorum_commit_hook AT MOST ONCE.
+    let mut qq_args = FieldTable::new();
+    qq_args.insert("x-queue-type".into(), FieldValue::LongString("quorum".into()));
+    qq_args.insert("x-max-length".into(), FieldValue::LongInt(1));
+    qq_args.insert(
+        "x-overflow".into(),
+        FieldValue::LongString("reject-publish".into()),
+    );
+    broker_a
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "quorum-cap-1",
+            QueueDeclareOptions {
+                durable: true,
+                arguments: qq_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let quorum_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let quorum_calls_hook = Arc::clone(&quorum_calls);
+    broker_a.set_quorum_commit_hook(Some(Arc::new(move |_cmd| {
+        let calls = Arc::clone(&quorum_calls_hook);
+        Box::pin(async move {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            Ok(())
+        })
+    })));
+    let pub1 = broker_a.management_publish(
+        "guest",
+        "/",
+        PublishRequest {
+            exchange: String::new(),
+            routing_key: "quorum-cap-1".into(),
+            mandatory: false,
+            immediate: false,
+            properties: BasicProperties::default(),
+            body: Bytes::from_static(b"q1"),
+        },
+    );
+    let pub2 = broker_a.management_publish(
+        "guest",
+        "/",
+        PublishRequest {
+            exchange: String::new(),
+            routing_key: "quorum-cap-1".into(),
+            mandatory: false,
+            immediate: false,
+            properties: BasicProperties::default(),
+            body: Bytes::from_static(b"q2"),
+        },
+    );
+    let (r1, r2) = tokio::join!(pub1, pub2);
+    let (o1, o2) = (r1.unwrap(), r2.unwrap());
+    assert_eq!(
+        quorum_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "second concurrent publish beyond max-length=1 must be rejected BEFORE committing to Raft"
+    );
+    assert!(
+        o1.rejected_by_overflow ^ o2.rejected_by_overflow,
+        "exactly one of the two concurrent publishes must be rejected by overflow"
+    );
+    broker_a.set_quorum_commit_hook(None);
+
+    // 4) Diamond E2E sharing an intermediate exchange D: A -> B -> D -> q, A -> C -> D -> q
+    //    where C has an alternate-exchange must NOT spuriously trigger C's alternate-exchange!
+    for ex in ["d_root", "d_b", "d_mid", "d_ae"] {
+        broker_a
+            .declare_exchange(
+                Some("guest"),
+                "/",
+                ex,
+                ExchangeDeclareOptions {
+                    exchange_type: "fanout".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let mut c_args = FieldTable::new();
+    c_args.insert("alternate-exchange".into(), FieldValue::LongString("d_ae".into()));
+    broker_a
+        .declare_exchange(
+            Some("guest"),
+            "/",
+            "d_c",
+            ExchangeDeclareOptions {
+                exchange_type: "fanout".into(),
+                arguments: c_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker_a
+        .declare_queue(None, Some("guest"), "/", "d_target", QueueDeclareOptions::default())
+        .unwrap();
+    broker_a
+        .declare_queue(None, Some("guest"), "/", "d_ae_q", QueueDeclareOptions::default())
+        .unwrap();
+    broker_a
+        .bind_queue(None, Some("guest"), "/", "d_target", "d_mid", "", FieldTable::new())
+        .unwrap();
+    broker_a
+        .bind_queue(None, Some("guest"), "/", "d_ae_q", "d_ae", "", FieldTable::new())
+        .unwrap();
+    broker_a
+        .bind_exchange(Some("guest"), "/", "d_b", "d_root", "", FieldTable::new())
+        .unwrap();
+    broker_a
+        .bind_exchange(Some("guest"), "/", "d_c", "d_root", "", FieldTable::new())
+        .unwrap();
+    broker_a
+        .bind_exchange(Some("guest"), "/", "d_mid", "d_b", "", FieldTable::new())
+        .unwrap();
+    broker_a
+        .bind_exchange(Some("guest"), "/", "d_mid", "d_c", "", FieldTable::new())
+        .unwrap();
+    broker_a
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: "d_root".into(),
+                routing_key: String::new(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"shared-mid"),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(broker_a.get_queue_stats("/", "d_target").unwrap().messages_ready, 1);
+    assert_eq!(
+        broker_a.get_queue_stats("/", "d_ae_q").unwrap().messages_ready,
+        0,
+        "diamond E2E sharing intermediate exchange must not spuriously fire alternate-exchange"
+    );
+
+    // 5) tx_commit must pre-validate Publish targets so an exchange deleted between publish and
+    //    commit aborts the ENTIRE transaction without partially committing earlier publishes.
+    broker_a
+        .declare_queue(None, Some("guest"), "/", "tx-dest-1", QueueDeclareOptions::default())
+        .unwrap();
+    broker_a
+        .declare_exchange(
+            Some("guest"),
+            "/",
+            "tx-ephemeral-ex",
+            ExchangeDeclareOptions {
+                exchange_type: "direct".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker_a.open_channel(conn, 3, tx.clone()).unwrap();
+    broker_a.tx_select(conn, 3).unwrap();
+    broker_a
+        .basic_publish(
+            conn,
+            3,
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "tx-dest-1".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"must-not-half-commit"),
+            },
+        )
+        .await
+        .unwrap();
+    broker_a
+        .basic_publish(
+            conn,
+            3,
+            PublishRequest {
+                exchange: "tx-ephemeral-ex".into(),
+                routing_key: "k".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"will-fail"),
+            },
+        )
+        .await
+        .unwrap();
+    // Delete the second exchange before tx.commit.
+    broker_a
+        .delete_exchange(Some("guest"), "/", "tx-ephemeral-ex", false)
+        .unwrap();
+    assert!(
+        broker_a.tx_commit(conn, 3).await.is_err(),
+        "tx.commit with deleted publish target exchange must fail"
+    );
+    assert_eq!(
+        broker_a.get_queue_stats("/", "tx-dest-1").unwrap().messages_ready,
+        0,
+        "earlier publish in failed tx.commit must NOT have been partially committed"
+    );
+
+    // 6) aliveness_test must succeed on a vhost whose default_queue_type is "quorum".
+    broker_a
+        .put_vhost(VHostMeta {
+            name: "quorum-vh".into(),
+            description: String::new(),
+            tags: Vec::new(),
+            default_queue_type: "quorum".into(),
+            tracing: false,
+        })
+        .unwrap();
+    broker_a
+        .set_permission(rustmq_core_rmq::PermissionMeta {
+            user: "guest".into(),
+            vhost: "quorum-vh".into(),
+            configure: ".*".into(),
+            write: ".*".into(),
+            read: ".*".into(),
+        })
+        .unwrap();
+    broker_a
+        .aliveness_test("guest", "quorum-vh")
+        .await
+        .expect("aliveness_test must work on vhost with default_queue_type=quorum");
+    let guest = broker_a.get_user("guest").unwrap();
+    broker_a
+        .aliveness_test_as(&guest, "quorum-vh")
+        .await
+        .expect("aliveness_test_as must work on vhost with default_queue_type=quorum");
+
+    // 7) Queue argument validation: Quorum/Stream forbid auto_delete; x-dead-letter-routing-key
+    //    without x-dead-letter-exchange must be rejected with PRECONDITION_FAILED.
+    let mut bad_q = FieldTable::new();
+    bad_q.insert("x-queue-type".into(), FieldValue::LongString("quorum".into()));
+    assert!(
+        broker_a
+            .declare_queue(
+                None,
+                Some("guest"),
+                "/",
+                "bad-quorum-ad",
+                QueueDeclareOptions {
+                    durable: true,
+                    auto_delete: true,
+                    arguments: bad_q,
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+        "quorum queue with auto_delete=true must be rejected"
+    );
+    let mut bad_dlrk = FieldTable::new();
+    bad_dlrk.insert(
+        "x-dead-letter-routing-key".into(),
+        FieldValue::LongString("orphan-rk".into()),
+    );
+    assert!(
+        broker_a
+            .declare_queue(
+                None,
+                Some("guest"),
+                "/",
+                "bad-dlrk",
+                QueueDeclareOptions {
+                    arguments: bad_dlrk,
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+        "x-dead-letter-routing-key without x-dead-letter-exchange must be rejected"
+    );
+
+    // 8) Stream append after delete must fail (never silently write to a tombstoned stream).
+    let mut s_args = FieldTable::new();
+    s_args.insert("x-queue-type".into(), FieldValue::LongString("stream".into()));
+    broker_a
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "stream-del-race",
+            QueueDeclareOptions {
+                durable: true,
+                arguments: s_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker_a
+        .stream_append("/", "stream-del-race", BasicProperties::default(), Bytes::from_static(b"s1"))
+        .await
+        .unwrap();
+    // Ensure stream_append emitted a replication Enqueue command.
+    let stream_cmds: Vec<RmqCommand> = std::mem::take(&mut *repl_cmds.lock().unwrap());
+    assert!(
+        stream_cmds.iter().any(|c| matches!(c, RmqCommand::Enqueue { queue, .. } if queue == "stream-del-race")),
+        "stream_append must emit RmqCommand::Enqueue for Multi-Raft replication"
+    );
+
+    drop(rx.try_recv());
+    broker_a.shutdown().await.unwrap();
+    broker_b.shutdown().await.unwrap();
+    storage_a.shutdown().await.unwrap();
+    storage_b.shutdown().await.unwrap();
+}

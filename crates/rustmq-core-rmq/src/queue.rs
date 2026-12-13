@@ -1,5 +1,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_QUEUE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 use bytes::Bytes;
 use rustmq_common::now_millis;
@@ -413,7 +416,29 @@ impl PriorityMessageStore {
         if self.len == 0 {
             return None;
         }
-        if let Some(pos) = self.fifo.iter().position(&mut pred) {
+
+        // Check highest-priority bucket first so higher-priority messages are never overtaken by
+        // priority-0 items in `fifo` (matching `pop_front` semantics).
+        let mut matched_bucket: Option<(u8, usize, u64)> = None;
+        for (&prio, q) in self.buckets.iter().rev() {
+            if let Some(pos) = q.iter().position(&mut pred) {
+                matched_bucket = Some((prio, pos, q[pos].msg_id));
+                break;
+            }
+        }
+
+        let take_from_fifo = match matched_bucket {
+            Some((prio, _, _)) if prio > 0 => None,
+            Some((0, _, bucket_msg_id)) => self
+                .fifo
+                .iter()
+                .position(&mut pred)
+                .filter(|&fpos| self.fifo[fpos].msg_id <= bucket_msg_id),
+            Some(_) => unreachable!(),
+            None => self.fifo.iter().position(&mut pred),
+        };
+
+        if let Some(pos) = take_from_fifo {
             let item = self.fifo.remove(pos)?;
             self.len -= 1;
             self.total_bytes = self.total_bytes.saturating_sub(item.storage.body_len());
@@ -421,14 +446,7 @@ impl PriorityMessageStore {
             return Some(item);
         }
 
-        let mut matched_key: Option<(u8, usize)> = None;
-        for (&prio, q) in self.buckets.iter().rev() {
-            if let Some(pos) = q.iter().position(&mut pred) {
-                matched_key = Some((prio, pos));
-                break;
-            }
-        }
-        let (prio, pos) = matched_key?;
+        let (prio, pos, _) = matched_bucket?;
         let item = self.buckets.get_mut(&prio)?.remove(pos)?;
         if self.buckets.get(&prio).is_some_and(VecDeque::is_empty) {
             self.buckets.remove(&prio);
@@ -443,9 +461,15 @@ impl PriorityMessageStore {
 /// Live runtime state of a RabbitMQ queue.
 #[derive(Debug)]
 pub struct QueueRuntime {
+    /// Monotonic identifier distinguishing queue instances across delete-and-recreate cycles.
+    pub instance_id: u64,
     pub meta: QueueMeta,
     pub store: PriorityMessageStore,
     pub unacked_count: usize,
+    /// In-flight Quorum publishes currently awaiting Raft commit, counted against
+    /// `x-overflow: reject-publish` limits to eliminate concurrent TOCTOU split-brain.
+    pub pending_quorum_enqueues: usize,
+    pub pending_quorum_bytes: usize,
     pub consumers: Vec<ConsumerEntry>,
     pub next_consumer_idx: usize,
     pub had_consumers: bool,
@@ -463,9 +487,12 @@ pub struct QueueRuntime {
 impl QueueRuntime {
     pub fn new(meta: QueueMeta) -> Self {
         Self {
+            instance_id: NEXT_QUEUE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             meta,
             store: PriorityMessageStore::default(),
             unacked_count: 0,
+            pending_quorum_enqueues: 0,
+            pending_quorum_bytes: 0,
             consumers: Vec::new(),
             next_consumer_idx: 0,
             had_consumers: false,
@@ -752,5 +779,46 @@ mod tests {
         store.push_back(make(11, 0), 0);
         assert_eq!(store.pop_oldest().unwrap().msg_id, 10);
         assert_eq!(store.pop_oldest().unwrap().msg_id, 11);
+    }
+
+    #[test]
+    fn priority_store_pop_first_matching_respects_priority_before_fifo() {
+        use super::{InMemoryPayload, MessageStorage, PriorityMessageStore, QueueItem};
+        let make = |msg_id: u64, priority: u8, conn: u64| QueueItem {
+            msg_id,
+            exchange: String::new(),
+            routing_key: String::new(),
+            priority,
+            redelivered: false,
+            delivery_count: 0,
+            origin_connection_id: Some(conn),
+            enqueue_ts_ms: 0,
+            expire_at_ms: None,
+            persisted_in_kv: false,
+            storage: MessageStorage::Memory(std::sync::Arc::new(InMemoryPayload {
+                properties: BasicProperties::default(),
+                body: bytes::Bytes::from_static(b"x"),
+            })),
+        };
+
+        let mut store = PriorityMessageStore::default();
+        // Low-priority item lands in fifo (max_priority=0), high-priority item lands in bucket[5].
+        store.push_back(make(1, 0, 20), 0);
+        store.push_back(make(2, 5, 20), 5);
+        // Both match the predicate; priority 5 MUST be popped before fifo priority 0.
+        let first = store
+            .pop_first_matching(|it| it.origin_connection_id != Some(10))
+            .unwrap();
+        assert_eq!(first.msg_id, 2, "higher priority bucket item must precede fifo item");
+        let second = store
+            .pop_first_matching(|it| it.origin_connection_id != Some(10))
+            .unwrap();
+        assert_eq!(second.msg_id, 1);
+
+        // When priority 0 exists in both fifo and bucket[0], smaller msg_id wins.
+        store.push_back(make(10, 0, 20), 5); // bucket[0]
+        store.push_back(make(11, 0, 20), 0); // fifo
+        assert_eq!(store.pop_first_matching(|_| true).unwrap().msg_id, 10);
+        assert_eq!(store.pop_first_matching(|_| true).unwrap().msg_id, 11);
     }
 }

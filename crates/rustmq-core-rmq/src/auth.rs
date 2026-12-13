@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use parking_lot::RwLock;
 use rustmq_config::JwtAuthConfig;
@@ -35,13 +35,16 @@ fn hash_password_with_salt(salt: &[u8], password: &str) -> String {
 }
 
 /// Verify a plaintext password against a stored salted SHA-256 hash using constant-time comparison.
+/// Supports both RustMQ's 72-char hex encoding and RabbitMQ's standard Base64 encoding of
+/// `salt[4] || sha256(salt || password)`.
 pub fn verify_password(password: &str, stored_hash: &str) -> bool {
-    let Some(raw) = decode_hex(stored_hash) else {
-        return false;
+    let raw = match decode_hex(stored_hash) {
+        Some(bytes) if bytes.len() == 36 => bytes,
+        _ => match STANDARD.decode(stored_hash) {
+            Ok(bytes) if bytes.len() == 36 => bytes,
+            _ => return false,
+        },
     };
-    if raw.len() != 36 {
-        return false;
-    }
     let salt = &raw[..4];
     let expected = &raw[4..];
     let mut input = Vec::with_capacity(4 + password.len());
@@ -477,6 +480,18 @@ fn parse_seq(chars: &[char], pos: &mut usize, depth: usize) -> Result<RegexExpr,
                         max: Some(1),
                     };
                 }
+                '{' => {
+                    if let Some((min, max)) = parse_bounded_quantifier(chars, pos)? {
+                        if *pos < chars.len() && chars[*pos] == '?' {
+                            *pos += 1;
+                        }
+                        atom = RegexExpr::Repeat {
+                            inner: Box::new(atom),
+                            min,
+                            max,
+                        };
+                    }
+                }
                 _ => {}
             }
         }
@@ -487,6 +502,73 @@ fn parse_seq(chars: &[char], pos: &mut usize, depth: usize) -> Result<RegexExpr,
     } else {
         Ok(RegexExpr::Seq(items))
     }
+}
+
+/// Parses `{m}`, `{m,}`, or `{m,n}` starting at `*pos` (pointing to `'{'`).
+///
+/// - Returns `Ok(Some((min, max)))` and advances `*pos` past `'}'` on a valid quantifier.
+/// - Returns `Ok(None)` without advancing `*pos` if the brace sequence is not numeric syntax
+///   (matching PCRE / Erlang `re`, where e.g. `{foo}` is treated literally).
+/// - Returns `Err(())` for invalid numeric bounds (`min > max` or exceeding `MAX_NFA_STATES`).
+fn parse_bounded_quantifier(
+    chars: &[char],
+    pos: &mut usize,
+) -> Result<Option<(usize, Option<usize>)>, ()> {
+    let mut p = *pos + 1;
+    let min_start = p;
+    let mut min: usize = 0;
+    let mut min_overflow = false;
+    while p < chars.len() && chars[p].is_ascii_digit() {
+        let d = (chars[p] as u8 - b'0') as usize;
+        match min.checked_mul(10).and_then(|v| v.checked_add(d)) {
+            Some(v) if v <= MAX_NFA_STATES => min = v,
+            _ => min_overflow = true,
+        }
+        p += 1;
+    }
+    if p == min_start || p >= chars.len() {
+        return Ok(None);
+    }
+    if chars[p] == '}' {
+        if min_overflow {
+            return Err(());
+        }
+        *pos = p + 1;
+        return Ok(Some((min, Some(min))));
+    }
+    if chars[p] != ',' {
+        return Ok(None);
+    }
+    p += 1;
+    if p >= chars.len() {
+        return Ok(None);
+    }
+    if chars[p] == '}' {
+        if min_overflow {
+            return Err(());
+        }
+        *pos = p + 1;
+        return Ok(Some((min, None)));
+    }
+    let max_start = p;
+    let mut max: usize = 0;
+    let mut max_overflow = false;
+    while p < chars.len() && chars[p].is_ascii_digit() {
+        let d = (chars[p] as u8 - b'0') as usize;
+        match max.checked_mul(10).and_then(|v| v.checked_add(d)) {
+            Some(v) if v <= MAX_NFA_STATES => max = v,
+            _ => max_overflow = true,
+        }
+        p += 1;
+    }
+    if p == max_start || p >= chars.len() || chars[p] != '}' {
+        return Ok(None);
+    }
+    if min_overflow || max_overflow || max < min {
+        return Err(());
+    }
+    *pos = p + 1;
+    Ok(Some((min, Some(max))))
 }
 
 fn parse_atom(chars: &[char], pos: &mut usize, depth: usize) -> Result<RegexExpr, ()> {
@@ -1155,5 +1237,53 @@ mod tests {
         };
         assert!(jwt_has_vhost_access(&wild_jwt, "/"));
         assert!(jwt_has_permission(&wild_jwt, "prod", "orders", JwtPermAction::Read));
+    }
+
+    #[test]
+    fn verify_password_supports_rabbitmq_standard_base64_hashes() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+
+        let salt = [0x12u8, 0x34, 0x56, 0x78];
+        let mut input = Vec::new();
+        input.extend_from_slice(&salt);
+        input.extend_from_slice(b"rabbit-pass");
+        let digest = sha256(&input);
+        let mut raw = Vec::with_capacity(36);
+        raw.extend_from_slice(&salt);
+        raw.extend_from_slice(&digest);
+        let b64_hash = STANDARD.encode(&raw);
+
+        assert!(
+            verify_password("rabbit-pass", &b64_hash),
+            "RabbitMQ standard Base64 salted SHA-256 hash must verify"
+        );
+        assert!(!verify_password("wrong-pass", &b64_hash));
+    }
+
+    #[test]
+    fn regex_supports_bounded_quantifiers_and_bounds_expansion() {
+        assert!(regex_is_match(r"^orders-[0-9]{4}$", "orders-2026"));
+        assert!(!regex_is_match(r"^orders-[0-9]{4}$", "orders-202"));
+        assert!(!regex_is_match(r"^orders-[0-9]{4}$", "orders-20265"));
+
+        assert!(regex_is_match(r"^a{2,}$", "aa"));
+        assert!(regex_is_match(r"^a{2,}$", "aaaaa"));
+        assert!(!regex_is_match(r"^a{2,}$", "a"));
+
+        assert!(regex_is_match(r"^x{1,3}y$", "xy"));
+        assert!(regex_is_match(r"^x{1,3}y$", "xxxy"));
+        assert!(!regex_is_match(r"^x{1,3}y$", "y"));
+        assert!(!regex_is_match(r"^x{1,3}y$", "xxxxy"));
+
+        assert!(regex_is_match(r"^a{0,2}?b$", "b"));
+        assert!(regex_is_match(r"^a{0,2}?b$", "aab"));
+
+        // Invalid range min > max must fail closed.
+        assert!(!regex_is_match(r"^a{5,2}$", "aaa"));
+        // Malformed brace sequence treated literally (matching PCRE / Erlang re).
+        assert!(regex_is_match(r"^a{foo}$", "a{foo}"));
+        // Huge bounded quantifier explosion must fail closed cleanly via MAX_NFA_STATES.
+        assert!(!regex_is_match(r"^((((a{10}){10}){10}){10})$", "aaaa"));
     }
 }

@@ -1833,6 +1833,8 @@ async fn rmq_core_exclusive_cleanup_stream_guards_policy_types_quorum_overflow_n
             routing_key: "rep.nack".into(),
             properties: Box::new(BasicProperties::default()),
             body: b"drop-me".to_vec(),
+            message_id: None,
+            expire_at_ms: None,
         })
         .await
         .unwrap();

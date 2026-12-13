@@ -766,6 +766,10 @@ pub enum RmqCommand {
         routing_key: String,
         properties: Box<BasicProperties>,
         body: Vec<u8>,
+        #[serde(default)]
+        message_id: Option<u64>,
+        #[serde(default)]
+        expire_at_ms: Option<u64>,
     },
     Ack {
         vhost: String,
