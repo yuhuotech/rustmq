@@ -1,6 +1,6 @@
 //! MQTT 3.1 / 3.1.1 / 5.0 TCP server backed directly by `RabbitMqBroker` (RabbitMQ MQTT semantics).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -549,9 +549,16 @@ impl MqttServerState {
         })
     }
 
-    fn is_active_owner(&self, vhost: &str, client_id: &str, token: u64) -> bool {
+    fn with_active_owner<F>(&self, vhost: &str, client_id: &str, token: u64, f: F) -> bool
+    where
+        F: FnOnce(),
+    {
         self.with_existing_client_slot(vhost, client_id, |slot| {
-            slot.active.as_ref().is_some_and(|a| a.token == token)
+            if slot.active.as_ref().is_some_and(|a| a.token == token) {
+                f();
+                return true;
+            }
+            false
         })
         .is_some_and(|(_, owned)| owned)
     }
@@ -615,7 +622,7 @@ impl MqttServerState {
                     slot.active = None;
                     (true, slot.persistent.is_none())
                 } else {
-                    (false, false)
+                    (false, slot.active.is_none() && slot.persistent.is_none())
                 }
             })
         else {
@@ -660,7 +667,7 @@ impl MqttServerState {
                     }
                     (true, slot.active.is_none() && slot.persistent.is_none())
                 } else {
-                    (false, false)
+                    (false, slot.active.is_none() && slot.persistent.is_none())
                 }
             })
         else {
@@ -1044,7 +1051,10 @@ where
         .then(|| connect.properties.receive_maximum.filter(|&v| v > 0))
         .flatten();
     if let Some(recv_max) = client_receive_maximum {
-        let _ = broker.set_qos(conn_id, CHANNEL_ID, 0, recv_max, false);
+        // Use `global = true` so dynamic `set_qos` adjustments immediately take effect on the
+        // already-attached `QOS1_CONSUMER_TAG` (`QOS0_CONSUMER_TAG` is `no_ack = true` and does
+        // not occupy `ch.unacked`).
+        let _ = broker.set_qos(conn_id, CHANNEL_ID, 0, recv_max, true);
     }
     let mut force_close_rx = broker.subscribe_connection_close(conn_id);
 
@@ -1207,6 +1217,7 @@ where
         inbound_qos2,
         outbound_qos1: HashMap::new(),
         outbound_qos2,
+        pending_retained: VecDeque::new(),
         next_packet_id: restored_next_packet_id,
         will: connect.will,
         broker: Arc::clone(&broker),
@@ -1227,56 +1238,76 @@ where
         .await?;
     }
 
-    // Re-attach durable QoS 1/2 consumer (and restore any persisted QoS 0 bindings) AFTER CONNACK
-    // so queued offline messages arrive strictly after CONNACK!
+    // Re-attach durable QoS 1/2 consumer (and restore any persisted QoS 0 bindings) atomically
+    // under `ClientSlot` ownership so a connection superseded during CONNACK/PUBREL writes can
+    // NEVER resurrect deleted durable queues or attach a competing consumer.
     let restored_qos0_filters: Vec<String> = session
         .subscriptions
         .iter()
         .filter(|(_, s)| s.qos == QoS::AtMostOnce)
         .map(|(f, _)| f.clone())
         .collect();
-    if !restored_qos0_filters.is_empty() {
-        if let Err(e) = session.ensure_qos0_queue() {
-            warn!(
-                client_id = %client_id,
-                error = %e,
-                "failed to re-declare persistent MQTT qos0 queue"
-            );
-        } else {
-            for filter in &restored_qos0_filters {
-                let amqp_key = mqtt_filter_to_amqp_binding_key(filter);
-                let _ = broker.bind_queue(
-                    Some(conn_id),
-                    Some(&username),
-                    &vhost,
-                    &qos0_queue,
-                    MQTT_EXCHANGE,
-                    &amqp_key,
-                    FieldTable::new(),
-                );
-            }
-            if let Err(e) = session.ensure_qos0_consumer() {
-                warn!(
-                    client_id = %client_id,
-                    error = %e,
-                    "failed to re-attach persistent MQTT qos0 consumer"
-                );
-            }
-        }
-    }
-
-    if (restore_qos1_queue
+    let needs_qos1_restore = restore_qos1_queue
         || session
             .subscriptions
             .values()
-            .any(|s| s.qos >= QoS::AtLeastOnce))
-        && let Err(e) = session.ensure_qos1_queue_and_consumer()
-    {
-        warn!(
+            .any(|s| s.qos >= QoS::AtLeastOnce);
+    let still_owner_on_restore = state.with_active_owner(&vhost, &client_id, session_token, || {
+        if !restored_qos0_filters.is_empty() {
+            if let Err(e) = session.ensure_qos0_queue() {
+                warn!(
+                    client_id = %client_id,
+                    error = %e,
+                    "failed to re-declare persistent MQTT qos0 queue"
+                );
+            } else {
+                for filter in &restored_qos0_filters {
+                    let amqp_key = mqtt_filter_to_amqp_binding_key(filter);
+                    let _ = broker.bind_queue(
+                        Some(conn_id),
+                        Some(&username),
+                        &vhost,
+                        &qos0_queue,
+                        MQTT_EXCHANGE,
+                        &amqp_key,
+                        FieldTable::new(),
+                    );
+                }
+                if let Err(e) = session.ensure_qos0_consumer() {
+                    warn!(
+                        client_id = %client_id,
+                        error = %e,
+                        "failed to re-attach persistent MQTT qos0 consumer"
+                    );
+                }
+            }
+        }
+
+        if needs_qos1_restore && let Err(e) = session.ensure_qos1_queue_and_consumer() {
+            warn!(
+                client_id = %client_id,
+                error = %e,
+                "failed to re-attach persistent MQTT qos1 queue"
+            );
+        }
+    });
+    if !still_owner_on_restore || *kick_rx.borrow() {
+        debug!(
             client_id = %client_id,
-            error = %e,
-            "failed to re-attach persistent MQTT qos1 queue"
+            "MQTT connection superseded before attaching restored queues/consumers"
         );
+        if version.is_v5() {
+            let _ = write_packet_out(
+                &mut writer,
+                &MqttPacket::Disconnect(DisconnectPacket {
+                    reason_code: reason_v5::SESSION_TAKEN_OVER,
+                    properties: MqttProperties::default(),
+                }),
+                version,
+            )
+            .await;
+        }
+        return Ok(());
     }
 
     // 7. Main event loop (client packets, broker deliveries, keepalive watchdog, shutdown, takeover).
@@ -1295,6 +1326,20 @@ where
     'session_loop: loop {
         // First drain any already-buffered complete packets in read_buf.
         loop {
+            if *kick_rx.borrow() {
+                if version.is_v5() {
+                    let _ = write_packet_out(
+                        &mut writer,
+                        &MqttPacket::Disconnect(DisconnectPacket {
+                            reason_code: reason_v5::SESSION_TAKEN_OVER,
+                            properties: MqttProperties::default(),
+                        }),
+                        version,
+                    )
+                    .await;
+                }
+                break 'session_loop;
+            }
             match try_decode_packet(&mut read_buf, version) {
                 Ok(Some(packet)) => {
                     if keep_alive_secs > 0 {
@@ -1715,6 +1760,7 @@ struct MqttSession {
     inbound_qos2: HashMap<u16, PendingInboundQos2>,
     outbound_qos1: HashMap<u16, Option<u64>>,
     outbound_qos2: HashMap<u16, OutboundQos2State>,
+    pending_retained: VecDeque<(RetainedMessage, QoS, Option<u32>)>,
     next_packet_id: u16,
     will: Option<LastWill>,
     broker: Arc<RabbitMqBroker>,
@@ -1722,14 +1768,14 @@ struct MqttSession {
 }
 
 impl MqttSession {
-    /// Synchronizes the underlying AMQP channel prefetch & flow gate with MQTT 5.0 §4.9
+    /// Synchronizes the underlying AMQP channel global prefetch & flow gate with MQTT 5.0 §4.9
     /// Receive Maximum accounting.
     ///
-    /// Broker `basic_qos(prefetch)` counts deliveries still unacked on the AMQP channel; however,
-    /// QoS 2 deliveries in `AwaitPubComp` (already acked in AMQP upon `PUBREC`) and retained
-    /// QoS 1/2 deliveries (`delivery_tag = None`) also occupy the client's send quota until
-    /// `PUBCOMP` / `PUBACK`. Subtracting these non-broker in-flight items from `receive_maximum`
-    /// ensures total outbound QoS 1+2 in-flight packets never exceed `client_receive_maximum`.
+    /// Channel `global_prefetch_count` (`set_qos(..., global = true)`) dynamically governs the
+    /// active `QOS1_CONSUMER_TAG` on every dispatch (`QOS0_CONSUMER_TAG` is `no_ack = true` and
+    /// never enters `ch.unacked`). Subtracting non-broker in-flight items (`AwaitPubComp` and
+    /// retained QoS 1/2 publishes) — and pausing broker dispatch while `pending_retained` is
+    /// queued — ensures total outbound QoS 1+2 in-flight packets never exceed `Receive Maximum`.
     fn refresh_receive_maximum_flow(&mut self) {
         let Some(rm) = self.client_receive_maximum else {
             return;
@@ -1750,7 +1796,11 @@ impl MqttSession {
                     )
                 })
                 .count();
-        let remaining_broker_quota = usize::from(rm).saturating_sub(non_broker_inflight);
+        let remaining_broker_quota = if !self.pending_retained.is_empty() {
+            0
+        } else {
+            usize::from(rm).saturating_sub(non_broker_inflight)
+        };
         if remaining_broker_quota == 0 {
             if !self.channel_flow_paused
                 && self
@@ -1765,7 +1815,7 @@ impl MqttSession {
             if self.applied_broker_prefetch != Some(target_prefetch)
                 && self
                     .broker
-                    .set_qos(self.conn_id, CHANNEL_ID, 0, target_prefetch, false)
+                    .set_qos(self.conn_id, CHANNEL_ID, 0, target_prefetch, true)
                     .is_ok()
             {
                 self.applied_broker_prefetch = Some(target_prefetch);
@@ -1779,6 +1829,43 @@ impl MqttSession {
                 self.channel_flow_paused = false;
             }
         }
+    }
+
+    /// Delivers queued retained messages while respecting MQTT 5.0 `Receive Maximum` for QoS 1/2.
+    async fn drain_pending_retained<W: AsyncWrite + Unpin>(&mut self, writer: &mut W) -> Result<()> {
+        while let Some((_, deliver_qos, _)) = self.pending_retained.front() {
+            if *deliver_qos >= QoS::AtLeastOnce
+                && let Some(rm) = self.client_receive_maximum
+                && self.outbound_qos1.len() + self.outbound_qos2.len() >= usize::from(rm)
+            {
+                break;
+            }
+            let (retained_msg, deliver_qos, matched_sub_id) =
+                self.pending_retained.pop_front().expect("checked non-empty");
+            let mut props = if self.version.is_v5() {
+                retained_msg.properties
+            } else {
+                MqttProperties::default()
+            };
+            if self.version.is_v5()
+                && let Some(sid) = matched_sub_id
+            {
+                props.subscription_identifiers = vec![sid];
+            }
+            self.send_outbound_publish(
+                writer,
+                retained_msg.topic,
+                retained_msg.payload,
+                deliver_qos,
+                true,
+                false,
+                props,
+                None,
+            )
+            .await?;
+        }
+        self.refresh_receive_maximum_flow();
+        Ok(())
     }
 
     fn alloc_packet_id(&mut self) -> Result<u16> {
@@ -1939,6 +2026,9 @@ impl MqttSession {
                             .broker
                             .basic_ack(self.conn_id, CHANNEL_ID, delivery_tag, false);
                     }
+                    if !self.pending_retained.is_empty() {
+                        self.drain_pending_retained(writer).await?;
+                    }
                 }
                 Ok(ClientAction::Continue)
             }
@@ -1958,7 +2048,7 @@ impl MqttSession {
                 ) {
                     self.outbound_qos2.remove(&comp.packet_id);
                     let _ = self.sync_persistent_session_snapshot(true);
-                    self.refresh_receive_maximum_flow();
+                    self.drain_pending_retained(writer).await?;
                 }
                 Ok(ClientAction::Continue)
             }
@@ -2234,6 +2324,9 @@ impl MqttSession {
                 {
                     let _ = self.broker.basic_ack(self.conn_id, CHANNEL_ID, tag, false);
                 }
+                if !self.pending_retained.is_empty() {
+                    self.drain_pending_retained(writer).await?;
+                }
             }
             return Ok(());
         }
@@ -2247,10 +2340,10 @@ impl MqttSession {
             return write_packet_out(writer, &MqttPacket::PubRel(rel), self.version).await;
         };
 
-        // Per MQTT 3.1.1/5.0 §4.3.3: once PUBREC is accepted, transition to AwaitPubComp and
-        // persist `outbound_pubrel` BEFORE acking the broker delivery. If a concurrent takeover
-        // superseded this connection, abort without acking so the newer session never loses the
-        // message or the pending PUBREL.
+        // Per MQTT 3.1.1/5.0 §4.3.3: once PUBREC is accepted, transition to AwaitPubComp,
+        // persist `outbound_pubrel`, tighten Receive Maximum flow, AND ack the broker delivery
+        // atomically under the per-client `ClientSlot` mutex so a concurrent takeover can NEVER
+        // see persisted `outbound_pubrel` while also recovering the unacked broker delivery!
         let pending_tag = match *entry {
             OutboundQos2State::AwaitPubRec { delivery_tag } => {
                 *entry = OutboundQos2State::AwaitPubComp;
@@ -2259,16 +2352,16 @@ impl MqttSession {
             OutboundQos2State::AwaitPubComp => None,
         };
         if let Some(delivery_tag) = pending_tag {
-            if !self.sync_persistent_session_snapshot(true) {
+            let still_owner = self.sync_persistent_session_snapshot_with(true, |sess| {
+                sess.refresh_receive_maximum_flow();
+                if let Some(tag) = delivery_tag {
+                    let _ = sess.broker.basic_ack(sess.conn_id, CHANNEL_ID, tag, false);
+                }
+            });
+            if !still_owner {
                 return Err(RustMqError::Protocol(
                     "MQTT session superseded while persisting QoS 2 PUBREL".into(),
                 ));
-            }
-            // Adjust AMQP prefetch/flow BEFORE acking so freeing the AMQP unacked slot cannot
-            // push a new delivery while Receive Maximum quota is still held by AwaitPubComp.
-            self.refresh_receive_maximum_flow();
-            if let Some(tag) = delivery_tag {
-                let _ = self.broker.basic_ack(self.conn_id, CHANNEL_ID, tag, false);
             }
         }
         write_packet_out(
@@ -2409,29 +2502,8 @@ impl MqttSession {
         )
         .await?;
 
-        for (retained_msg, deliver_qos, matched_sub_id) in retained_to_deliver {
-            let mut props = if self.version.is_v5() {
-                retained_msg.properties
-            } else {
-                MqttProperties::default()
-            };
-            if self.version.is_v5()
-                && let Some(sid) = matched_sub_id
-            {
-                props.subscription_identifiers = vec![sid];
-            }
-            self.send_outbound_publish(
-                writer,
-                retained_msg.topic,
-                retained_msg.payload,
-                deliver_qos,
-                true,
-                false,
-                props,
-                None,
-            )
-            .await?;
-        }
+        self.pending_retained.extend(retained_to_deliver);
+        self.drain_pending_retained(writer).await?;
 
         Ok(())
     }
@@ -2489,11 +2561,26 @@ impl MqttSession {
         out
     }
 
-    fn sync_persistent_session_snapshot(&self, persist_to_kv: bool) -> bool {
+    fn sync_persistent_session_snapshot(&mut self, persist_to_kv: bool) -> bool {
+        self.sync_persistent_session_snapshot_with(persist_to_kv, |_| {})
+    }
+
+    fn sync_persistent_session_snapshot_with<F>(
+        &mut self,
+        persist_to_kv: bool,
+        after_persist: F,
+    ) -> bool
+    where
+        F: FnOnce(&mut Self),
+    {
+        let state = Arc::clone(&self.state);
         if !self.persist_session {
-            return self
-                .state
-                .is_active_owner(&self.vhost, &self.client_id, self.session_token);
+            let vhost = self.vhost.clone();
+            let client_id = self.client_id.clone();
+            let token = self.session_token;
+            return state.with_active_owner(&vhost, &client_id, token, || {
+                after_persist(self);
+            });
         }
         let outbound_pubrel = self.pending_outbound_pubrels();
         let encoded_meta = persist_to_kv.then(|| {
@@ -2504,27 +2591,26 @@ impl MqttSession {
                 &outbound_pubrel,
             )
         });
-        self.state.update_persistent_session(
-            &self.vhost,
-            &self.client_id,
-            self.session_token,
-            PersistentSession {
-                owner_user: self.username.clone(),
-                subscriptions: self.subscriptions.clone(),
-                inbound_qos2: self.inbound_qos2.clone(),
-                outbound_pubrel,
-                next_packet_id: self.next_packet_id,
-            },
-            || {
-                if let Some(ref encoded) = encoded_meta
-                    && self.broker.get_vhost(&self.vhost).is_some()
-                {
-                    let _ = self
-                        .broker
-                        .put_mqtt_session_meta(&self.vhost, &self.client_id, encoded);
-                }
-            },
-        )
+        let vhost = self.vhost.clone();
+        let client_id = self.client_id.clone();
+        let token = self.session_token;
+        let saved = PersistentSession {
+            owner_user: self.username.clone(),
+            subscriptions: self.subscriptions.clone(),
+            inbound_qos2: self.inbound_qos2.clone(),
+            outbound_pubrel,
+            next_packet_id: self.next_packet_id,
+        };
+        state.update_persistent_session(&vhost, &client_id, token, saved, || {
+            if let Some(ref encoded) = encoded_meta
+                && self.broker.get_vhost(&self.vhost).is_some()
+            {
+                let _ = self
+                    .broker
+                    .put_mqtt_session_meta(&self.vhost, &self.client_id, encoded);
+            }
+            after_persist(self);
+        })
     }
 
     fn maybe_unbind_key(&self, amqp_key: &str, is_qos0: bool) -> Result<()> {
@@ -3065,5 +3151,23 @@ mod tests {
         assert!(cleared_b);
         assert!(deleted_by_owner);
         assert!(state.load_persistent_session("/", "c1").is_none());
+
+        // Simulate empty ClientSlot left behind when contender held lock during owner cleanup:
+        // stale unregister_active_client(tok_a) must return false AND still prune the empty slot!
+        let (tok_c, _kick_c, _) = state.register_active_client("/", "c2", "alice", 301).unwrap();
+        let (tok_d, _kick_d, _) = state.register_active_client("/", "c2", "alice", 302).unwrap();
+        // Force slot empty while keeping map entry (simulating failed try_lock during tok_d cleanup).
+        {
+            let slot_arc = state.clients.get(&("/".into(), "c2".into())).unwrap().value().clone();
+            let mut s = slot_arc.lock();
+            s.active = None;
+            s.persistent = None;
+        }
+        assert!(!state.unregister_active_client("/", "c2", tok_c));
+        assert!(
+            !state.clients.contains_key(&("/".into(), "c2".into())),
+            "superseded connection unregistering against an already-empty slot must prune it"
+        );
+        let _ = tok_d;
     }
 }

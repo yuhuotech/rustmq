@@ -4131,6 +4131,141 @@ async fn r3_self_review_mqtt_receive_maximum_qos2_and_payload_format_invalid() {
     assert_eq!(p2.qos, QoS::ExactlyOnce);
     assert_eq!(p2.payload.as_ref(), b"msg-2");
 
+    // 4. MQTT 5.0 Receive Maximum = 2 with 3 QoS 2 messages: dynamic global prefetch reduction
+    //    (2 -> 1 upon PUBREC(1)) must prevent the 3rd QoS 2 PUBLISH until PUBCOMP(1) arrives!
+    let mut sub2_conn = connect_pkt(ProtocolVersion::V5, "rm2-qos2-sub", true);
+    sub2_conn.properties.receive_maximum = Some(2);
+    let (mut sub2_cli, sub2_ack) = MqttTestClient::connect(env.addr, sub2_conn).await;
+    assert_eq!(sub2_ack.code, reason_v5::SUCCESS);
+    sub2_cli
+        .send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple("rm2/qos2", QoS::ExactlyOnce)],
+        }))
+        .await;
+    let _ = sub2_cli.recv().await; // SUBACK
+
+    for (idx, body) in [b"m1".as_slice(), b"m2".as_slice(), b"m3".as_slice()]
+        .into_iter()
+        .enumerate()
+    {
+        let pid = (idx as u16) + 10;
+        pub_cli
+            .send(&MqttPacket::Publish(PublishPacket {
+                dup: false,
+                qos: QoS::ExactlyOnce,
+                retain: false,
+                topic: "rm2/qos2".into(),
+                packet_id: Some(pid),
+                properties: MqttProperties::default(),
+                payload: Bytes::copy_from_slice(body),
+            }))
+            .await;
+        assert!(matches!(pub_cli.recv().await, MqttPacket::PubRec(_)));
+        pub_cli
+            .send(&MqttPacket::PubRel(PubAckLike::success(pid)))
+            .await;
+        assert!(matches!(pub_cli.recv().await, MqttPacket::PubComp(_)));
+    }
+
+    let MqttPacket::Publish(q1) = sub2_cli.recv().await else {
+        panic!("expected 1st QoS 2 PUBLISH under Receive Maximum=2");
+    };
+    let MqttPacket::Publish(q2) = sub2_cli.recv().await else {
+        panic!("expected 2nd QoS 2 PUBLISH under Receive Maximum=2");
+    };
+    assert_eq!(q1.payload.as_ref(), b"m1");
+    assert_eq!(q2.payload.as_ref(), b"m2");
+    let q1_pid = q1.packet_id.unwrap();
+
+    // Send PUBREC(q1_pid) ONLY — global_prefetch must drop from 2 to 1 so m3 is NOT delivered yet.
+    sub2_cli
+        .send(&MqttPacket::PubRec(PubAckLike::success(q1_pid)))
+        .await;
+    let MqttPacket::PubRel(q1_rel) = sub2_cli.recv().await else {
+        panic!("expected PUBREL for m1");
+    };
+    assert_eq!(q1_rel.packet_id, q1_pid);
+    assert!(
+        timeout(Duration::from_millis(120), sub2_cli.recv())
+            .await
+            .is_err(),
+        "3rd QoS 2 PUBLISH must NOT exceed Receive Maximum=2 while m1 awaits PUBCOMP and m2 awaits PUBREC"
+    );
+
+    // Completing PUBCOMP(q1_pid) restores global_prefetch to 2 and immediately delivers m3.
+    sub2_cli
+        .send(&MqttPacket::PubComp(PubAckLike::success(q1_pid)))
+        .await;
+    let MqttPacket::Publish(q3) = timeout(IO_TIMEOUT, sub2_cli.recv())
+        .await
+        .expect("3rd QoS 2 PUBLISH must arrive immediately once PUBCOMP(m1) restores Receive Maximum")
+    else {
+        panic!("expected 3rd QoS 2 PUBLISH");
+    };
+    assert_eq!(q3.payload.as_ref(), b"m3");
+
+    // 5. MQTT 5.0 Receive Maximum = 1 must also pace QoS 1 retained deliveries on SUBSCRIBE.
+    for (idx, (topic, body)) in [
+        ("ret/rm/a", b"ret-1".as_slice()),
+        ("ret/rm/b", b"ret-2".as_slice()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pid = (idx as u16) + 30;
+        pub_cli
+            .send(&MqttPacket::Publish(PublishPacket {
+                dup: false,
+                qos: QoS::AtLeastOnce,
+                retain: true,
+                topic: topic.into(),
+                packet_id: Some(pid),
+                properties: MqttProperties::default(),
+                payload: Bytes::copy_from_slice(body),
+            }))
+            .await;
+        assert!(matches!(pub_cli.recv().await, MqttPacket::PubAck(_)));
+    }
+    let mut ret_conn = connect_pkt(ProtocolVersion::V5, "rm1-ret-sub", true);
+    ret_conn.properties.receive_maximum = Some(1);
+    let (mut ret_cli, ret_ack) = MqttTestClient::connect(env.addr, ret_conn).await;
+    assert_eq!(ret_ack.code, reason_v5::SUCCESS);
+    ret_cli
+        .send(&MqttPacket::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: MqttProperties::default(),
+            filters: vec![SubscribeFilter::simple("ret/rm/#", QoS::AtLeastOnce)],
+        }))
+        .await;
+    let _ = ret_cli.recv().await; // SUBACK
+
+    let MqttPacket::Publish(r1) = ret_cli.recv().await else {
+        panic!("expected first retained QoS 1 PUBLISH");
+    };
+    assert_eq!(r1.payload.as_ref(), b"ret-1");
+    assert!(
+        timeout(Duration::from_millis(120), ret_cli.recv())
+            .await
+            .is_err(),
+        "second retained QoS 1 PUBLISH must wait until PUBACK frees Receive Maximum=1"
+    );
+    ret_cli
+        .send(&MqttPacket::PubAck(PubAckLike::success(
+            r1.packet_id.unwrap(),
+        )))
+        .await;
+    let MqttPacket::Publish(r2) = timeout(IO_TIMEOUT, ret_cli.recv())
+        .await
+        .expect("second retained QoS 1 PUBLISH must arrive after PUBACK")
+    else {
+        panic!("expected second retained QoS 1 PUBLISH");
+    };
+    assert_eq!(r2.payload.as_ref(), b"ret-2");
+
+    drop(ret_cli);
+    drop(sub2_cli);
     drop(sub_cli);
     drop(pub_cli);
     let _ = env.shutdown_tx.send(true);
