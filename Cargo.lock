@@ -1608,6 +1608,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "crc32fast",
+ "flate2",
  "parking_lot",
  "rustmq-common",
  "rustmq-config",
