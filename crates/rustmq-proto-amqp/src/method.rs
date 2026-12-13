@@ -304,7 +304,8 @@ impl AmqpMethod {
             Self::ExchangeBind { .. } => (CLASS_EXCHANGE, 30),
             Self::ExchangeBindOk => (CLASS_EXCHANGE, 31),
             Self::ExchangeUnbind { .. } => (CLASS_EXCHANGE, 40),
-            Self::ExchangeUnbindOk => (CLASS_EXCHANGE, 41),
+            // RabbitMQ AMQP 0-9-1 E2E extension defines Exchange.Unbind-Ok as method 51 (not 41).
+            Self::ExchangeUnbindOk => (CLASS_EXCHANGE, 51),
 
             Self::QueueDeclare { .. } => (CLASS_QUEUE, 10),
             Self::QueueDeclareOk { .. } => (CLASS_QUEUE, 11),
@@ -870,7 +871,7 @@ impl AmqpMethod {
                     arguments,
                 })
             }
-            (CLASS_EXCHANGE, 41) => Ok(Self::ExchangeUnbindOk),
+            (CLASS_EXCHANGE, 51) => Ok(Self::ExchangeUnbindOk),
 
             // Queue
             (CLASS_QUEUE, 10) => {

@@ -244,19 +244,19 @@ pub fn build_management_router(broker: Arc<RabbitMqBroker>) -> Router {
         .route("/api/bindings/{vhost}", get(list_vhost_bindings))
         .route(
             "/api/bindings/{vhost}/e/{source}/q/{destination}",
-            post(create_queue_binding),
+            get(list_queue_pair_bindings).post(create_queue_binding),
         )
         .route(
             "/api/bindings/{vhost}/e/{source}/q/{destination}/{props}",
-            delete(delete_queue_binding),
+            get(get_queue_binding).delete(delete_queue_binding),
         )
         .route(
             "/api/bindings/{vhost}/e/{source}/e/{destination}",
-            post(create_exchange_binding),
+            get(list_exchange_pair_bindings).post(create_exchange_binding),
         )
         .route(
             "/api/bindings/{vhost}/e/{source}/e/{destination}/{props}",
-            delete(delete_exchange_binding),
+            get(get_exchange_binding).delete(delete_exchange_binding),
         )
         // Live runtime objects
         .route("/api/connections", get(list_connections))
@@ -295,6 +295,7 @@ pub fn build_management_router(broker: Arc<RabbitMqBroker>) -> Router {
         )
         // Policies
         .route("/api/policies", get(list_all_policies))
+        .route("/api/policies/{vhost}", get(list_vhost_policies))
         .route(
             "/api/policies/{vhost}/{name}",
             get(get_policy).put(put_policy).delete(delete_policy),
@@ -1244,6 +1245,98 @@ async fn list_vhost_bindings(
     (StatusCode::OK, Json(JsonValue::Array(list))).into_response()
 }
 
+async fn list_queue_pair_bindings(
+    auth: AuthUser,
+    State(broker): State<AppState>,
+    Path((vhost, source, destination)): Path<(String, String, String)>,
+) -> Response {
+    if let Err(resp) = require_vhost_access(&broker, &auth, &vhost) {
+        return resp;
+    }
+    if broker.get_vhost(&vhost).is_none() {
+        return not_found_response("Virtual host not found");
+    }
+    let src = normalize_exchange_name(&source);
+    let list: Vec<JsonValue> = broker
+        .list_bindings(Some(&vhost))
+        .into_iter()
+        .filter(|b| {
+            b.source == src
+                && b.destination == destination
+                && b.destination_type == BindingDestinationType::Queue
+        })
+        .map(binding_to_json)
+        .collect();
+    (StatusCode::OK, Json(JsonValue::Array(list))).into_response()
+}
+
+async fn get_queue_binding(
+    auth: AuthUser,
+    State(broker): State<AppState>,
+    Path((vhost, source, destination, props)): Path<(String, String, String, String)>,
+) -> Response {
+    if let Err(resp) = require_vhost_access(&broker, &auth, &vhost) {
+        return resp;
+    }
+    let src = normalize_exchange_name(&source);
+    match broker.list_bindings(Some(&vhost)).into_iter().find(|b| {
+        b.source == src
+            && b.destination == destination
+            && b.destination_type == BindingDestinationType::Queue
+            && b.properties_key == props
+    }) {
+        Some(b) => (StatusCode::OK, Json(binding_to_json(b))).into_response(),
+        None => not_found_response("Binding not found"),
+    }
+}
+
+async fn list_exchange_pair_bindings(
+    auth: AuthUser,
+    State(broker): State<AppState>,
+    Path((vhost, source, destination)): Path<(String, String, String)>,
+) -> Response {
+    if let Err(resp) = require_vhost_access(&broker, &auth, &vhost) {
+        return resp;
+    }
+    if broker.get_vhost(&vhost).is_none() {
+        return not_found_response("Virtual host not found");
+    }
+    let src = normalize_exchange_name(&source);
+    let dst = normalize_exchange_name(&destination);
+    let list: Vec<JsonValue> = broker
+        .list_bindings(Some(&vhost))
+        .into_iter()
+        .filter(|b| {
+            b.source == src
+                && b.destination == dst
+                && b.destination_type == BindingDestinationType::Exchange
+        })
+        .map(binding_to_json)
+        .collect();
+    (StatusCode::OK, Json(JsonValue::Array(list))).into_response()
+}
+
+async fn get_exchange_binding(
+    auth: AuthUser,
+    State(broker): State<AppState>,
+    Path((vhost, source, destination, props)): Path<(String, String, String, String)>,
+) -> Response {
+    if let Err(resp) = require_vhost_access(&broker, &auth, &vhost) {
+        return resp;
+    }
+    let src = normalize_exchange_name(&source);
+    let dst = normalize_exchange_name(&destination);
+    match broker.list_bindings(Some(&vhost)).into_iter().find(|b| {
+        b.source == src
+            && b.destination == dst
+            && b.destination_type == BindingDestinationType::Exchange
+            && b.properties_key == props
+    }) {
+        Some(b) => (StatusCode::OK, Json(binding_to_json(b))).into_response(),
+        None => not_found_response("Binding not found"),
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct CreateBindingBody {
     #[serde(default)]
@@ -1692,6 +1785,28 @@ async fn list_all_policies(auth: AuthUser, State(broker): State<AppState>) -> Re
         .list_policies(None)
         .into_iter()
         .filter(|p| auth.can_access_vhost(&broker, &p.vhost))
+        .map(policy_to_json)
+        .collect();
+    (StatusCode::OK, Json(JsonValue::Array(list))).into_response()
+}
+
+async fn list_vhost_policies(
+    auth: AuthUser,
+    State(broker): State<AppState>,
+    Path(vhost): Path<String>,
+) -> Response {
+    if !auth.is_policymaker() && !auth.is_monitoring() {
+        return forbidden_response("Not policymaker or monitoring user");
+    }
+    if let Err(resp) = require_vhost_access(&broker, &auth, &vhost) {
+        return resp;
+    }
+    if broker.get_vhost(&vhost).is_none() {
+        return not_found_response("Virtual host not found");
+    }
+    let list: Vec<JsonValue> = broker
+        .list_policies(Some(&vhost))
+        .into_iter()
         .map(policy_to_json)
         .collect();
     (StatusCode::OK, Json(JsonValue::Array(list))).into_response()

@@ -1360,6 +1360,7 @@ impl GroupDriver {
         {
             self.set_leader(None);
             self.reset_election_deadline();
+            self.publish_status();
         }
 
         match self.role {
@@ -1616,6 +1617,7 @@ impl GroupDriver {
                 }
                 let snap_pos = (snap_index - req.prev_log_index - 1) as usize;
                 if req.entries[snap_pos].term != snap_term {
+                    self.publish_status();
                     return AppendEntriesResp {
                         term: current_term,
                         success: false,
@@ -2443,10 +2445,7 @@ impl GroupDriver {
     // -----------------------------------------------------------------------
 
     fn set_leader(&mut self, leader_id: Option<u64>) {
-        if self.leader_id != leader_id {
-            self.leader_id = leader_id;
-            let _ = self.leader_watch_tx.send(leader_id);
-        }
+        self.leader_id = leader_id;
     }
 
     fn reset_election_deadline(&mut self) {
@@ -2455,15 +2454,20 @@ impl GroupDriver {
     }
 
     fn publish_status(&self) {
-        let mut st = self.status.write();
-        st.role = self.role;
-        st.term = self.storage.current_term();
-        st.leader_id = self.leader_id;
-        st.commit_index = self.commit_index;
-        st.applied_index = self.last_applied;
-        st.last_log_index = self.storage.last_log_index();
-        st.last_log_term = self.storage.last_log_term();
-        st.snapshot_index = self.storage.snapshot_index();
+        {
+            let mut st = self.status.write();
+            st.role = self.role;
+            st.term = self.storage.current_term();
+            st.leader_id = self.leader_id;
+            st.commit_index = self.commit_index;
+            st.applied_index = self.last_applied;
+            st.last_log_index = self.storage.last_log_index();
+            st.last_log_term = self.storage.last_log_term();
+            st.snapshot_index = self.storage.snapshot_index();
+        }
+        if *self.leader_watch_tx.borrow() != self.leader_id {
+            let _ = self.leader_watch_tx.send(self.leader_id);
+        }
     }
 
     fn fail_pending_not_leader(&mut self, leader_id: Option<u64>) {

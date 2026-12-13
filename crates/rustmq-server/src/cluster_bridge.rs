@@ -695,4 +695,420 @@ mod tests {
             storage.shutdown().await.unwrap();
         }
     }
+
+    #[test]
+    fn load_applied_indices_skips_malformed_and_applier_rejects_bad_json() {
+        let dir = tempdir().unwrap();
+        let mut cfg = RustMqConfig::default();
+        cfg.node.data_dir = dir.path().to_path_buf();
+        let storage = StorageHub::open(&cfg).unwrap();
+        let kv = storage.meta_kv();
+
+        // Valid watermark entry for group 7 -> index 42.
+        kv.put(
+            KvNamespace::MetaCluster,
+            &bridge_applied_key(7),
+            &42u64.to_be_bytes(),
+        )
+        .unwrap();
+        // Malformed key length under prefix.
+        kv.put(KvNamespace::MetaCluster, b"cluster_bridge/applied/bad", &1u64.to_be_bytes())
+            .unwrap();
+        // Malformed value length under prefix.
+        kv.put(KvNamespace::MetaCluster, &bridge_applied_key(8), b"short")
+            .unwrap();
+
+        let loaded = load_applied_indices(&kv);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get(&7), Some(&42));
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let applier = ClusterStateApplier { tx };
+        let err = applier
+            .apply(0, 1, b"{not valid json")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("failed to decode cluster raft envelope"));
+    }
+
+    #[tokio::test]
+    async fn prune_removed_brokers_updates_rocketmq_cluster_endpoints() {
+        let dir = tempdir().unwrap();
+        let mut cfg = RustMqConfig::default();
+        cfg.node.node_id = 1;
+        cfg.node.data_dir = dir.path().to_path_buf();
+        cfg.cluster.mode = ClusterMode::Cluster;
+        cfg.cluster.raft_listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.cluster.default_replication_factor = 1;
+        cfg.cluster.data_shard_count = 1;
+        cfg.cluster.peers = vec![PeerConfig {
+            id: 1,
+            addr: "127.0.0.1:19811".parse().unwrap(),
+        }];
+        let cfg = Arc::new(cfg);
+
+        let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+        let cluster = ClusterNode::start(&cfg, storage.meta_kv()).await.unwrap();
+        let rocket = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+        let known = RwLock::new(BTreeMap::new());
+        known.write().insert(
+            1,
+            ClusterBrokerEndpoint {
+                broker_name: "broker-1".into(),
+                broker_id: 0,
+                broker_addr: "127.0.0.1:10911".into(),
+                grpc_addr: "127.0.0.1:8081".into(),
+            },
+        );
+        known.write().insert(
+            99,
+            ClusterBrokerEndpoint {
+                broker_name: "broker-99".into(),
+                broker_id: 0,
+                broker_addr: "127.0.0.1:20911".into(),
+                grpc_addr: "127.0.0.1:18081".into(),
+            },
+        );
+
+        prune_removed_brokers(&known, &cluster, &Some(Arc::clone(&rocket)));
+        assert_eq!(known.read().len(), 1);
+        assert!(known.read().contains_key(&1));
+        assert_eq!(rocket.cluster_brokers().len(), 1);
+        assert_eq!(rocket.cluster_brokers()[0].broker_name, "broker-1");
+
+        cluster.transfer_leadership_and_shutdown().await.unwrap();
+        rocket.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cluster_bridge_quorum_data_legacy_sync_errors_and_restart_replay() {
+        use rustmq_core_rmq::{BasicProperties, FieldTable, FieldValue, PublishRequest};
+
+        let dir = tempdir().unwrap();
+        let mut cfg = RustMqConfig::default();
+        cfg.node.node_id = 1;
+        cfg.node.data_dir = dir.path().to_path_buf();
+        cfg.cluster.mode = ClusterMode::Cluster;
+        cfg.cluster.raft_listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.cluster.default_replication_factor = 1;
+        cfg.cluster.data_shard_count = 2;
+        cfg.cluster.peers = vec![PeerConfig {
+            id: 1,
+            addr: "127.0.0.1:19812".parse().unwrap(),
+        }];
+
+        let local_ep = ClusterBrokerEndpoint {
+            broker_name: "broker-node-1".into(),
+            broker_id: 0,
+            broker_addr: "127.0.0.1:10911".into(),
+            grpc_addr: "127.0.0.1:8081".into(),
+        };
+
+        // Phase 1: exercise Quorum hook, RmqData shard proposals, RocketMeta/RocketData,
+        // legacy RocketTopicSync/RocketGroupSync, and error paths.
+        {
+            let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+            let cluster = ClusterNode::start(&cfg, storage.meta_kv()).await.unwrap();
+            let rmq = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+            let rocket = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+            let (shut_tx, shut_rx) = watch::channel(false);
+            let bridge = ClusterBridge::attach(
+                Arc::clone(&cluster),
+                storage.meta_kv(),
+                Some(Arc::clone(&rmq)),
+                Some(Arc::clone(&rocket)),
+                Some(local_ep.clone()),
+                shut_rx,
+            );
+
+            cluster
+                .wait_for_group_leader(METADATA_GROUP_ID, Duration::from_secs(3))
+                .await
+                .unwrap();
+            cluster
+                .wait_for_group_leader(1, Duration::from_secs(3))
+                .await
+                .unwrap();
+            cluster
+                .wait_for_group_leader(2, Duration::from_secs(3))
+                .await
+                .unwrap();
+
+            // Wait for RocketBrokerAnnounce to be committed and applied.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                if rocket
+                    .cluster_brokers()
+                    .iter()
+                    .any(|b| b.broker_name == "broker-node-1")
+                {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "local RocketBrokerAnnounce never applied"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // 1) RabbitMQ Quorum Queue publish -> exercises quorum_commit_hook!
+            let mut q_args = FieldTable::new();
+            q_args.insert("x-queue-type".into(), FieldValue::LongString("quorum".into()));
+            rmq.declare_queue(
+                None,
+                None,
+                "/",
+                "q-quorum-bridge",
+                QueueDeclareOptions {
+                    durable: true,
+                    arguments: q_args,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let out = rmq
+                .management_publish(
+                    "guest",
+                    "/",
+                    PublishRequest {
+                        exchange: String::new(),
+                        routing_key: "q-quorum-bridge".into(),
+                        mandatory: false,
+                        immediate: false,
+                        properties: BasicProperties {
+                            delivery_mode: Some(2),
+                            ..Default::default()
+                        },
+                        body: Bytes::from_static(b"quorum-msg"),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(out.routed);
+
+            // 2) Classic durable queue publish + purge -> exercises RmqData shard replication hook!
+            rmq.declare_queue(
+                None,
+                None,
+                "/",
+                "q-classic-bridge",
+                QueueDeclareOptions {
+                    durable: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let out2 = rmq
+                .management_publish(
+                    "guest",
+                    "/",
+                    PublishRequest {
+                        exchange: String::new(),
+                        routing_key: "q-classic-bridge".into(),
+                        mandatory: false,
+                        immediate: false,
+                        properties: BasicProperties::default(),
+                        body: Bytes::from_static(b"classic-msg"),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(out2.routed);
+            assert_eq!(rmq.purge_queue(None, None, "/", "q-classic-bridge").unwrap(), 1);
+
+            // 3) Legacy RocketTopicSync & RocketGroupSync (valid + error cases).
+            for env in [
+                ClusterEnvelope::RocketTopicSync {
+                    origin_node_id: 2,
+                    topic: TopicConfig::new("LegacySyncTopic", 4, 4),
+                },
+                ClusterEnvelope::RocketTopicSync {
+                    origin_node_id: 2,
+                    topic: TopicConfig::new("bad/legacy-topic", 4, 4),
+                },
+                ClusterEnvelope::RocketGroupSync {
+                    origin_node_id: 2,
+                    group: SubscriptionGroupConfig::default_for_group("LegacySyncGroup"),
+                },
+                ClusterEnvelope::RocketGroupSync {
+                    origin_node_id: 2,
+                    group: SubscriptionGroupConfig::default_for_group("bad/legacy-group"),
+                },
+                // Valid remote RocketMeta
+                ClusterEnvelope::RocketMeta {
+                    origin_node_id: 2,
+                    cmd: RocketReplicatedCommand::UpsertTopic(TopicConfig::new(
+                        "RemoteMetaTopic",
+                        2,
+                        2,
+                    )),
+                },
+                // Failing remote RmqMeta (deleting nonexistent vhost -> ok = false)
+                ClusterEnvelope::RmqMeta {
+                    origin_node_id: 2,
+                    cmd: RmqCommand::DeleteVHost {
+                        name: "/does-not-exist".into(),
+                    },
+                },
+                // Failing remote RocketData (corrupted MessageExt wire bytes -> ok = false)
+                ClusterEnvelope::RocketData {
+                    origin_node_id: 2,
+                    shard_key: "rocket:RemoteMetaTopic:0".into(),
+                    cmd: RocketReplicatedCommand::ReplicateMessage {
+                        topic: "RemoteMetaTopic".into(),
+                        queue_id: 0,
+                        wire_bytes: vec![0, 1, 2],
+                    },
+                },
+            ] {
+                let bytes = serde_json::to_vec(&env).unwrap();
+                cluster.propose_metadata_or_forward(bytes).await.unwrap();
+            }
+
+            // Wait until all valid entries have been applied in order.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let has_legacy_topic = rocket.get_topic("LegacySyncTopic").is_some();
+                let has_remote_topic = rocket.get_topic("RemoteMetaTopic").is_some();
+                let has_legacy_group = rocket
+                    .all_subscription_groups()
+                    .iter()
+                    .any(|g| g.group_name == "LegacySyncGroup");
+                if has_legacy_topic && has_remote_topic && has_legacy_group {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "replicated RocketMQ metadata entries were not applied in time"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Give the trailing error envelopes a moment to run through the apply consumer.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let _ = shut_tx.send(true);
+            bridge.shutdown().await;
+            cluster.transfer_leadership_and_shutdown().await.unwrap();
+            rmq.shutdown().await.unwrap();
+            rocket.shutdown().await.unwrap();
+            storage.shutdown().await.unwrap();
+        }
+
+        // Phase 2: Restart on same data_dir to exercise duplicate-index replay skipping across
+        // RocketBrokerAnnounce, RocketTopicSync, RocketGroupSync, and RocketMeta!
+        {
+            let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+            let cluster = ClusterNode::start(&cfg, storage.meta_kv()).await.unwrap();
+            let rmq = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+            let rocket = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+            let (shut_tx, shut_rx) = watch::channel(false);
+            let bridge = ClusterBridge::attach(
+                Arc::clone(&cluster),
+                storage.meta_kv(),
+                Some(Arc::clone(&rmq)),
+                Some(Arc::clone(&rocket)),
+                Some(local_ep),
+                shut_rx,
+            );
+
+            cluster
+                .wait_for_group_leader(METADATA_GROUP_ID, Duration::from_secs(3))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            assert!(rocket.get_topic("LegacySyncTopic").is_some());
+            assert!(rocket.get_topic("RemoteMetaTopic").is_some());
+
+            let _ = shut_tx.send(true);
+            bridge.shutdown().await;
+            cluster.transfer_leadership_and_shutdown().await.unwrap();
+            rmq.shutdown().await.unwrap();
+            rocket.shutdown().await.unwrap();
+            storage.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cluster_bridge_handles_no_leader_proposal_failures_and_pre_signaled_shutdown() {
+        let dir = tempdir().unwrap();
+        let mut cfg = RustMqConfig::default();
+        cfg.node.node_id = 1;
+        cfg.node.data_dir = dir.path().to_path_buf();
+        cfg.cluster.mode = ClusterMode::Cluster;
+        cfg.cluster.raft_listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.cluster.default_replication_factor = 2;
+        cfg.cluster.data_shard_count = 1;
+        // 3-node cluster with unreachable peers 2 & 3 -> cannot elect leader.
+        cfg.cluster.peers = vec![
+            PeerConfig {
+                id: 1,
+                addr: "127.0.0.1:19821".parse().unwrap(),
+            },
+            PeerConfig {
+                id: 2,
+                addr: "127.0.0.1:19822".parse().unwrap(),
+            },
+            PeerConfig {
+                id: 3,
+                addr: "127.0.0.1:19823".parse().unwrap(),
+            },
+        ];
+
+        let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+        let cluster = ClusterNode::start(&cfg, storage.meta_kv()).await.unwrap();
+        let rmq = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+        let rocket = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+        let ep = ClusterBrokerEndpoint {
+            broker_name: "broker-isolated".into(),
+            broker_id: 0,
+            broker_addr: "127.0.0.1:10911".into(),
+            grpc_addr: "127.0.0.1:8081".into(),
+        };
+
+        // 1) Attach with pre-signaled shutdown=true -> announce task breaks immediately on line 503.
+        let (_pre_tx, pre_rx) = watch::channel(true);
+        let pre_bridge = ClusterBridge::attach(
+            Arc::clone(&cluster),
+            storage.meta_kv(),
+            None,
+            None,
+            Some(ep.clone()),
+            pre_rx,
+        );
+        // Dropping/closing pre_tx triggers changed() on wait tasks so they exit immediately.
+        drop(_pre_tx);
+        pre_bridge.shutdown().await;
+
+        // 2) Attach with live shutdown=false, emit RMQ + RocketMQ meta mutations with no leader ->
+        // exercises proposal error branches (lines 419 & 483) and shutdown during announce retry.
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let bridge = ClusterBridge::attach(
+            Arc::clone(&cluster),
+            storage.meta_kv(),
+            Some(Arc::clone(&rmq)),
+            Some(Arc::clone(&rocket)),
+            Some(ep),
+            shut_rx,
+        );
+
+        rmq.declare_queue(None, None, "/", "q-no-leader", QueueDeclareOptions::default())
+            .unwrap();
+        rocket
+            .upsert_topic(TopicConfig::new("TopicNoLeader", 4, 4))
+            .unwrap();
+
+        // Give async proposal loops time to attempt proposal and observe NoLeader error,
+        // then trigger clean shutdown.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let _ = shut_tx.send(true);
+        bridge.shutdown().await;
+
+        cluster.transfer_leadership_and_shutdown().await.unwrap();
+        rmq.shutdown().await.unwrap();
+        rocket.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
+    }
 }

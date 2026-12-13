@@ -1017,4 +1017,124 @@ mod tests {
         slow_srv.shutdown().await;
         server.shutdown().await;
     }
+
+    struct FailingWriter {
+        fail_write: bool,
+        fail_flush: bool,
+    }
+
+    impl AsyncWrite for FailingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            if self.fail_write {
+                std::task::Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "injected write error",
+                )))
+            } else {
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            if self.fail_flush {
+                std::task::Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "injected flush error",
+                )))
+            } else {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn multiplexed_conn_closed_write_flush_and_frame_codec_errors() {
+        // 1) encode_frame oversized payload rejected
+        let huge = vec![0u8; MAX_WIRE_FRAME_SIZE + 1];
+        assert!(matches!(
+            encode_frame(1, &huge),
+            Err(RustMqError::RecordTooLarge { .. })
+        ));
+
+        // 2) read_frame rejects invalid lengths (< 8 and > MAX + 8), truncated payload, and accepts empty payload
+        let mut short_len = io::Cursor::new(4u32.to_be_bytes().to_vec());
+        assert!(read_frame(&mut short_len).await.is_err());
+
+        let mut huge_len = io::Cursor::new(((MAX_WIRE_FRAME_SIZE + 9) as u32).to_be_bytes().to_vec());
+        assert!(read_frame(&mut huge_len).await.is_err());
+
+        let mut trunc = Vec::new();
+        trunc.extend_from_slice(&16u32.to_be_bytes());
+        trunc.extend_from_slice(&7u64.to_be_bytes());
+        trunc.extend_from_slice(b"abc"); // claims 8 payload bytes, only 3 present
+        let mut trunc_cur = io::Cursor::new(trunc);
+        assert!(matches!(
+            read_frame(&mut trunc_cur).await,
+            Err(RustMqError::Io(ref e)) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+
+        let mut empty_payload = Vec::new();
+        empty_payload.extend_from_slice(&8u32.to_be_bytes());
+        empty_payload.extend_from_slice(&99u64.to_be_bytes());
+        let (id, data) = read_frame(&mut io::Cursor::new(empty_payload)).await.unwrap();
+        assert_eq!(id, 99);
+        assert!(data.is_empty());
+
+        // 3) MultiplexedConn write error fails pending RPC and marks connection closed
+        let (duplex_r, _duplex_w) = tokio::io::duplex(64);
+        let conn_w = MultiplexedConn::spawn_io_tasks(
+            10,
+            duplex_r,
+            FailingWriter {
+                fail_write: true,
+                fail_flush: false,
+            },
+        );
+        let err = conn_w
+            .call(Bytes::from_static(b"hello"), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RustMqError::Io(_)));
+        assert!(conn_w.is_closed());
+        // Calling on an already-closed MultiplexedConn immediately returns BrokenPipe
+        let closed_err = conn_w
+            .call(Bytes::from_static(b"again"), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            closed_err,
+            RustMqError::Io(ref e) if e.kind() == io::ErrorKind::BrokenPipe
+        ));
+
+        // 4) MultiplexedConn flush error fails pending RPC and marks connection closed
+        let (duplex_r2, _duplex_w2) = tokio::io::duplex(64);
+        let conn_f = MultiplexedConn::spawn_io_tasks(
+            11,
+            duplex_r2,
+            FailingWriter {
+                fail_write: false,
+                fail_flush: true,
+            },
+        );
+        let err_f = conn_f
+            .call(Bytes::from_static(b"flush-fail"), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(err_f, RustMqError::Io(_)));
+        assert!(conn_f.is_closed());
+    }
 }

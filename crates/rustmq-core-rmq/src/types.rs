@@ -217,6 +217,10 @@ pub struct BasicProperties {
     pub user_id: Option<String>,
     pub app_id: Option<String>,
     pub cluster_id: Option<String>,
+    /// Preserved AMQP 1.0 non-Data body section wire bytes (`AmqpValue` / `AmqpSequence`)
+    /// for RabbitMQ 4.0 native AMQP 1.0 round-trip fidelity (never emitted on AMQP 0-9-1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amqp10_body_section: Option<Vec<u8>>,
 }
 
 impl BasicProperties {
@@ -333,6 +337,7 @@ impl BasicProperties {
                 .get("cluster_id")
                 .and_then(JsonValue::as_str)
                 .map(ToOwned::to_owned),
+            amqp10_body_section: None,
         }
     }
 }

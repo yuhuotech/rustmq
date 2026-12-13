@@ -1473,6 +1473,33 @@ impl Amqp10Message {
             props.headers = Some(headers);
         }
 
+        // Preserve non-Data AMQP 1.0 body sections (`AmqpValue` / `AmqpSequence`) for
+        // RabbitMQ 4.0 native AMQP 1.0 fidelity while keeping `body` clean for AMQP 0-9-1.
+        match &self.body {
+            MessageBody::Data(_) => {}
+            MessageBody::AmqpValue(val) => {
+                let mut section = BytesMut::new();
+                encode_value(
+                    &Value::described_ulong(descriptor::AMQP_VALUE, val.clone()),
+                    &mut section,
+                )?;
+                props.amqp10_body_section = Some(section.to_vec());
+            }
+            MessageBody::AmqpSequence(seqs) => {
+                let mut section = BytesMut::new();
+                for seq in seqs {
+                    encode_value(
+                        &Value::described_ulong(
+                            descriptor::AMQP_SEQUENCE,
+                            Value::List(seq.clone()),
+                        ),
+                        &mut section,
+                    )?;
+                }
+                props.amqp10_body_section = Some(section.to_vec());
+            }
+        }
+
         let body = self.body_bytes()?;
         Ok((props, body))
     }
@@ -1500,11 +1527,11 @@ impl Amqp10Message {
             delivery_count: Some(delivery_count),
         };
 
-        let subject = if !msg.routing_key.is_empty() {
-            Some(msg.routing_key.clone())
-        } else {
-            msg.properties.kind.clone()
-        };
+        // OASIS AMQP 1.0 §3.2.4: `Properties.subject` is immutable end-to-end.
+        // Preserve explicit `subject` (`properties.kind`) before falling back to AMQP routing_key.
+        let subject = msg.properties.kind.clone().or_else(|| {
+            (!msg.routing_key.is_empty()).then(|| msg.routing_key.clone())
+        });
 
         let properties = MessageProperties {
             message_id: msg
@@ -1537,28 +1564,49 @@ impl Amqp10Message {
             reply_to_group_id: None,
         };
 
-        let application_properties = msg.properties.headers.as_ref().and_then(|tbl| {
-            if tbl.is_empty() {
-                None
-            } else {
-                Some(
-                    tbl.iter()
-                        .map(|(k, v)| (k.clone(), field_value_to_value(v)))
-                        .collect(),
-                )
+        // OASIS AMQP 1.0 §3.2.5 restricts `application-properties` (0x74) values to simple types
+        // only (no map/list/array). Route compound headers (such as RabbitMQ `x-death` lists of
+        // maps) to `message-annotations` (0x72) where arbitrary AMQP values are legal.
+        let mut app_props = Vec::new();
+        let mut msg_annotations = Vec::new();
+        if let Some(tbl) = msg.properties.headers.as_ref() {
+            for (k, fv) in tbl {
+                let val = field_value_to_value(fv);
+                if is_simple_amqp_value(&val) {
+                    app_props.push((k.clone(), val));
+                } else {
+                    msg_annotations.push((Value::Symbol(k.clone()), val));
+                }
             }
-        });
+        }
+        let application_properties = (!app_props.is_empty()).then_some(app_props);
+        let message_annotations = (!msg_annotations.is_empty()).then_some(msg_annotations);
+
+        let body = msg
+            .properties
+            .amqp10_body_section
+            .as_deref()
+            .and_then(|raw| Self::decode(raw).ok())
+            .map(|decoded| decoded.body)
+            .unwrap_or_else(|| MessageBody::Data(vec![msg.body.clone()]));
 
         Self {
             header: Some(header),
             delivery_annotations: None,
-            message_annotations: None,
+            message_annotations,
             properties: Some(properties),
             application_properties,
-            body: MessageBody::Data(vec![msg.body.clone()]),
+            body,
             footer: None,
         }
     }
+}
+
+fn is_simple_amqp_value(val: &Value) -> bool {
+    !matches!(
+        val,
+        Value::List(_) | Value::Map(_) | Value::Array(_) | Value::Described(_, _)
+    )
 }
 
 fn value_to_id_string(val: &Value) -> String {

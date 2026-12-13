@@ -1886,6 +1886,19 @@ mod tests {
         assert_eq!(negotiate_heartbeat(15, 60), 15);
     }
 
+    #[test]
+    fn negotiate_u16_and_u32_honor_zero_unlimited_rules() {
+        assert_eq!(negotiate_u16(2047, 0), 2047);
+        assert_eq!(negotiate_u16(0, 128), 128);
+        assert_eq!(negotiate_u16(2047, 128), 128);
+        assert_eq!(negotiate_u16(64, 128), 64);
+
+        assert_eq!(negotiate_u32(131_072, 0), 131_072);
+        assert_eq!(negotiate_u32(0, 65_536), 65_536);
+        assert_eq!(negotiate_u32(131_072, 65_536), 65_536);
+        assert_eq!(negotiate_u32(8192, 65_536), 8192);
+    }
+
     #[tokio::test]
     async fn send_channel_event_ignores_stale_generation_after_channel_reopen() {
         let dir = tempfile::tempdir().unwrap();

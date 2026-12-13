@@ -864,7 +864,7 @@ pub fn encode_command(cmd: &StreamCommand) -> Result<Bytes> {
         } => {
             w.write_header(command_key::CLOSE, PROTOCOL_VERSION_1);
             w.write_u32(*correlation_id);
-            w.write_u16(closing_code.as_u16());
+            w.write_u16(*closing_code);
             w.write_string(closing_reason)?;
         }
         StreamCommand::CloseResponse {
@@ -1317,7 +1317,7 @@ pub fn decode_command(payload: Bytes) -> Result<StreamCommand> {
         }
         command_key::CLOSE => StreamCommand::Close {
             correlation_id: r.read_u32()?,
-            closing_code: r.read_response_code()?,
+            closing_code: r.read_u16()?,
             closing_reason: r.read_string()?,
         },
         k if k == command_key::response(command_key::CLOSE) => StreamCommand::CloseResponse {

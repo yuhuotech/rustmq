@@ -500,8 +500,13 @@ fn stream_command_frame_round_trips_and_wire_invariants() {
         },
         StreamCommand::Close {
             correlation_id: 23,
-            closing_code: ResponseCode::Ok,
+            closing_code: ResponseCode::Ok.as_u16(),
             closing_reason: "bye".into(),
+        },
+        StreamCommand::Close {
+            correlation_id: 230,
+            closing_code: 0,
+            closing_reason: String::new(),
         },
         StreamCommand::CloseResponse {
             correlation_id: 23,
@@ -631,21 +636,31 @@ async fn live_tcp_full_stream_protocol_lifecycle() {
             code: ResponseCode::Ok,
             commands,
         } => {
-            assert_eq!(
-                commands,
-                vec![
-                    CommandVersion {
-                        key: command_key::PUBLISH,
-                        min_version: 1,
-                        max_version: 2,
-                    },
-                    CommandVersion {
-                        key: command_key::DELIVER,
-                        min_version: 1,
-                        max_version: 1,
-                    },
-                ]
-            );
+            assert!(commands.contains(&CommandVersion {
+                key: command_key::PUBLISH,
+                min_version: 1,
+                max_version: 2,
+            }));
+            assert!(commands.contains(&CommandVersion {
+                key: command_key::DELIVER,
+                min_version: 1,
+                max_version: 1,
+            }));
+            assert!(commands.contains(&CommandVersion {
+                key: command_key::STREAM_STATS,
+                min_version: 1,
+                max_version: 1,
+            }));
+            assert!(commands.contains(&CommandVersion {
+                key: command_key::CREATE_SUPER_STREAM,
+                min_version: 1,
+                max_version: 1,
+            }));
+            assert!(commands.contains(&CommandVersion {
+                key: command_key::DELETE_SUPER_STREAM,
+                min_version: 1,
+                max_version: 1,
+            }));
         }
         other => panic!("unexpected ExchangeCommandVersionsResponse: {other:?}"),
     }
@@ -1119,7 +1134,7 @@ async fn live_tcp_full_stream_protocol_lifecycle() {
         &mut tcp,
         &StreamCommand::Close {
             correlation_id: 24,
-            closing_code: ResponseCode::Ok,
+            closing_code: ResponseCode::Ok.as_u16(),
             closing_reason: "Normal close".into(),
         },
     )
@@ -1729,9 +1744,9 @@ async fn live_tcp_super_stream_route_partitions_stats_and_frame_too_large() {
 
     match recv_cmd(&mut tcp).await {
         StreamCommand::Close {
-            closing_code: ResponseCode::FrameTooLarge,
+            closing_code: c,
             ..
-        } => {}
+        } if c == ResponseCode::FrameTooLarge.as_u16() => {}
         other => panic!("expected server Close(FrameTooLarge), got: {other:?}"),
     }
 
@@ -2418,6 +2433,1944 @@ async fn stream_fixes_match_unfiltered_empty_stats_open_close_super_stream_valid
         }
         other => panic!("expected Deliver, got {other:?}"),
     }
+
+    let _ = shutdown_tx.send(true);
+    server_handle.await.unwrap();
+}
+
+#[test]
+fn protocol_response_codes_and_version_ranges() {
+    use rustmq_proto_stream::server_supported_version_range;
+
+    let all_codes = [
+        (0x01, ResponseCode::Ok),
+        (0x02, ResponseCode::StreamDoesNotExist),
+        (0x03, ResponseCode::SubscriptionIdAlreadyExists),
+        (0x04, ResponseCode::SubscriptionIdDoesNotExist),
+        (0x05, ResponseCode::StreamAlreadyExists),
+        (0x06, ResponseCode::StreamNotAvailable),
+        (0x07, ResponseCode::SaslMechanismNotSupported),
+        (0x08, ResponseCode::AuthenticationFailure),
+        (0x09, ResponseCode::SaslError),
+        (0x0a, ResponseCode::SaslChallenge),
+        (0x0b, ResponseCode::AuthenticationFailureLoopback),
+        (0x0c, ResponseCode::VirtualHostAccessFailure),
+        (0x0d, ResponseCode::UnknownFrame),
+        (0x0e, ResponseCode::FrameTooLarge),
+        (0x0f, ResponseCode::InternalError),
+        (0x10, ResponseCode::AccessRefused),
+        (0x11, ResponseCode::PreconditionFailed),
+        (0x12, ResponseCode::PublisherDoesNotExist),
+        (0x13, ResponseCode::NoOffset),
+    ];
+    for (raw, expected) in all_codes {
+        assert_eq!(ResponseCode::from_u16(raw), Some(expected));
+        assert_eq!(expected.as_u16(), raw);
+    }
+    assert_eq!(ResponseCode::from_u16(0x00), None);
+    assert_eq!(ResponseCode::from_u16(0x14), None);
+    assert_eq!(ResponseCode::from_u16(0xffff), None);
+
+    assert_eq!(
+        server_supported_version_range(command_key::PUBLISH),
+        Some((PROTOCOL_VERSION_1, PROTOCOL_VERSION_2))
+    );
+    assert_eq!(
+        server_supported_version_range(command_key::SUBSCRIBE),
+        Some((PROTOCOL_VERSION_1, PROTOCOL_VERSION_1))
+    );
+    assert_eq!(server_supported_version_range(0x9999), None);
+}
+
+#[test]
+fn osiris_chunk_error_paths_and_boundaries() {
+    use rustmq_proto_stream::OSIRIS_SUB_BATCH_FLAG;
+    use rustmq_proto_stream::chunk::select_chunk_entry_count;
+
+    // Empty entries rejected by encode_osiris_chunk; select/pack return 0 / None.
+    assert!(encode_osiris_chunk(0, 0, DEFAULT_OSIRIS_EPOCH, &[]).is_err());
+    assert_eq!(select_chunk_entry_count(&[], Some(1024)), 0);
+    assert!(
+        pack_stream_entries_into_chunk(&[], Some(1024))
+            .unwrap()
+            .is_none()
+    );
+
+    // Non-contiguous offsets stop packing at the gap.
+    let gapped = vec![
+        StreamEntry {
+            offset: 5,
+            timestamp_ms: 100,
+            properties: BasicProperties::default(),
+            body: Bytes::from_static(b"a"),
+        },
+        StreamEntry {
+            offset: 8,
+            timestamp_ms: 101,
+            properties: BasicProperties::default(),
+            body: Bytes::from_static(b"b"),
+        },
+    ];
+    assert_eq!(select_chunk_entry_count(&gapped, None), 1);
+
+    // Entry count is capped at u16::MAX.
+    let oversized_count: Vec<StreamEntry> = (0..=u64::from(u16::MAX))
+        .map(|i| StreamEntry {
+            offset: i,
+            timestamp_ms: 1,
+            properties: BasicProperties::default(),
+            body: Bytes::new(),
+        })
+        .collect();
+    assert_eq!(
+        select_chunk_entry_count(&oversized_count, None),
+        usize::from(u16::MAX)
+    );
+
+    // Helper to build a raw Osiris chunk with valid CRC over custom data section.
+    let build_raw_chunk = |magic: u8,
+                           ctype: u8,
+                           num_entries: u16,
+                           data_len_override: Option<u32>,
+                           trailer_len: u32,
+                           data_section: &[u8]| {
+        let mut buf = BytesMut::with_capacity(OSIRIS_HEADER_LEN + data_section.len());
+        buf.put_u8(magic);
+        buf.put_u8(ctype);
+        buf.put_u16(num_entries);
+        buf.put_u32(u32::from(num_entries));
+        buf.put_i64(1_700_000_000_000);
+        buf.put_u64(DEFAULT_OSIRIS_EPOCH);
+        buf.put_u64(0);
+        buf.put_u32(crc32fast::hash(data_section));
+        buf.put_u32(data_len_override.unwrap_or(data_section.len() as u32));
+        buf.put_u32(trailer_len);
+        buf.put_u32(0);
+        buf.put_slice(data_section);
+        buf.freeze()
+    };
+
+    // 1. Truncated header (< 48 bytes)
+    assert!(
+        decode_osiris_chunk(&[0u8; 10])
+            .unwrap_err()
+            .to_string()
+            .contains("truncated Osiris chunk header")
+    );
+
+    // 2. Unsupported magic_version
+    let bad_magic = build_raw_chunk(0x40, OSIRIS_CHUNK_TYPE_USER, 0, None, 0, &[]);
+    assert!(
+        decode_osiris_chunk(&bad_magic)
+            .unwrap_err()
+            .to_string()
+            .contains("magic_version")
+    );
+
+    // 3. Unsupported chunk_type
+    let bad_type = build_raw_chunk(OSIRIS_MAGIC_VERSION, 0x01, 0, None, 0, &[]);
+    assert!(
+        decode_osiris_chunk(&bad_type)
+            .unwrap_err()
+            .to_string()
+            .contains("chunk_type")
+    );
+
+    // 4. Truncated payload (declared data_length > available bytes)
+    let trunc_payload = build_raw_chunk(
+        OSIRIS_MAGIC_VERSION,
+        OSIRIS_CHUNK_TYPE_USER,
+        1,
+        Some(100),
+        0,
+        &[0, 0, 0, 1, b'x'],
+    );
+    assert!(
+        decode_osiris_chunk(&trunc_payload)
+            .unwrap_err()
+            .to_string()
+            .contains("truncated Osiris chunk payload")
+    );
+
+    // 5. Truncated trailer (total_end > raw.len())
+    let trunc_trailer = build_raw_chunk(
+        OSIRIS_MAGIC_VERSION,
+        OSIRIS_CHUNK_TYPE_USER,
+        0,
+        Some(0),
+        16,
+        &[],
+    );
+    assert!(
+        decode_osiris_chunk(&trunc_trailer)
+            .unwrap_err()
+            .to_string()
+            .contains("truncated Osiris chunk payload")
+    );
+
+    // 6. Truncated entry length prefix (< 4 bytes left for entry)
+    let trunc_len_prefix = build_raw_chunk(
+        OSIRIS_MAGIC_VERSION,
+        OSIRIS_CHUNK_TYPE_USER,
+        1,
+        None,
+        0,
+        &[0x00, 0x01],
+    );
+    assert!(
+        decode_osiris_chunk(&trunc_len_prefix)
+            .unwrap_err()
+            .to_string()
+            .contains("truncated Osiris entry length prefix")
+    );
+
+    // 7. Sub-batch flag set on entry length
+    let mut sub_batch_data = BytesMut::new();
+    sub_batch_data.put_u32(OSIRIS_SUB_BATCH_FLAG | 4);
+    sub_batch_data.put_slice(b"test");
+    let sub_batch = build_raw_chunk(
+        OSIRIS_MAGIC_VERSION,
+        OSIRIS_CHUNK_TYPE_USER,
+        1,
+        None,
+        0,
+        &sub_batch_data,
+    );
+    assert!(
+        decode_osiris_chunk(&sub_batch)
+            .unwrap_err()
+            .to_string()
+            .contains("sub-batch")
+    );
+
+    // 8. Truncated entry payload (entry claims 20 bytes, only 3 available)
+    let mut trunc_entry_data = BytesMut::new();
+    trunc_entry_data.put_u32(20);
+    trunc_entry_data.put_slice(b"abc");
+    let trunc_entry = build_raw_chunk(
+        OSIRIS_MAGIC_VERSION,
+        OSIRIS_CHUNK_TYPE_USER,
+        1,
+        None,
+        0,
+        &trunc_entry_data,
+    );
+    assert!(
+        decode_osiris_chunk(&trunc_entry)
+            .unwrap_err()
+            .to_string()
+            .contains("truncated Osiris entry payload")
+    );
+
+    // 9. Trailing unread bytes in data section
+    let mut trailing_data = BytesMut::new();
+    trailing_data.put_u32(2);
+    trailing_data.put_slice(b"hi");
+    trailing_data.put_u8(0xff);
+    let trailing = build_raw_chunk(
+        OSIRIS_MAGIC_VERSION,
+        OSIRIS_CHUNK_TYPE_USER,
+        1,
+        None,
+        0,
+        &trailing_data,
+    );
+    assert!(
+        decode_osiris_chunk(&trailing)
+            .unwrap_err()
+            .to_string()
+            .contains("trailing bytes")
+    );
+}
+
+#[tokio::test]
+async fn codec_frame_readers_wire_errors_and_edge_variants() {
+    use rustmq_proto_stream::codec::read_frame_buffered;
+    use rustmq_proto_stream::{FrameReadError, HARD_FRAME_SIZE_CAP, WireReader, WireWriter};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    // FrameReadError Display formatting for all 3 variants.
+    assert!(
+        FrameReadError::TooLarge { size: 100, max: 50 }
+            .to_string()
+            .contains("100")
+    );
+    assert!(
+        FrameReadError::UnexpectedEof
+            .to_string()
+            .contains("unexpected EOF")
+    );
+    assert!(
+        FrameReadError::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe"))
+            .to_string()
+            .contains("I/O error")
+    );
+
+    // Custom AsyncRead that yields first byte then returns BrokenPipe to hit read_exact Io branch.
+    struct FailAfterOneByte(bool);
+    impl AsyncRead for FailAfterOneByte {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if !self.0 {
+                self.0 = true;
+                buf.put_slice(&[0x00]);
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "injected io failure",
+                )))
+            }
+        }
+    }
+    let mut failing = FailAfterOneByte(false);
+    assert!(matches!(
+        read_frame(&mut failing, 1024).await,
+        Err(FrameReadError::Io(_))
+    ));
+
+    // read_frame: max_frame_size == 0 uses HARD_FRAME_SIZE_CAP, empty payload (size == 0), TooLarge, truncated payload.
+    let empty_frame = frame_bytes(&[]).unwrap();
+    let mut c = std::io::Cursor::new(empty_frame);
+    assert_eq!(read_frame(&mut c, 0).await.unwrap(), Some(Bytes::new()));
+
+    let mut oversized_hdr = BytesMut::new();
+    oversized_hdr.put_u32(HARD_FRAME_SIZE_CAP + 1);
+    let mut c = std::io::Cursor::new(oversized_hdr.freeze());
+    assert!(matches!(
+        read_frame(&mut c, 0).await,
+        Err(FrameReadError::TooLarge { .. })
+    ));
+
+    let mut small_cap_hdr = BytesMut::new();
+    small_cap_hdr.put_u32(64);
+    let mut c = std::io::Cursor::new(small_cap_hdr.freeze());
+    assert!(matches!(
+        read_frame(&mut c, 32).await,
+        Err(FrameReadError::TooLarge { size: 64, max: 32 })
+    ));
+
+    let mut trunc_payload = BytesMut::new();
+    trunc_payload.put_u32(10);
+    trunc_payload.put_slice(b"abc");
+    let mut c = std::io::Cursor::new(trunc_payload.freeze());
+    assert!(matches!(
+        read_frame(&mut c, 1024).await,
+        Err(FrameReadError::UnexpectedEof)
+    ));
+
+    // read_frame_buffered: max_frame_size == 0, incremental reserve on small buffer, clean EOF, and truncated EOF.
+    struct ChunkedReader {
+        data: Vec<u8>,
+        pos: usize,
+        step: usize,
+    }
+    impl AsyncRead for ChunkedReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.pos >= self.data.len() {
+                return Poll::Ready(Ok(()));
+            }
+            let take = (self.data.len() - self.pos).min(self.step).min(buf.remaining());
+            buf.put_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let payload = vec![0xab; 512];
+    let framed = frame_bytes(&payload).unwrap();
+    let mut reader = ChunkedReader {
+        data: framed.to_vec(),
+        pos: 0,
+        step: 7,
+    };
+    let mut buf = BytesMut::with_capacity(8);
+    let got = read_frame_buffered(&mut reader, &mut buf, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.as_ref(), payload.as_slice());
+    assert_eq!(read_frame_buffered(&mut reader, &mut buf, 0).await.unwrap(), None);
+
+    // Truncated EOF in read_frame_buffered.
+    let mut trunc_reader = std::io::Cursor::new(vec![0x00, 0x00, 0x00, 0x10, 0x01, 0x02]);
+    let mut buf2 = BytesMut::new();
+    assert!(matches!(
+        read_frame_buffered(&mut trunc_reader, &mut buf2, 1024).await,
+        Err(FrameReadError::UnexpectedEof)
+    ));
+
+    // WireReader / WireWriter edge cases.
+    let mut r = WireReader::new(Bytes::from_static(&[0x01]));
+    assert!(r.read_u32().is_err());
+
+    let mut w = WireWriter::with_capacity(32);
+    w.write_u16((-2i16) as u16);
+    let mut r = WireReader::new(w.into_bytes());
+    assert!(r.read_nullable_string().is_err());
+
+    // read_bytes: -1 (null -> empty), -2 (invalid negative), truncated.
+    let mut b = BytesMut::new();
+    b.put_i32(-1);
+    let mut r = WireReader::new(b.freeze());
+    assert_eq!(r.read_bytes().unwrap(), Bytes::new());
+
+    let mut b = BytesMut::new();
+    b.put_i32(-2);
+    let mut r = WireReader::new(b.freeze());
+    assert!(r.read_bytes().is_err());
+
+    let mut b = BytesMut::new();
+    b.put_i32(10);
+    b.put_slice(b"short");
+    let mut r = WireReader::new(b.freeze());
+    assert!(r.read_bytes().is_err());
+
+    // read_u32_bytes truncated.
+    let mut b = BytesMut::new();
+    b.put_u32(10);
+    b.put_slice(b"xy");
+    let mut r = WireReader::new(b.freeze());
+    assert!(r.read_u32_bytes().is_err());
+
+    // read_response_code unknown code.
+    let mut b = BytesMut::new();
+    b.put_u16(0x9999);
+    let mut r = WireReader::new(b.freeze());
+    assert!(r.read_response_code().is_err());
+
+    // write_offset_spec / read_offset_spec including Last and invalid kind.
+    let mut w = WireWriter::with_capacity(16);
+    w.write_offset_spec(StreamOffsetSpec::Last);
+    w.write_u16(0x00ff);
+    let mut r = WireReader::new(w.into_bytes());
+    assert_eq!(r.read_offset_spec().unwrap(), StreamOffsetSpec::Last);
+    assert!(r.read_offset_spec().is_err());
+
+    // Encode/decode edge commands: MetadataResponse with replicas, SaslAuthenticateResponse with opaque data,
+    // Unknown command, and Subscribe with omitted trailing properties (Go client wire layout).
+    let edge_cmds = vec![
+        StreamCommand::MetadataResponse {
+            correlation_id: 99,
+            brokers: vec![BrokerInfo {
+                reference: 0,
+                host: "127.0.0.1".into(),
+                port: 5552,
+            }],
+            streams: vec![StreamMetadata {
+                stream: "rep.s".into(),
+                code: ResponseCode::Ok,
+                leader_ref: 0,
+                replica_refs: vec![1, 2],
+            }],
+        },
+        StreamCommand::SaslAuthenticateResponse {
+            correlation_id: 100,
+            code: ResponseCode::SaslChallenge,
+            sasl_opaque_data: Some(Bytes::from_static(b"challenge-bytes")),
+        },
+        StreamCommand::Unknown {
+            key: 0x00fe,
+            version: 1,
+        },
+    ];
+    for cmd in edge_cmds {
+        let encoded = encode_command(&cmd).unwrap();
+        let decoded = decode_command(encoded).unwrap();
+        assert_eq!(decoded, cmd);
+    }
+
+    // Subscribe wire frame omitting trailing properties count (remaining() == 0).
+    let mut w = WireWriter::with_capacity(32);
+    w.write_header(command_key::SUBSCRIBE, PROTOCOL_VERSION_1);
+    w.write_u32(77);
+    w.write_u8(3);
+    w.write_string("no-props.s").unwrap();
+    w.write_offset_spec(StreamOffsetSpec::Last);
+    w.write_u16(4);
+    let sub_cmd = decode_command(w.into_bytes()).unwrap();
+    assert_eq!(
+        sub_cmd,
+        StreamCommand::Subscribe {
+            correlation_id: 77,
+            subscription_id: 3,
+            stream: "no-props.s".into(),
+            offset: StreamOffsetSpec::Last,
+            credit: 4,
+            properties: vec![],
+        }
+    );
+}
+
+#[tokio::test]
+async fn live_tcp_pre_open_access_refused_auth_lockout_and_protocol_errors() {
+    // Verify StreamServerConfig::default() values.
+    let default_cfg = StreamServerConfig::default();
+    assert_eq!(default_cfg.advertise_host, "127.0.0.1");
+    assert_eq!(default_cfg.advertise_port, 5552);
+
+    let dir = tempdir().unwrap();
+    let (addr, _storage, _broker, shutdown_tx, server_handle) =
+        start_test_server(dir.path(), 0, 0).await;
+
+    // 1. Open before SaslAuthenticate returns AuthenticationFailure and closes connection.
+    {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::Open {
+                correlation_id: 1,
+                virtual_host: "/".into(),
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_cmd(&mut tcp).await,
+            StreamCommand::OpenResponse {
+                correlation_id: 1,
+                code: ResponseCode::AuthenticationFailure,
+                connection_properties: vec![],
+            }
+        );
+        let eof = timeout(Duration::from_secs(2), read_frame(&mut tcp, 1_048_576))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(eof.is_none());
+    }
+
+    // 2. SASL PLAIN edge cases (extra NUL, mismatched authzid) + 5 consecutive auth failures close connection.
+    {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::SaslAuthenticate {
+                correlation_id: 1,
+                mechanism: "PLAIN".into(),
+                sasl_opaque_data: Bytes::from_static(b"\0guest\0guest\0extra"),
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_cmd(&mut tcp).await,
+            StreamCommand::SaslAuthenticateResponse {
+                correlation_id: 1,
+                code: ResponseCode::SaslError,
+                sasl_opaque_data: None,
+            }
+        );
+
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::SaslAuthenticate {
+                correlation_id: 2,
+                mechanism: "PLAIN".into(),
+                sasl_opaque_data: Bytes::from_static(b"other\0guest\0guest"),
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_cmd(&mut tcp).await,
+            StreamCommand::SaslAuthenticateResponse {
+                correlation_id: 2,
+                code: ResponseCode::AuthenticationFailure,
+                sasl_opaque_data: None,
+            }
+        );
+
+        for attempt in 1..=5u32 {
+            send_cmd(
+                &mut tcp,
+                &StreamCommand::SaslAuthenticate {
+                    correlation_id: 10 + attempt,
+                    mechanism: "PLAIN".into(),
+                    sasl_opaque_data: Bytes::from_static(b"\0guest\0badpass"),
+                },
+            )
+            .await;
+            assert_eq!(
+                recv_cmd(&mut tcp).await,
+                StreamCommand::SaslAuthenticateResponse {
+                    correlation_id: 10 + attempt,
+                    code: ResponseCode::AuthenticationFailure,
+                    sasl_opaque_data: None,
+                }
+            );
+        }
+        let eof = timeout(Duration::from_secs(2), read_frame(&mut tcp, 1_048_576))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(eof.is_none(), "connection must close after 5 failed auths");
+    }
+
+    // 3. Authenticated but BEFORE Open (vhost == None): all vhost-scoped commands return AccessRefused.
+    {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::SaslAuthenticate {
+                correlation_id: 1,
+                mechanism: "PLAIN".into(),
+                sasl_opaque_data: Bytes::from_static(b"\0guest\0guest"),
+            },
+        )
+        .await;
+        let _ = recv_cmd(&mut tcp).await;
+        let _ = recv_cmd(&mut tcp).await; // server Tune
+
+        // Client sending Tune command (not just TuneResponse) is accepted with server frame_max==0.
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::Tune {
+                frame_max: 0,
+                heartbeat: 0,
+            },
+        )
+        .await;
+
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::Create {
+                correlation_id: 2,
+                stream: "pre.s".into(),
+                arguments: vec![],
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_cmd(&mut tcp).await,
+            StreamCommand::CreateResponse {
+                correlation_id: 2,
+                code: ResponseCode::AccessRefused,
+            }
+        );
+
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::Delete {
+                correlation_id: 3,
+                stream: "pre.s".into(),
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_cmd(&mut tcp).await,
+            StreamCommand::DeleteResponse {
+                correlation_id: 3,
+                code: ResponseCode::AccessRefused,
+            }
+        );
+
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::Metadata {
+                correlation_id: 4,
+                streams: vec!["pre.s".into()],
+            },
+        )
+        .await;
+        match recv_cmd(&mut tcp).await {
+            StreamCommand::MetadataResponse { streams, .. } => {
+                assert_eq!(streams[0].code, ResponseCode::AccessRefused);
+            }
+            other => panic!("unexpected MetadataResponse: {other:?}"),
+        }
+
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::DeclarePublisher {
+                correlation_id: 5,
+                publisher_id: 1,
+                publisher_reference: String::new(),
+                stream: "pre.s".into(),
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_cmd(&mut tcp).await,
+            StreamCommand::DeclarePublisherResponse {
+                correlation_id: 5,
+                code: ResponseCode::AccessRefused,
+            }
+        );
+
+        // Publish with empty messages is a no-op; non-empty returns PublishError(AccessRefused).
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::Publish {
+                version: PROTOCOL_VERSION_1,
+                publisher_id: 1,
+                messages: vec![],
+            },
+        )
+        .await;
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::Publish {
+                version: PROTOCOL_VERSION_1,
+                publisher_id: 1,
+                messages: vec![PublishMessage {
+                    publishing_id: 1,
+                    filter_value: None,
+                    data: Bytes::from_static(b"x"),
+                }],
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_cmd(&mut tcp).await,
+            StreamCommand::PublishError {
+                publisher_id: 1,
+                errors: vec![PublishErrorEntry {
+                    publishing_id: 1,
+                    code: ResponseCode::AccessRefused,
+                }],
+            }
+        );
+
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::QueryPublisherSequence {
+                correlation_id: 6,
+                publisher_reference: "p".into(),
+                stream: "pre.s".into(),
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_cmd(&mut tcp).await,
+            StreamCommand::QueryPublisherSequenceResponse {
+                correlation_id: 6,
+                code: ResponseCode::AccessRefused,
+                sequence: 0,
+            }
+        );
+
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::DeletePublisher {
+                correlation_id: 7,
+                publisher_id: 1,
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_cmd(&mut tcp).await,
+            StreamCommand::DeletePublisherResponse {
+                correlation_id: 7,
+                code: ResponseCode::AccessRefused,
+            }
+        );
+
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::Subscribe {
+                correlation_id: 8,
+                subscription_id: 1,
+                stream: "pre.s".into(),
+                offset: StreamOffsetSpec::First,
+                credit: 1,
+                properties: vec![],
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_cmd(&mut tcp).await,
+            StreamCommand::SubscribeResponse {
+                correlation_id: 8,
+                code: ResponseCode::AccessRefused,
+            }
+        );
+
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::Unsubscribe {
+                correlation_id: 9,
+                subscription_id: 1,
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_cmd(&mut tcp).await,
+            StreamCommand::UnsubscribeResponse {
+                correlation_id: 9,
+                code: ResponseCode::AccessRefused,
+            }
+        );
+
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::QueryOffset {
+                correlation_id: 10,
+                reference: "r".into(),
+                stream: "pre.s".into(),
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_cmd(&mut tcp).await,
+            StreamCommand::QueryOffsetResponse {
+                correlation_id: 10,
+                code: ResponseCode::AccessRefused,
+                offset: 0,
+            }
+        );
+
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::Route {
+                correlation_id: 11,
+                routing_key: "0".into(),
+                super_stream: "ss".into(),
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_cmd(&mut tcp).await,
+            StreamCommand::RouteResponse {
+                correlation_id: 11,
+                code: ResponseCode::AccessRefused,
+                streams: vec![],
+            }
+        );
+
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::Partitions {
+                correlation_id: 12,
+                super_stream: "ss".into(),
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_cmd(&mut tcp).await,
+            StreamCommand::PartitionsResponse {
+                correlation_id: 12,
+                code: ResponseCode::AccessRefused,
+                streams: vec![],
+            }
+        );
+
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::StreamStats {
+                correlation_id: 13,
+                stream: "pre.s".into(),
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_cmd(&mut tcp).await,
+            StreamCommand::StreamStatsResponse {
+                correlation_id: 13,
+                code: ResponseCode::AccessRefused,
+                stats: vec![],
+            }
+        );
+
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::CreateSuperStream {
+                correlation_id: 14,
+                name: "ss".into(),
+                partitions: vec!["p0".into()],
+                binding_keys: vec!["0".into()],
+                arguments: vec![],
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_cmd(&mut tcp).await,
+            StreamCommand::CreateSuperStreamResponse {
+                correlation_id: 14,
+                code: ResponseCode::AccessRefused,
+            }
+        );
+
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::DeleteSuperStream {
+                correlation_id: 15,
+                name: "ss".into(),
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_cmd(&mut tcp).await,
+            StreamCommand::DeleteSuperStreamResponse {
+                correlation_id: 15,
+                code: ResponseCode::AccessRefused,
+            }
+        );
+
+        // Client sending CloseResponse closes cleanly.
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::CloseResponse {
+                correlation_id: 0,
+                code: ResponseCode::Ok,
+            },
+        )
+        .await;
+        let eof = timeout(Duration::from_secs(2), read_frame(&mut tcp, 1_048_576))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(eof.is_none());
+    }
+
+    // 4. Unknown command -> Close(UnknownFrame).
+    {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::Unknown {
+                key: 0x00fe,
+                version: 1,
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv_cmd(&mut tcp).await,
+            StreamCommand::Close {
+                closing_code: c,
+                ..
+            } if c == ResponseCode::UnknownFrame.as_u16()
+        ));
+    }
+
+    // 5. Server-only command sent by client (Deliver) -> Close(UnknownFrame).
+    {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        send_cmd(
+            &mut tcp,
+            &StreamCommand::Deliver {
+                subscription_id: 1,
+                chunk: Bytes::from_static(b"bad"),
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv_cmd(&mut tcp).await,
+            StreamCommand::Close {
+                closing_code: c,
+                ..
+            } if c == ResponseCode::UnknownFrame.as_u16()
+        ));
+    }
+
+    // 6. Malformed/truncated command payload -> Close(UnknownFrame).
+    {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        write_frame(&mut tcp, &[0x00, 0x01]).await.unwrap();
+        assert!(matches!(
+            recv_cmd(&mut tcp).await,
+            StreamCommand::Close {
+                closing_code: c,
+                ..
+            } if c == ResponseCode::UnknownFrame.as_u16()
+        ));
+    }
+
+    // 7. Client closes mid-frame -> server cleanly handles UnexpectedEof.
+    {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(&[0x00, 0x00, 0x00, 0x20, 0x01]).await.unwrap();
+        tcp.flush().await.unwrap();
+        drop(tcp);
+    }
+
+    // 8. Graceful server shutdown notifies active connection with Close("Server shutting down").
+    let mut active = TcpStream::connect(addr).await.unwrap();
+    handshake_and_open(&mut active, "guest", "guest", "/", 0, 0).await;
+    let _ = shutdown_tx.send(true);
+    assert!(matches!(
+        recv_cmd(&mut active).await,
+        StreamCommand::Close {
+            closing_code: c,
+            ..
+        } if c == ResponseCode::Ok.as_u16()
+    ));
+    server_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn live_tcp_stream_edge_cases_arguments_errors_and_permissions() {
+    let dir = tempdir().unwrap();
+    let (addr, _storage, broker, shutdown_tx, server_handle) =
+        start_test_server(dir.path(), 0, 0).await;
+
+    // Declare a classic queue so Metadata and DeleteSuperStream non-stream checks can be tested.
+    broker
+        .declare_queue(None, None, "/", "classic.q", QueueDeclareOptions::default())
+        .unwrap();
+    broker
+        .declare_exchange(
+            None,
+            "/",
+            "mixed.ss",
+            ExchangeDeclareOptions {
+                exchange_type: "direct".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker
+        .bind_queue(
+            None,
+            None,
+            "/",
+            "classic.q",
+            "mixed.ss",
+            "0",
+            FieldTable::new(),
+        )
+        .unwrap();
+
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    handshake_and_open(&mut tcp, "guest", "guest", "/", 0, 0).await;
+
+    // Create errors: empty name, bad x-queue-type, invalid numeric arg.
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Create {
+            correlation_id: 1,
+            stream: String::new(),
+            arguments: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::CreateResponse {
+            correlation_id: 1,
+            code: ResponseCode::PreconditionFailed,
+        }
+    );
+
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Create {
+            correlation_id: 2,
+            stream: "bad.type".into(),
+            arguments: vec![("x-queue-type".into(), "classic".into())],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::CreateResponse {
+            correlation_id: 2,
+            code: ResponseCode::PreconditionFailed,
+        }
+    );
+
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Create {
+            correlation_id: 3,
+            stream: "bad.num".into(),
+            arguments: vec![("max-length-bytes".into(), "0".into())],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::CreateResponse {
+            correlation_id: 3,
+            code: ResponseCode::PreconditionFailed,
+        }
+    );
+
+    // Create with all recognized stream argument keys.
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Create {
+            correlation_id: 4,
+            stream: "args.s".into(),
+            arguments: vec![
+                ("x-queue-type".into(), "stream".into()),
+                ("max-length-bytes".into(), "1048576".into()),
+                ("max-age".into(), "1h".into()),
+                ("stream-max-segment-size-bytes".into(), "65536".into()),
+                ("initial-cluster-size".into(), "1".into()),
+                ("queue-leader-locator".into(), "balanced".into()),
+                ("x-custom-tag".into(), "v1".into()),
+            ],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::CreateResponse {
+            correlation_id: 4,
+            code: ResponseCode::Ok,
+        }
+    );
+
+    // Re-creating existing stream with mismatched arguments -> PreconditionFailed.
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Create {
+            correlation_id: 5,
+            stream: "args.s".into(),
+            arguments: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::CreateResponse {
+            correlation_id: 5,
+            code: ResponseCode::PreconditionFailed,
+        }
+    );
+
+    // Metadata on a classic queue returns StreamNotAvailable.
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Metadata {
+            correlation_id: 6,
+            streams: vec!["classic.q".into()],
+        },
+    )
+    .await;
+    match recv_cmd(&mut tcp).await {
+        StreamCommand::MetadataResponse { streams, .. } => {
+            assert_eq!(streams[0].code, ResponseCode::StreamNotAvailable);
+        }
+        other => panic!("unexpected MetadataResponse: {other:?}"),
+    }
+
+    // Delete non-existent stream -> StreamDoesNotExist.
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Delete {
+            correlation_id: 7,
+            stream: "no.such.stream".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::DeleteResponse {
+            correlation_id: 7,
+            code: ResponseCode::StreamDoesNotExist,
+        }
+    );
+
+    // DeclarePublisher errors: missing stream, duplicate publisher_id.
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::DeclarePublisher {
+            correlation_id: 8,
+            publisher_id: 1,
+            publisher_reference: "p1".into(),
+            stream: "no.such.stream".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::DeclarePublisherResponse {
+            correlation_id: 8,
+            code: ResponseCode::StreamDoesNotExist,
+        }
+    );
+
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::DeclarePublisher {
+            correlation_id: 9,
+            publisher_id: 1,
+            publisher_reference: "named-p".into(),
+            stream: "args.s".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::DeclarePublisherResponse {
+            correlation_id: 9,
+            code: ResponseCode::Ok,
+        }
+    );
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::DeclarePublisher {
+            correlation_id: 10,
+            publisher_id: 1,
+            publisher_reference: "dup".into(),
+            stream: "args.s".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::DeclarePublisherResponse {
+            correlation_id: 10,
+            code: ResponseCode::PreconditionFailed,
+        }
+    );
+    // Also declare unnamed publisher #2 on args.s.
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::DeclarePublisher {
+            correlation_id: 11,
+            publisher_id: 2,
+            publisher_reference: String::new(),
+            stream: "args.s".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::DeclarePublisherResponse {
+            correlation_id: 11,
+            code: ResponseCode::Ok,
+        }
+    );
+
+    // Publish 2 messages to verify non-empty StreamStats and Offset::Last delivery with unbounded frame_max.
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Publish {
+            version: PROTOCOL_VERSION_1,
+            publisher_id: 1,
+            messages: vec![
+                PublishMessage {
+                    publishing_id: 1,
+                    filter_value: None,
+                    data: Bytes::from_static(b"msg-0"),
+                },
+                PublishMessage {
+                    publishing_id: 2,
+                    filter_value: None,
+                    data: Bytes::from_static(b"msg-1"),
+                },
+            ],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::PublishConfirm {
+            publisher_id: 1,
+            publishing_ids: vec![1, 2],
+        }
+    );
+
+    // Non-empty StreamStats returns first_chunk_id=0, committed_chunk_id=1.
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::StreamStats {
+            correlation_id: 12,
+            stream: "args.s".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::StreamStatsResponse {
+            correlation_id: 12,
+            code: ResponseCode::Ok,
+            stats: vec![
+                ("first_chunk_id".into(), 0),
+                ("committed_chunk_id".into(), 1),
+            ],
+        }
+    );
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::StreamStats {
+            correlation_id: 13,
+            stream: "no.such.stream".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::StreamStatsResponse {
+            correlation_id: 13,
+            code: ResponseCode::StreamDoesNotExist,
+            stats: vec![],
+        }
+    );
+
+    // QueryPublisherSequence with empty reference (existing + missing) and named on missing stream.
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::QueryPublisherSequence {
+            correlation_id: 14,
+            publisher_reference: String::new(),
+            stream: "args.s".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::QueryPublisherSequenceResponse {
+            correlation_id: 14,
+            code: ResponseCode::Ok,
+            sequence: 0,
+        }
+    );
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::QueryPublisherSequence {
+            correlation_id: 15,
+            publisher_reference: String::new(),
+            stream: "no.such.stream".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::QueryPublisherSequenceResponse {
+            correlation_id: 15,
+            code: ResponseCode::StreamDoesNotExist,
+            sequence: 0,
+        }
+    );
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::QueryPublisherSequence {
+            correlation_id: 16,
+            publisher_reference: "named-p".into(),
+            stream: "no.such.stream".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::QueryPublisherSequenceResponse {
+            correlation_id: 16,
+            code: ResponseCode::StreamDoesNotExist,
+            sequence: 0,
+        }
+    );
+
+    // DeletePublisher unknown id -> PublisherDoesNotExist.
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::DeletePublisher {
+            correlation_id: 17,
+            publisher_id: 99,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::DeletePublisherResponse {
+            correlation_id: 17,
+            code: ResponseCode::PublisherDoesNotExist,
+        }
+    );
+
+    // Subscribe edge cases: Offset::Last (with frame_max==0), duplicate subscription_id, missing stream.
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Subscribe {
+            correlation_id: 18,
+            subscription_id: 1,
+            stream: "args.s".into(),
+            offset: StreamOffsetSpec::Last,
+            credit: 1,
+            properties: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::SubscribeResponse {
+            correlation_id: 18,
+            code: ResponseCode::Ok,
+        }
+    );
+    assert!(matches!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::Deliver {
+            subscription_id: 1,
+            ..
+        }
+    ));
+
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Subscribe {
+            correlation_id: 19,
+            subscription_id: 1,
+            stream: "args.s".into(),
+            offset: StreamOffsetSpec::First,
+            credit: 1,
+            properties: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::SubscribeResponse {
+            correlation_id: 19,
+            code: ResponseCode::SubscriptionIdAlreadyExists,
+        }
+    );
+
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Subscribe {
+            correlation_id: 20,
+            subscription_id: 2,
+            stream: "no.such.stream".into(),
+            offset: StreamOffsetSpec::First,
+            credit: 1,
+            properties: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::SubscribeResponse {
+            correlation_id: 20,
+            code: ResponseCode::StreamDoesNotExist,
+        }
+    );
+
+    // Unsubscribe unknown subscription_id -> SubscriptionIdDoesNotExist.
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Unsubscribe {
+            correlation_id: 21,
+            subscription_id: 77,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::UnsubscribeResponse {
+            correlation_id: 21,
+            code: ResponseCode::SubscriptionIdDoesNotExist,
+        }
+    );
+
+    // QueryOffset / StoreOffset on missing stream.
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::StoreOffset {
+            reference: "ref".into(),
+            stream: "no.such.stream".into(),
+            offset: 1,
+        },
+    )
+    .await;
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::QueryOffset {
+            correlation_id: 22,
+            reference: "ref".into(),
+            stream: "no.such.stream".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::QueryOffsetResponse {
+            correlation_id: 22,
+            code: ResponseCode::StreamDoesNotExist,
+            offset: 0,
+        }
+    );
+
+    // Delete stream externally, then publish on both named (#1) and unnamed (#2) publishers -> PublishError.
+    broker
+        .delete_queue(None, None, "/", "args.s", false, false, true)
+        .unwrap();
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Publish {
+            version: PROTOCOL_VERSION_1,
+            publisher_id: 1,
+            messages: vec![PublishMessage {
+                publishing_id: 3,
+                filter_value: None,
+                data: Bytes::from_static(b"gone-named"),
+            }],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::PublishError {
+            publisher_id: 1,
+            errors: vec![PublishErrorEntry {
+                publishing_id: 3,
+                code: ResponseCode::StreamDoesNotExist,
+            }],
+        }
+    );
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Publish {
+            version: PROTOCOL_VERSION_1,
+            publisher_id: 2,
+            messages: vec![PublishMessage {
+                publishing_id: 4,
+                filter_value: None,
+                data: Bytes::from_static(b"gone-unnamed"),
+            }],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::PublishError {
+            publisher_id: 2,
+            errors: vec![PublishErrorEntry {
+                publishing_id: 4,
+                code: ResponseCode::StreamDoesNotExist,
+            }],
+        }
+    );
+
+    // Route on missing super stream, CreateSuperStream bad args + duplicate, DeleteSuperStream missing + classic bound queue.
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Route {
+            correlation_id: 23,
+            routing_key: "0".into(),
+            super_stream: "missing.ss".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::RouteResponse {
+            correlation_id: 23,
+            code: ResponseCode::StreamDoesNotExist,
+            streams: vec![],
+        }
+    );
+
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::CreateSuperStream {
+            correlation_id: 24,
+            name: "dup.ss".into(),
+            partitions: vec!["dup-0".into()],
+            binding_keys: vec!["0".into()],
+            arguments: vec![("max-length-bytes".into(), "not-a-number".into())],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::CreateSuperStreamResponse {
+            correlation_id: 24,
+            code: ResponseCode::PreconditionFailed,
+        }
+    );
+
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::CreateSuperStream {
+            correlation_id: 25,
+            name: "dup.ss".into(),
+            partitions: vec!["dup-0".into()],
+            binding_keys: vec!["0".into()],
+            arguments: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::CreateSuperStreamResponse {
+            correlation_id: 25,
+            code: ResponseCode::Ok,
+        }
+    );
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::CreateSuperStream {
+            correlation_id: 26,
+            name: "dup.ss".into(),
+            partitions: vec!["dup-0".into()],
+            binding_keys: vec!["0".into()],
+            arguments: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::CreateSuperStreamResponse {
+            correlation_id: 26,
+            code: ResponseCode::StreamAlreadyExists,
+        }
+    );
+
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::DeleteSuperStream {
+            correlation_id: 27,
+            name: "missing.ss".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::DeleteSuperStreamResponse {
+            correlation_id: 27,
+            code: ResponseCode::StreamDoesNotExist,
+        }
+    );
+
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::DeleteSuperStream {
+            correlation_id: 28,
+            name: "mixed.ss".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::DeleteSuperStreamResponse {
+            correlation_id: 28,
+            code: ResponseCode::PreconditionFailed,
+        }
+    );
+
+    // Fine-grained permission denials on Create/Delete/QueryOffset/QueryPublisherSequence/Route/Partitions/StreamStats/StoreOffset/Publish/SuperStream.
+    broker
+        .put_user("limited", Some("lpass"), None, Vec::new())
+        .unwrap();
+    broker
+        .set_permission(PermissionMeta {
+            user: "limited".into(),
+            vhost: "/".into(),
+            configure: "^only-ss$".into(),
+            write: "^writable\\.s$".into(),
+            read: "^$".into(),
+        })
+        .unwrap();
+    send_cmd(
+        &mut tcp,
+        &StreamCommand::Create {
+            correlation_id: 29,
+            stream: "writable.s".into(),
+            arguments: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut tcp).await,
+        StreamCommand::CreateResponse {
+            correlation_id: 29,
+            code: ResponseCode::Ok,
+        }
+    );
+
+    let mut lim = TcpStream::connect(addr).await.unwrap();
+    handshake_and_open(&mut lim, "limited", "lpass", "/", 1_048_576, 0).await;
+
+    // DeclarePublisher succeeds while write permission exists, then revoke write permission -> Publish returns AccessRefused.
+    send_cmd(
+        &mut lim,
+        &StreamCommand::DeclarePublisher {
+            correlation_id: 30,
+            publisher_id: 1,
+            publisher_reference: "p".into(),
+            stream: "writable.s".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut lim).await,
+        StreamCommand::DeclarePublisherResponse {
+            correlation_id: 30,
+            code: ResponseCode::Ok,
+        }
+    );
+    broker
+        .set_permission(PermissionMeta {
+            user: "limited".into(),
+            vhost: "/".into(),
+            configure: "^only-ss$".into(),
+            write: "^$".into(),
+            read: "^$".into(),
+        })
+        .unwrap();
+    send_cmd(
+        &mut lim,
+        &StreamCommand::Publish {
+            version: PROTOCOL_VERSION_1,
+            publisher_id: 1,
+            messages: vec![PublishMessage {
+                publishing_id: 1,
+                filter_value: None,
+                data: Bytes::from_static(b"revoked"),
+            }],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut lim).await,
+        StreamCommand::PublishError {
+            publisher_id: 1,
+            errors: vec![PublishErrorEntry {
+                publishing_id: 1,
+                code: ResponseCode::AccessRefused,
+            }],
+        }
+    );
+
+    // Denied Create, Delete, QueryPublisherSequence, QueryOffset, StoreOffset, Route, Partitions, StreamStats.
+    send_cmd(
+        &mut lim,
+        &StreamCommand::Create {
+            correlation_id: 31,
+            stream: "denied.s".into(),
+            arguments: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut lim).await,
+        StreamCommand::CreateResponse {
+            correlation_id: 31,
+            code: ResponseCode::AccessRefused,
+        }
+    );
+    send_cmd(
+        &mut lim,
+        &StreamCommand::Delete {
+            correlation_id: 32,
+            stream: "writable.s".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut lim).await,
+        StreamCommand::DeleteResponse {
+            correlation_id: 32,
+            code: ResponseCode::AccessRefused,
+        }
+    );
+    send_cmd(
+        &mut lim,
+        &StreamCommand::QueryPublisherSequence {
+            correlation_id: 33,
+            publisher_reference: "p".into(),
+            stream: "writable.s".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut lim).await,
+        StreamCommand::QueryPublisherSequenceResponse {
+            correlation_id: 33,
+            code: ResponseCode::AccessRefused,
+            sequence: 0,
+        }
+    );
+    send_cmd(
+        &mut lim,
+        &StreamCommand::StoreOffset {
+            reference: "r".into(),
+            stream: "writable.s".into(),
+            offset: 1,
+        },
+    )
+    .await;
+    send_cmd(
+        &mut lim,
+        &StreamCommand::QueryOffset {
+            correlation_id: 34,
+            reference: "r".into(),
+            stream: "writable.s".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut lim).await,
+        StreamCommand::QueryOffsetResponse {
+            correlation_id: 34,
+            code: ResponseCode::AccessRefused,
+            offset: 0,
+        }
+    );
+    send_cmd(
+        &mut lim,
+        &StreamCommand::Route {
+            correlation_id: 35,
+            routing_key: "0".into(),
+            super_stream: "dup.ss".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut lim).await,
+        StreamCommand::RouteResponse {
+            correlation_id: 35,
+            code: ResponseCode::AccessRefused,
+            streams: vec![],
+        }
+    );
+    send_cmd(
+        &mut lim,
+        &StreamCommand::Partitions {
+            correlation_id: 36,
+            super_stream: "dup.ss".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut lim).await,
+        StreamCommand::PartitionsResponse {
+            correlation_id: 36,
+            code: ResponseCode::AccessRefused,
+            streams: vec![],
+        }
+    );
+    send_cmd(
+        &mut lim,
+        &StreamCommand::StreamStats {
+            correlation_id: 37,
+            stream: "writable.s".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut lim).await,
+        StreamCommand::StreamStatsResponse {
+            correlation_id: 37,
+            code: ResponseCode::AccessRefused,
+            stats: vec![],
+        }
+    );
+
+    // CreateSuperStream permission checkpoints: no configure on name, no read on name, no configure on part, no write on part.
+    send_cmd(
+        &mut lim,
+        &StreamCommand::CreateSuperStream {
+            correlation_id: 38,
+            name: "denied-ss".into(),
+            partitions: vec!["p0".into()],
+            binding_keys: vec!["0".into()],
+            arguments: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut lim).await,
+        StreamCommand::CreateSuperStreamResponse {
+            correlation_id: 38,
+            code: ResponseCode::AccessRefused,
+        }
+    );
+
+    // Has configure on "only-ss" but not read on "only-ss".
+    send_cmd(
+        &mut lim,
+        &StreamCommand::CreateSuperStream {
+            correlation_id: 39,
+            name: "only-ss".into(),
+            partitions: vec!["p0".into()],
+            binding_keys: vec!["0".into()],
+            arguments: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut lim).await,
+        StreamCommand::CreateSuperStreamResponse {
+            correlation_id: 39,
+            code: ResponseCode::AccessRefused,
+        }
+    );
+
+    // Grant read on "only-ss" -> fails on partition configure.
+    broker
+        .set_permission(PermissionMeta {
+            user: "limited".into(),
+            vhost: "/".into(),
+            configure: "^only-ss$".into(),
+            write: "^$".into(),
+            read: "^only-ss$".into(),
+        })
+        .unwrap();
+    send_cmd(
+        &mut lim,
+        &StreamCommand::CreateSuperStream {
+            correlation_id: 40,
+            name: "only-ss".into(),
+            partitions: vec!["part-0".into()],
+            binding_keys: vec!["0".into()],
+            arguments: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut lim).await,
+        StreamCommand::CreateSuperStreamResponse {
+            correlation_id: 40,
+            code: ResponseCode::AccessRefused,
+        }
+    );
+
+    // Grant configure on partition -> fails on partition write.
+    broker
+        .set_permission(PermissionMeta {
+            user: "limited".into(),
+            vhost: "/".into(),
+            configure: "^(only-ss|part-0|dup\\.ss)$".into(),
+            write: "^$".into(),
+            read: "^only-ss$".into(),
+        })
+        .unwrap();
+    send_cmd(
+        &mut lim,
+        &StreamCommand::CreateSuperStream {
+            correlation_id: 41,
+            name: "only-ss".into(),
+            partitions: vec!["part-0".into()],
+            binding_keys: vec!["0".into()],
+            arguments: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut lim).await,
+        StreamCommand::CreateSuperStreamResponse {
+            correlation_id: 41,
+            code: ResponseCode::AccessRefused,
+        }
+    );
+
+    // DeleteSuperStream on dup.ss where user has configure on exchange "dup.ss" but NOT on partition "dup-0".
+    send_cmd(
+        &mut lim,
+        &StreamCommand::DeleteSuperStream {
+            correlation_id: 42,
+            name: "dup.ss".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_cmd(&mut lim).await,
+        StreamCommand::DeleteSuperStreamResponse {
+            correlation_id: 42,
+            code: ResponseCode::AccessRefused,
+        }
+    );
 
     let _ = shutdown_tx.send(true);
     server_handle.await.unwrap();

@@ -362,4 +362,170 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn cli_flush_policy_converts_all_variants_and_parses_all_subcommands() {
+        assert!(matches!(FlushPolicy::from(CliFlushPolicy::Sync), FlushPolicy::Sync));
+        assert!(matches!(
+            FlushPolicy::from(CliFlushPolicy::GroupCommit),
+            FlushPolicy::GroupCommit
+        ));
+        assert!(matches!(
+            FlushPolicy::from(CliFlushPolicy::Async),
+            FlushPolicy::Async
+        ));
+
+        let check = Cli::try_parse_from(["rustmq", "check-config", "--config", "/tmp/rustmq.toml"])
+            .unwrap();
+        assert!(matches!(check.command, Some(Command::CheckConfig { .. })));
+
+        let bench = Cli::try_parse_from([
+            "rustmq",
+            "bench-storage",
+            "--dir",
+            "/tmp/bench",
+            "--records",
+            "100",
+            "--payload-bytes",
+            "128",
+            "--concurrency",
+            "2",
+            "--flush-policy",
+            "sync",
+        ])
+        .unwrap();
+        assert!(matches!(bench.command, Some(Command::BenchStorage { .. })));
+
+        for sub in [
+            vec!["rustmq", "admin", "cluster-status", "--endpoint", "127.0.0.1:9090"],
+            vec!["rustmq", "admin", "node-info", "--endpoint", "http://127.0.0.1:9090"],
+            vec![
+                "rustmq",
+                "admin",
+                "remove-node",
+                "--endpoint",
+                "127.0.0.1:9090",
+                "--id",
+                "2",
+            ],
+            vec!["rustmq", "--config", "/tmp/server.toml"],
+        ] {
+            assert!(Cli::try_parse_from(sub.clone()).is_ok(), "failed to parse {sub:?}");
+        }
+    }
+
+    #[test]
+    fn cmd_check_config_accepts_valid_toml_and_rejects_missing_or_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_path = dir.path().join("valid.toml");
+        let data_dir = dir.path().join("data");
+        let toml = format!(
+            r#"
+[node]
+node_id = 1
+data_dir = "{}"
+log_level = "warn"
+
+[storage]
+disk_usage_watermark = 0.99
+
+[observability]
+admin_listen_addr = "127.0.0.1:0"
+prometheus_enabled = false
+"#,
+            data_dir.display()
+        );
+        std::fs::write(&valid_path, toml).unwrap();
+        assert!(cmd_check_config(&valid_path).is_ok());
+
+        let missing_path = dir.path().join("does-not-exist.toml");
+        assert!(cmd_check_config(&missing_path).is_err());
+
+        let invalid_path = dir.path().join("invalid.toml");
+        std::fs::write(&invalid_path, "[node]\nnode_id = 0\n").unwrap();
+        assert!(cmd_check_config(&invalid_path).is_err());
+    }
+
+    #[test]
+    fn init_logging_can_be_called_repeatedly() {
+        init_logging("warn");
+        init_logging("info");
+    }
+
+    #[tokio::test]
+    async fn cmd_admin_http_handles_json_plaintext_status_codes_and_errors() {
+        use tokio::net::TcpListener;
+
+        async fn spawn_one_shot_http(raw_response: &'static str) -> std::net::SocketAddr {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(raw_response.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            addr
+        }
+
+        // 1) HTTP/1.1 200 OK with JSON body + http:// prefix and trailing slash.
+        let addr_json = spawn_one_shot_http(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\":\"ok\"}",
+        )
+        .await;
+        cmd_admin_http(
+            &format!("http://{addr_json}/"),
+            "GET",
+            "/api/v1/cluster/status",
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 2) HTTP/1.1 201 Created with POST body + non-JSON plain text response.
+        let addr_created = spawn_one_shot_http(
+            "HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\n\r\nplain-created",
+        )
+        .await;
+        cmd_admin_http(
+            &addr_created.to_string(),
+            "POST",
+            "/api/v1/cluster/nodes",
+            Some(r#"{"id":2,"addr":"127.0.0.1:19002"}"#),
+        )
+        .await
+        .unwrap();
+
+        // 3) HTTP/1.0 200 OK.
+        let addr_10 = spawn_one_shot_http("HTTP/1.0 200 OK\r\n\r\n{\"ok\":true}").await;
+        cmd_admin_http(&addr_10.to_string(), "GET", "/healthz", None)
+            .await
+            .unwrap();
+
+        // 4) Non-2xx status code returns Protocol error with status line and body.
+        let addr_err = spawn_one_shot_http(
+            "HTTP/1.1 500 Internal Server Error\r\n\r\n{\"error\":\"boom\"}",
+        )
+        .await;
+        let err = cmd_admin_http(&addr_err.to_string(), "GET", "/api/v1/node/info", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("500 Internal Server Error"));
+        assert!(err.to_string().contains("boom"));
+
+        // 5) Malformed HTTP response (missing CRLFCRLF separator).
+        let addr_malformed = spawn_one_shot_http("NOT_AN_HTTP_RESPONSE").await;
+        let err = cmd_admin_http(&addr_malformed.to_string(), "GET", "/healthz", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("malformed HTTP response"));
+
+        // 6) run_server fails cleanly on nonexistent config file.
+        let err = run_server(&PathBuf::from("/nonexistent/rustmq-cli-test.toml"))
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+    }
 }

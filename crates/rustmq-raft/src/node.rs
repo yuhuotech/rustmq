@@ -1419,3 +1419,82 @@ fn build_raft_tls_config(cfg: &RustMqConfig) -> Result<Option<RaftTlsConfig>> {
         server_name,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn internal_node_helpers_error_paths() {
+        // 1) InternalForwarder in Cluster mode with uninitialized transport -> Shutdown
+        let fwd = InternalForwarder::new(1, ClusterMode::Cluster, None);
+        let err = fwd
+            .forward_to_node(2, "ping", Bytes::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RustMqError::Shutdown(_)));
+
+        // 2) TransportRouter with missing METADATA_GROUP_ID returns ForwardPropose ok=false
+        let router = Arc::new(TransportRouter {
+            local_node_id: 1,
+            groups: DashMap::new(),
+            forwarder: Arc::new(fwd),
+        });
+        let resp = router
+            .dispatch(WireRequest::ForwardConfigChange(
+                MembershipChange::RemoveNode(2),
+            ))
+            .await;
+        assert!(matches!(
+            resp,
+            WireResponse::ForwardPropose(ForwardProposeResp { ok: false, .. })
+        ));
+
+        // 3) build_raft_tls_config missing cert_path / missing key_path
+        let mut cfg = RustMqConfig::default();
+        cfg.tls.enabled = true;
+        cfg.tls.raft_tls_enabled = true;
+        assert!(build_raft_tls_config(&cfg).is_err());
+        cfg.tls.cert_path = Some(PathBuf::from("cert.pem"));
+        assert!(build_raft_tls_config(&cfg).is_err());
+
+        // 4) Standalone propose_config_change_or_forward & invalid group_id in Cluster mode
+        let dir = TempDir::new().unwrap();
+        let mut scfg = RustMqConfig::default();
+        scfg.node.node_id = 1;
+        scfg.node.data_dir = dir.path().to_path_buf();
+        scfg.cluster.mode = ClusterMode::Standalone;
+        scfg.cluster.data_shard_count = 1;
+        let kv = Arc::new(RedbKvStore::open(scfg.meta_dir().join("meta.redb")).unwrap());
+        let standalone = ClusterNode::start(&scfg, kv).await.unwrap();
+        assert!(standalone
+            .propose_config_change_or_forward(MembershipChange::RemoveNode(1))
+            .await
+            .is_err());
+        standalone.transfer_leadership_and_shutdown().await.unwrap();
+
+        let dir_c = TempDir::new().unwrap();
+        let lis = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = lis.local_addr().unwrap();
+        drop(lis);
+        let mut ccfg = RustMqConfig::default();
+        ccfg.node.node_id = 1;
+        ccfg.node.data_dir = dir_c.path().to_path_buf();
+        ccfg.cluster.mode = ClusterMode::Cluster;
+        ccfg.cluster.raft_listen_addr = addr;
+        ccfg.cluster.peers = vec![PeerConfig { id: 1, addr }];
+        ccfg.cluster.data_shard_count = 1;
+        let kvc = Arc::new(RedbKvStore::open(ccfg.meta_dir().join("meta.redb")).unwrap());
+        let cluster = ClusterNode::start(&ccfg, kvc).await.unwrap();
+        assert!(cluster.propose_group(99, b"x".to_vec()).await.is_err());
+        assert!(cluster
+            .propose_group_or_forward(99, b"x".to_vec())
+            .await
+            .is_err());
+        cluster.transfer_leadership_and_shutdown().await.unwrap();
+    }
+}

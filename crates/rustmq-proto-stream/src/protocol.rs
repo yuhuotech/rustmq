@@ -408,7 +408,7 @@ pub enum StreamCommand {
     // 0x0016 / 0x8016
     Close {
         correlation_id: u32,
-        closing_code: ResponseCode,
+        closing_code: u16,
         closing_reason: String,
     },
     CloseResponse {

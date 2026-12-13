@@ -437,4 +437,418 @@ mod tests {
         rocket.shutdown().await.unwrap();
         storage.shutdown().await.unwrap();
     }
+
+    async fn send_http(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut req =
+            format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+        if let Some(b) = body {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n\r\n", b.len()));
+            req.push_str(b);
+        } else {
+            req.push_str("\r\n");
+        }
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let (hdr, resp_body) = raw.split_once("\r\n\r\n").expect("valid HTTP response");
+        let status: u16 = hdr
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, resp_body.to_string())
+    }
+
+    fn make_bound_addrs(admin: std::net::SocketAddr, raft: Option<std::net::SocketAddr>) -> BoundAddresses {
+        BoundAddresses {
+            admin,
+            raft,
+            amqp: None,
+            amqps: None,
+            rabbitmq_management: None,
+            rabbitmq_stream: None,
+            mqtt: None,
+            stomp: None,
+            rocketmq_namesrv: None,
+            rocketmq_broker: None,
+            rocketmq_vip: None,
+            rocketmq_grpc: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_http_endpoints_cover_standalone_enabled_disabled_metrics_and_errors() {
+        use metrics_exporter_prometheus::PrometheusBuilder;
+        use rustmq_core_rmq::QueueDeclareOptions;
+        use tokio::net::TcpListener;
+
+        let dir = tempdir().unwrap();
+        let mut cfg = RustMqConfig::default();
+        cfg.node.node_id = 1;
+        cfg.node.data_dir = dir.path().to_path_buf();
+        cfg.cluster.mode = ClusterMode::Standalone;
+        cfg.observability.embed_web_ui = true;
+        let cfg = Arc::new(cfg);
+
+        let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+        let cluster = ClusterNode::start(&cfg, storage.meta_kv()).await.unwrap();
+        let rmq = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+        let rocket = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+        rmq.declare_queue(
+            None,
+            None,
+            "/",
+            "admin-test-q",
+            QueueDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let resources = Arc::new(RwLock::new(ResourcePressureSnapshot {
+            disk_usage_ratio: Some(0.42),
+            disk_watermark: 0.85,
+            process_rss_bytes: Some(32_000_000),
+            max_memory_bytes: cfg.node.max_memory_bytes.as_u64(),
+            backpressure_active: true,
+            reason: "test pressure".into(),
+        }));
+
+        // Router 1: everything enabled (web UI, RabbitMQ, RocketMQ, Prometheus).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = AdminState {
+            config: Arc::clone(&cfg),
+            storage: Arc::clone(&storage),
+            cluster: Arc::clone(&cluster),
+            rabbitmq: Some(Arc::clone(&rmq)),
+            rocketmq: Some(Arc::clone(&rocket)),
+            bound_addrs: make_bound_addrs(addr, cluster.local_raft_addr()),
+            resources: Arc::clone(&resources),
+            prometheus: Some(recorder.handle()),
+        };
+        let app = build_router(state);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (code, body) = send_http(addr, "GET", "/", None).await;
+        assert_eq!(code, 200);
+        assert!(body.contains("RustMQ"));
+
+        let (code, body) = send_http(addr, "GET", "/healthz", None).await;
+        assert_eq!(code, 200);
+        assert!(body.contains("\"ok\""));
+
+        let (code, body) = send_http(addr, "GET", "/readyz", None).await;
+        assert_eq!(code, 200);
+        let ready: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(ready["status"], "ready");
+        assert_eq!(ready["node_id"], 1);
+
+        let (code, body) = send_http(addr, "GET", "/api/v1/node/info", None).await;
+        assert_eq!(code, 200);
+        let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(info["node_id"], 1);
+        assert!(info["rabbitmq"].is_object());
+        assert!(info["rocketmq"].is_object());
+
+        let (code, body) = send_http(addr, "GET", "/api/v1/cluster/status", None).await;
+        assert_eq!(code, 200);
+        assert!(body.contains("\"standalone\""));
+
+        // Standalone cluster membership mutations must fail with 400.
+        let (code, body) = send_http(
+            addr,
+            "POST",
+            "/api/v1/cluster/nodes",
+            Some(r#"{"id":2,"addr":"127.0.0.1:19992"}"#),
+        )
+        .await;
+        assert_eq!(code, 400);
+        assert!(body.contains("error"));
+
+        let (code, body) = send_http(addr, "DELETE", "/api/v1/cluster/nodes/2", None).await;
+        assert_eq!(code, 400);
+        assert!(body.contains("error"));
+
+        // RabbitMQ overview & queues.
+        let (code, body) = send_http(addr, "GET", "/api/v1/rabbitmq/overview", None).await;
+        assert_eq!(code, 200);
+        assert!(body.contains("queue_count"));
+
+        let (code, body) = send_http(addr, "GET", "/api/v1/rabbitmq/queues", None).await;
+        assert_eq!(code, 200);
+        assert!(body.contains("admin-test-q"));
+
+        // RocketMQ topics: create using default read/write queue counts (exercises default_queues()).
+        let (code, body) = send_http(
+            addr,
+            "POST",
+            "/api/v1/rocketmq/topics",
+            Some(r#"{"topic_name":"admin-default-topic"}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "create topic failed: {body}");
+        assert!(body.contains("\"created\""));
+
+        let (code, body) = send_http(addr, "GET", "/api/v1/rocketmq/topics", None).await;
+        assert_eq!(code, 200);
+        assert!(body.contains("admin-default-topic"));
+
+        // Empty topic name -> 400.
+        let (code, body) = send_http(
+            addr,
+            "POST",
+            "/api/v1/rocketmq/topics",
+            Some(r#"{"topic_name":"   "}"#),
+        )
+        .await;
+        assert_eq!(code, 400);
+        assert!(body.contains("topic_name cannot be empty"));
+
+        // Illegal path characters in topic name -> broker upsert_topic returns Err -> 400.
+        let (code, body) = send_http(
+            addr,
+            "POST",
+            "/api/v1/rocketmq/topics",
+            Some(r#"{"topic_name":"bad/topic","read_queue_nums":4,"write_queue_nums":4}"#),
+        )
+        .await;
+        assert_eq!(code, 400);
+        assert!(body.contains("error"));
+
+        // Invalid JSON -> 400.
+        let (code, _) = send_http(addr, "POST", "/api/v1/rocketmq/topics", Some("{broken")).await;
+        assert_eq!(code, 400);
+
+        let (code, body) = send_http(addr, "GET", "/api/v1/rocketmq/groups", None).await;
+        assert_eq!(code, 200);
+        assert!(body.starts_with('['));
+
+        // Metrics with backpressure_active = true, then false.
+        let (code, _) = send_http(addr, "GET", "/metrics", None).await;
+        assert_eq!(code, 200);
+        resources.write().backpressure_active = false;
+        let (code, _) = send_http(addr, "GET", "/metrics", None).await;
+        assert_eq!(code, 200);
+
+        server_task.abort();
+
+        // Router 2: web UI disabled, RabbitMQ disabled, RocketMQ disabled, Prometheus disabled.
+        let mut disabled_cfg = (*cfg).clone();
+        disabled_cfg.observability.embed_web_ui = false;
+        disabled_cfg.rabbitmq.enabled = false;
+        disabled_cfg.rocketmq.enabled = false;
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let state2 = AdminState {
+            config: Arc::new(disabled_cfg),
+            storage: Arc::clone(&storage),
+            cluster: Arc::clone(&cluster),
+            rabbitmq: None,
+            rocketmq: None,
+            bound_addrs: make_bound_addrs(addr2, None),
+            resources: Arc::clone(&resources),
+            prometheus: None,
+        };
+        let app2 = build_router(state2);
+        let server_task2 = tokio::spawn(async move {
+            let _ = axum::serve(listener2, app2).await;
+        });
+
+        let (code, _) = send_http(addr2, "GET", "/", None).await;
+        assert_eq!(code, 404);
+        let (code, body) = send_http(addr2, "GET", "/api/v1/rabbitmq/overview", None).await;
+        assert_eq!(code, 404);
+        assert!(body.contains("rabbitmq disabled"));
+        let (code, body) = send_http(addr2, "GET", "/api/v1/rabbitmq/queues", None).await;
+        assert_eq!(code, 404);
+        assert!(body.contains("rabbitmq disabled"));
+        let (code, body) = send_http(addr2, "GET", "/api/v1/rocketmq/topics", None).await;
+        assert_eq!(code, 404);
+        assert!(body.contains("rocketmq disabled"));
+        let (code, body) = send_http(
+            addr2,
+            "POST",
+            "/api/v1/rocketmq/topics",
+            Some(r#"{"topic_name":"t1"}"#),
+        )
+        .await;
+        assert_eq!(code, 404);
+        assert!(body.contains("rocketmq disabled"));
+        let (code, body) = send_http(addr2, "GET", "/api/v1/rocketmq/groups", None).await;
+        assert_eq!(code, 404);
+        assert!(body.contains("rocketmq disabled"));
+        let (code, body) = send_http(addr2, "GET", "/metrics", None).await;
+        assert_eq!(code, 404);
+        assert!(body.contains("prometheus metrics disabled"));
+
+        server_task2.abort();
+        cluster.transfer_leadership_and_shutdown().await.unwrap();
+        rmq.shutdown().await.unwrap();
+        rocket.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn admin_cluster_membership_add_remove_and_leader_metrics() {
+        use std::net::TcpListener as StdTcpListener;
+        use std::time::Duration;
+
+        use metrics_exporter_prometheus::PrometheusBuilder;
+        use tokio::net::TcpListener;
+
+        let p1 = StdTcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let p2 = StdTcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let p3 = StdTcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let peers = vec![
+            PeerConfig { id: 1, addr: p1 },
+            PeerConfig { id: 2, addr: p2 },
+            PeerConfig { id: 3, addr: p3 },
+        ];
+
+        let mut dirs = Vec::new();
+        let mut cfgs = Vec::new();
+        let mut storages = Vec::new();
+        let mut clusters = Vec::new();
+        for &(id, addr) in &[(1u64, p1), (2, p2), (3, p3)] {
+            let dir = tempdir().unwrap();
+            let mut cfg = RustMqConfig::default();
+            cfg.node.node_id = id;
+            cfg.node.data_dir = dir.path().to_path_buf();
+            cfg.cluster.mode = ClusterMode::Cluster;
+            cfg.cluster.raft_listen_addr = addr;
+            cfg.cluster.default_replication_factor = 1;
+            cfg.cluster.data_shard_count = 1;
+            cfg.cluster.peers = peers.clone();
+            let cfg = Arc::new(cfg);
+            let st = Arc::new(StorageHub::open(&cfg).unwrap());
+            let cl = ClusterNode::start(&cfg, st.meta_kv()).await.unwrap();
+            dirs.push(dir);
+            cfgs.push(cfg);
+            storages.push(st);
+            clusters.push(cl);
+        }
+
+        // Wait until all 3 nodes converge on a single metadata leader.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        let leader_id = loop {
+            let leaders: Vec<Option<u64>> =
+                clusters.iter().map(|c| c.metadata_leader_id()).collect();
+            if let Some(lid) = leaders[0]
+                && leaders.iter().all(|l| *l == Some(lid))
+                && clusters[(lid - 1) as usize].status().metadata_group.role == RaftRole::Leader
+            {
+                break lid;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "3-node cluster failed to converge on metadata leader: {leaders:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+
+        let leader_idx = (leader_id - 1) as usize;
+        let leader_cfg = Arc::clone(&cfgs[leader_idx]);
+        let leader_st = Arc::clone(&storages[leader_idx]);
+        let leader_cluster = Arc::clone(&clusters[leader_idx]);
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = AdminState {
+            config: Arc::clone(&leader_cfg),
+            storage: Arc::clone(&leader_st),
+            cluster: Arc::clone(&leader_cluster),
+            rabbitmq: None,
+            rocketmq: None,
+            bound_addrs: make_bound_addrs(addr, leader_cluster.local_raft_addr()),
+            resources: Arc::new(RwLock::new(ResourcePressureSnapshot {
+                disk_usage_ratio: None,
+                disk_watermark: 0.85,
+                process_rss_bytes: None,
+                max_memory_bytes: leader_cfg.node.max_memory_bytes.as_u64(),
+                backpressure_active: false,
+                reason: String::new(),
+            })),
+            prometheus: Some(recorder.handle()),
+        };
+        let app = build_router(state);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (code, body) = send_http(addr, "GET", "/readyz", None).await;
+        assert_eq!(code, 200, "readyz body: {body}");
+        let ready: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(ready["status"], "ready");
+        assert_eq!(ready["metadata_leader_id"], leader_id);
+
+        let (code, _) = send_http(addr, "GET", "/metrics", None).await;
+        assert_eq!(code, 200);
+
+        // Invalid peer id 0 -> 400.
+        let (code, _) = send_http(
+            addr,
+            "POST",
+            "/api/v1/cluster/nodes",
+            Some(r#"{"id":0,"addr":"127.0.0.1:19995"}"#),
+        )
+        .await;
+        assert_eq!(code, 400);
+
+        // Remove non-member -> 400.
+        let (code, _) = send_http(addr, "DELETE", "/api/v1/cluster/nodes/999", None).await;
+        assert_eq!(code, 400);
+
+        // Remove a follower -> succeeds under 3-node quorum, leaving 2 live nodes with stable leader.
+        let follower_id = if leader_id == 1 { 3 } else { 1 };
+        let (code, body) = send_http(
+            addr,
+            "DELETE",
+            &format!("/api/v1/cluster/nodes/{follower_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "remove follower failed: {body}");
+        assert!(body.contains("\"removed\""));
+
+        // Add node 4 -> commits cleanly across the 2 remaining live nodes.
+        let (code, body) = send_http(
+            addr,
+            "POST",
+            "/api/v1/cluster/nodes",
+            Some(r#"{"id":4,"addr":"127.0.0.1:19994"}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "add node 4 failed: {body}");
+        assert!(body.contains("\"added\""));
+
+        server_task.abort();
+        for cl in clusters {
+            cl.transfer_leadership_and_shutdown().await.unwrap();
+        }
+        for st in storages {
+            st.shutdown().await.unwrap();
+        }
+        drop(dirs);
+    }
 }

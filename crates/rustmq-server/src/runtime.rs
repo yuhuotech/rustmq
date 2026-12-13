@@ -803,4 +803,260 @@ mod tests {
             .expect("retry on same data_dir and raft_listen_addr must succeed after startup rollback");
         srv.shutdown().await.unwrap();
     }
+
+    fn ephemeral_standalone_cfg(data_dir: &std::path::Path) -> RustMqConfig {
+        let mut cfg = RustMqConfig::default();
+        cfg.node.node_id = 1;
+        cfg.node.data_dir = data_dir.to_path_buf();
+        cfg.storage.disk_usage_watermark = 0.99;
+        cfg.observability.admin_listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.observability.prometheus_enabled = false;
+        cfg.rabbitmq.amqp_listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.rabbitmq.management_listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.rabbitmq.stream_enabled = false;
+        cfg.rabbitmq.mqtt_enabled = false;
+        cfg.rabbitmq.stomp_enabled = false;
+        cfg.rocketmq.namesrv_listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.rocketmq.broker_listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.rocketmq.vip_listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.rocketmq.grpc_proxy_listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg
+    }
+
+    #[tokio::test]
+    async fn server_start_prometheus_rocketmq_only_accessors_and_duplicate_recorder_err() {
+        let dir1 = tempdir().unwrap();
+        let mut cfg1 = ephemeral_standalone_cfg(dir1.path());
+        cfg1.observability.prometheus_enabled = true;
+        cfg1.rabbitmq.enabled = false;
+        cfg1.rocketmq.enabled = true;
+
+        let srv = RustMqServer::start(cfg1, true).await.unwrap();
+        assert_eq!(srv.config().node.node_id, 1);
+        assert!(srv.rabbitmq().is_none());
+        assert!(srv.rocketmq().is_some());
+        assert!(srv.storage().stats().rocketmq_commit_log.is_some());
+        assert!(srv.bound_addrs().amqp.is_none());
+        assert!(srv.bound_addrs().rocketmq_broker.is_some());
+
+        // Second install_prometheus = true in same process hits recorder already installed error.
+        let dir2 = tempdir().unwrap();
+        let mut cfg2 = ephemeral_standalone_cfg(dir2.path());
+        cfg2.observability.prometheus_enabled = true;
+        cfg2.rabbitmq.enabled = false;
+        cfg2.rocketmq.enabled = true;
+        let err = RustMqServer::start(cfg2, true).await;
+        assert!(err.is_err(), "duplicate prometheus recorder install must return Err");
+
+        srv.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_start_rolls_back_on_cluster_raft_bind_failure_and_rocketmq_bind_failure() {
+        // 1) Occupy raft_listen_addr so ClusterNode::start fails and storage lock rolls back.
+        let dir1 = tempdir().unwrap();
+        let raft_blocker = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raft_addr = raft_blocker.local_addr().unwrap();
+        let mut cfg1 = ephemeral_standalone_cfg(dir1.path());
+        cfg1.cluster.mode = ClusterMode::Cluster;
+        cfg1.cluster.raft_listen_addr = raft_addr;
+        cfg1.cluster.default_replication_factor = 1;
+        cfg1.cluster.data_shard_count = 1;
+        cfg1.cluster.peers = vec![PeerConfig {
+            id: 1,
+            addr: raft_addr,
+        }];
+        cfg1.rocketmq.enabled = false;
+        assert!(
+            RustMqServer::start(cfg1.clone(), false).await.is_err(),
+            "occupied raft port must fail ClusterNode::start"
+        );
+        drop(raft_blocker);
+        // Storage lock must have been released cleanly.
+        let srv1 = RustMqServer::start(cfg1, false).await.unwrap();
+        srv1.shutdown().await.unwrap();
+
+        // 2) Enable BOTH rabbitmq and rocketmq, occupy rocketmq grpc port -> rolls back BOTH brokers!
+        let dir2 = tempdir().unwrap();
+        let grpc_blocker = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg2 = ephemeral_standalone_cfg(dir2.path());
+        cfg2.rabbitmq.enabled = true;
+        cfg2.rocketmq.enabled = true;
+        cfg2.rocketmq.grpc_proxy_listen_addr = grpc_blocker.local_addr().unwrap();
+        assert!(
+            RustMqServer::start(cfg2.clone(), false).await.is_err(),
+            "occupied RocketMQ gRPC port must trigger rollback of both RabbitMQ and RocketMQ"
+        );
+        drop(grpc_blocker);
+        cfg2.rocketmq.grpc_proxy_listen_addr = "127.0.0.1:0".parse().unwrap();
+        let srv2 = RustMqServer::start(cfg2, false).await.unwrap();
+        assert!(srv2.rabbitmq().is_some());
+        assert!(srv2.rocketmq().is_some());
+        srv2.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_start_with_full_tls_amqps_management_and_rocketmq_tls() {
+        use rustmq_common::tls::{TlsClientOptions, build_tls_connector, server_name_from_host};
+        use tokio::net::TcpStream;
+
+        let cert_dir = tempdir().unwrap();
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
+                .unwrap();
+        let cert_path = cert_dir.path().join("server.crt");
+        let key_path = cert_dir.path().join("server.key");
+        fs::write(&cert_path, certified.cert.pem()).unwrap();
+        fs::write(&key_path, certified.signing_key.serialize_pem()).unwrap();
+
+        // A) Full TLS enabled (AMQPS + Management HTTPS + RocketMQ NameSrv/Broker/VIP/gRPC TLS).
+        let dir1 = tempdir().unwrap();
+        let mut cfg1 = ephemeral_standalone_cfg(dir1.path());
+        cfg1.tls.enabled = true;
+        cfg1.tls.cert_path = Some(cert_path.clone());
+        cfg1.tls.key_path = Some(key_path.clone());
+        cfg1.tls.rocketmq_tls_enabled = true;
+        cfg1.rabbitmq.enabled = true;
+        cfg1.rabbitmq.amqps_listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg1.rocketmq.enabled = true;
+
+        let srv = RustMqServer::start(cfg1, false).await.unwrap();
+        let addrs = srv.bound_addrs().clone();
+        let amqps_addr = addrs.amqps.expect("amqps listener should be bound");
+
+        // 1) Valid TLS handshake on AMQPS + AMQP 0-9-1 header -> receives Connection.Start frame!
+        let connector = build_tls_connector(&TlsClientOptions {
+            ca_cert_path: Some(cert_path.clone()),
+            client_cert_path: None,
+            client_key_path: None,
+            alpn_protocols: Vec::new(),
+        })
+        .unwrap();
+        let tcp = TcpStream::connect(amqps_addr).await.unwrap();
+        let mut tls_stream = connector
+            .connect(server_name_from_host("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        tls_stream.write_all(&AMQP_PROTOCOL_HEADER).await.unwrap();
+        tls_stream.flush().await.unwrap();
+        let mut frame_hdr = [0u8; 7];
+        tls_stream.read_exact(&mut frame_hdr).await.unwrap();
+        assert_eq!(frame_hdr[0], 1, "expected AMQP method frame (Connection.Start)");
+        drop(tls_stream);
+
+        // 2) Plaintext garbage to AMQPS -> TLS handshake fails cleanly without crashing server.
+        {
+            let mut bad_tls = TcpStream::connect(amqps_addr).await.unwrap();
+            let _ = bad_tls.write_all(b"NOT_A_TLS_CLIENT_HELLO\r\n").await;
+            let _ = bad_tls.flush().await;
+        }
+
+        // 3) Hold an idle TCP connection open to AMQPS without ClientHello across server shutdown
+        //    to exercise TLS handshake cancellation on shutdown.
+        let _idle_amqps = TcpStream::connect(amqps_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        srv.shutdown().await.unwrap();
+        drop(_idle_amqps);
+
+        // B) TLS with client_ca_path = Some(...) and rocketmq_tls_enabled = true (mTLS gRPC PEM load).
+        let dir2 = tempdir().unwrap();
+        let mut cfg2 = ephemeral_standalone_cfg(dir2.path());
+        cfg2.tls.enabled = true;
+        cfg2.tls.cert_path = Some(cert_path.clone());
+        cfg2.tls.key_path = Some(key_path.clone());
+        cfg2.tls.client_ca_path = Some(cert_path.clone());
+        cfg2.tls.rocketmq_tls_enabled = true;
+        cfg2.rabbitmq.enabled = false;
+        cfg2.rocketmq.enabled = true;
+        let srv2 = RustMqServer::start(cfg2, false).await.unwrap();
+        srv2.shutdown().await.unwrap();
+
+        // C) TLS enabled with rocketmq_tls_enabled = false (hits grpc_pem = None branch).
+        let dir3 = tempdir().unwrap();
+        let mut cfg3 = ephemeral_standalone_cfg(dir3.path());
+        cfg3.tls.enabled = true;
+        cfg3.tls.cert_path = Some(cert_path);
+        cfg3.tls.key_path = Some(key_path);
+        cfg3.tls.rocketmq_tls_enabled = false;
+        cfg3.rabbitmq.enabled = true;
+        cfg3.rocketmq.enabled = true;
+        let srv3 = RustMqServer::start(cfg3, false).await.unwrap();
+        srv3.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatch_amqp_stream_handles_eof_shutdown_invalid_header_and_disabled_amqp10() {
+        let dir = tempdir().unwrap();
+        let mut cfg = ephemeral_standalone_cfg(dir.path());
+        cfg.rocketmq.enabled = false;
+        let cfg = Arc::new(cfg);
+        let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+        let broker = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+
+        // 1) Immediate EOF before 8 bytes -> Ok(()).
+        {
+            let (server_io, client_io) = tokio::io::duplex(64);
+            drop(client_io);
+            let (_tx, rx) = watch::channel(false);
+            assert!(
+                dispatch_amqp_stream(server_io, peer, None, true, Arc::clone(&broker), rx)
+                    .await
+                    .is_ok()
+            );
+        }
+
+        // 2) Shutdown signal while waiting for protocol header -> Ok(()).
+        {
+            let (server_io, mut client_io) = tokio::io::duplex(64);
+            client_io.write_all(b"AM").await.unwrap();
+            let (tx, rx) = watch::channel(false);
+            let task = tokio::spawn(dispatch_amqp_stream(
+                server_io,
+                peer,
+                None,
+                true,
+                Arc::clone(&broker),
+                rx,
+            ));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx.send(true);
+            assert!(task.await.unwrap().is_ok());
+            drop(client_io);
+        }
+
+        // 3) Invalid 8-byte header -> server replies with AMQP_PROTOCOL_HEADER and returns Err.
+        {
+            let (server_io, mut client_io) = tokio::io::duplex(64);
+            client_io.write_all(b"HTTP/1.1").await.unwrap();
+            let (_tx, rx) = watch::channel(false);
+            let err = dispatch_amqp_stream(server_io, peer, None, true, Arc::clone(&broker), rx)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("unsupported AMQP protocol header"));
+            let mut reply = [0u8; 8];
+            client_io.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, AMQP_PROTOCOL_HEADER);
+        }
+
+        // 4) AMQP 1.0 header when amqp10_enabled = false -> rejected with AMQP 0-9-1 header.
+        {
+            let (server_io, mut client_io) = tokio::io::duplex(64);
+            client_io
+                .write_all(&rustmq_proto_amqp10::AMQP10_SASL_HEADER)
+                .await
+                .unwrap();
+            let (_tx, rx) = watch::channel(false);
+            let err = dispatch_amqp_stream(server_io, peer, None, false, Arc::clone(&broker), rx)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("unsupported AMQP protocol header"));
+            let mut reply = [0u8; 8];
+            client_io.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, AMQP_PROTOCOL_HEADER);
+        }
+
+        broker.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
+    }
 }

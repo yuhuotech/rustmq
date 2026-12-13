@@ -1055,4 +1055,121 @@ mod tests {
         assert!(match_tag_expression("||", Some("Any")));
         assert!(match_tag_expression("||", None));
     }
+
+    #[test]
+    fn sql92_operators_escapes_quoted_idents_three_valued_logic_and_type_coercion() {
+        let mut props = sample_props();
+        props.insert("author".into(), "O'Reilly".into());
+        props.insert("my-header".into(), "val-1".into());
+        props.insert("q\"name".into(), "quoted".into());
+        props.insert("neg".into(), "-42".into());
+        props.insert("flag_false".into(), "false".into());
+        props.insert("flag_other".into(), "maybe".into());
+
+        // <= operator, escaped single quotes, quoted identifiers (including escaped double quotes),
+        // signed integers & signed/scientific floats.
+        assert!(Sql92Expr::parse("amount <= 150").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("amount <= 100").unwrap().evaluate(&props));
+        assert!(
+            Sql92Expr::parse("author = 'O''Reilly'")
+                .unwrap()
+                .evaluate(&props)
+        );
+        assert!(
+            Sql92Expr::parse("\"my-header\" = 'val-1' AND \"q\"\"name\" = 'quoted'")
+                .unwrap()
+                .evaluate(&props)
+        );
+        assert!(
+            Sql92Expr::parse("neg = -42 AND amount = +150 AND score <= +9.85e+1 AND score > 1.5e-1")
+                .unwrap()
+                .evaluate(&props)
+        );
+
+        // Bare boolean literals & bare boolean identifiers (true / false / invalid / missing).
+        assert!(Sql92Expr::parse("TRUE").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("FALSE").unwrap().evaluate(&props));
+        assert!(Sql92Expr::parse("NOT FALSE").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("NOT TRUE").unwrap().evaluate(&props));
+        assert!(Sql92Expr::parse("vip").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("flag_false").unwrap().evaluate(&props));
+        assert!(Sql92Expr::parse("NOT flag_false").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("flag_other").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("NOT flag_other").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("missing").unwrap().evaluate(&props));
+
+        // Parenthesized NOT and parenthesized bare bool identifier exercise lookahead branches.
+        assert!(Sql92Expr::parse("(NOT flag_false)").unwrap().evaluate(&props));
+        assert!(Sql92Expr::parse("(vip)").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("((flag_false))").unwrap().evaluate(&props));
+
+        // Boolean comparisons: =, !=, and ordering (< returns Unknown -> false),
+        // plus incompatible types (string/int vs boolean, string vs number).
+        assert!(Sql92Expr::parse("vip != FALSE").unwrap().evaluate(&props));
+        assert!(Sql92Expr::parse("flag_false = FALSE").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("vip < TRUE").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("flag_other = TRUE").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("1 = TRUE").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("TRUE = 'abc'").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("'abc' = TRUE").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("'abc' < 10").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("TRUE < 10").unwrap().evaluate(&props));
+
+        // Three-valued logic truth table for AND / OR / NOT / IN with NULL.
+        assert!(!Sql92Expr::parse("NOT (amount = 150)").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("amount = 150 AND missing = 1").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("missing = 1 AND amount = 150").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("amount = 999 OR missing = 1").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("missing IN ('a', 'b')").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("missing NOT IN ('a', 'b')").unwrap().evaluate(&props));
+        assert!(!Sql92Expr::parse("region NOT IN ('other', NULL)").unwrap().evaluate(&props));
+        assert!(Sql92Expr::parse("region IN ('us-east', NULL)").unwrap().evaluate(&props));
+
+        // String ordering operators.
+        assert!(
+            Sql92Expr::parse("region < 'z' AND region <= 'us-east' AND region > 'a'")
+                .unwrap()
+                .evaluate(&props)
+        );
+    }
+
+    #[test]
+    fn sql92_rejects_limits_and_all_malformed_lexer_and_parser_inputs() {
+        // Length limit (> 16 KiB).
+        let too_long = "a = 1 OR ".repeat(2_000);
+        assert!(Sql92Expr::parse(&too_long).is_err());
+
+        // Token count limit (> 2048 tokens while staying under 16 KiB).
+        let too_many_tokens = format!("{}a = 1", "a = 1 OR ".repeat(600));
+        assert!(too_many_tokens.len() < super::MAX_SQL92_INPUT_LEN);
+        assert!(Sql92Expr::parse(&too_many_tokens).is_err());
+
+        // Deep NOT nesting exceeds MAX_SQL92_DEPTH.
+        let deep_not = format!("{}TRUE", "NOT ".repeat(80));
+        assert!(Sql92Expr::parse(&deep_not).is_err());
+
+        let bad_exprs = [
+            "!a = 1",                                  // standalone '!'
+            "\"unterminated = 1",                      // unterminated quoted identifier
+            "\"\" = 1",                                // empty quoted identifier
+            "a = 1.",                                  // malformed float without fraction
+            "a = 1e",                                  // malformed exponent
+            "a = 1e+",                                 // malformed signed exponent
+            "a = 99999999999999999999999999999999",    // i64 overflow
+            "a = @",                                   // unexpected character
+            "a NOT = 1",                               // invalid token after NOT
+            "123",                                     // bare numeric literal without comparison
+            "'hello'",                                 // bare string literal without comparison
+            "a IN 1",                                  // missing '(' after IN
+            "a IN (1 2)",                              // missing ',' or ')' in IN list
+            "a = (10",                                 // missing ')' around value expression
+            "(a = (10)) AND",                          // truncated RHS
+        ];
+        for expr in bad_exprs {
+            assert!(
+                Sql92Expr::parse(expr).is_err(),
+                "expected syntax error for SQL92 expression: {expr}"
+            );
+        }
+    }
 }

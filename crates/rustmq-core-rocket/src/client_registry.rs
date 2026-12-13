@@ -305,3 +305,271 @@ impl ClientRegistry {
         self.mq_locks.retain(|_, lock| lock.expire_at_ms > now);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ConsumerGroupHeartbeat;
+
+    fn sub(topic: &str, expr: &str) -> SubscriptionData {
+        SubscriptionData {
+            topic: topic.to_string(),
+            sub_string: expr.to_string(),
+            expression_type: "TAG".to_string(),
+            tags_set: HashSet::new(),
+            code_set: HashSet::new(),
+            sub_version: 1,
+        }
+    }
+
+    fn make_hb(
+        client_id: &str,
+        producer_groups: Vec<&str>,
+        consumer_groups: Vec<ConsumerGroupHeartbeat>,
+    ) -> ClientHeartbeat {
+        ClientHeartbeat {
+            client_id: client_id.to_string(),
+            client_addr: "127.0.0.1:40000".to_string(),
+            language: "RUST".to_string(),
+            version: 400,
+            producer_groups: producer_groups.into_iter().map(str::to_string).collect(),
+            consumer_groups,
+        }
+    }
+
+    fn mq(topic: &str, queue_id: i32) -> MessageQueue {
+        MessageQueue {
+            topic: topic.to_string(),
+            broker_name: "broker-1".to_string(),
+            queue_id,
+        }
+    }
+
+    #[test]
+    fn default_registry_heartbeat_empty_groups_and_metadata_preservation() {
+        let reg = ClientRegistry::default();
+        assert_eq!(reg.client_expire_ms, DEFAULT_CLIENT_EXPIRE_MS);
+        assert_eq!(reg.lock_ttl_ms, DEFAULT_MQ_LOCK_TTL_MS);
+        assert!(reg.consumer_ids_by_group("missing").is_empty());
+        assert!(reg.consumer_connection("missing").is_none());
+        assert!(reg.producer_connections("missing").is_empty());
+
+        // Empty producer/consumer group names are ignored without panicking.
+        let hb1 = make_hb(
+            "c1",
+            vec!["", "pg-1"],
+            vec![
+                ConsumerGroupHeartbeat {
+                    group_name: String::new(),
+                    consume_type: "CONSUME_PASSIVELY".into(),
+                    message_model: "CLUSTERING".into(),
+                    consume_from_where: "CONSUME_FROM_LAST_OFFSET".into(),
+                    subscriptions: vec![sub("t1", "*")],
+                },
+                ConsumerGroupHeartbeat {
+                    group_name: "cg-1".into(),
+                    consume_type: "CONSUME_PASSIVELY".into(),
+                    message_model: "CLUSTERING".into(),
+                    consume_from_where: "CONSUME_FROM_LAST_OFFSET".into(),
+                    subscriptions: vec![sub("t1", "TagA")],
+                },
+            ],
+        );
+        reg.record_heartbeat(&hb1);
+        assert_eq!(reg.producer_connections("pg-1").len(), 1);
+        assert!(reg.producer_connections("").is_empty());
+        assert_eq!(reg.consumer_ids_by_group("cg-1"), vec!["c1"]);
+        assert_eq!(reg.groups_subscribing_topic("t1"), vec!["cg-1"]);
+
+        // Second heartbeat with empty consume_type / message_model / consume_from_where preserves prior values.
+        let hb2 = make_hb(
+            "c1",
+            vec![],
+            vec![ConsumerGroupHeartbeat {
+                group_name: "cg-1".into(),
+                consume_type: String::new(),
+                message_model: String::new(),
+                consume_from_where: String::new(),
+                subscriptions: vec![sub("t1", "TagB")],
+            }],
+        );
+        reg.record_heartbeat(&hb2);
+        let conn = reg.consumer_connection("cg-1").unwrap();
+        assert_eq!(conn.consume_type, "CONSUME_PASSIVELY");
+        assert_eq!(conn.message_model, "CLUSTERING");
+        assert_eq!(conn.consume_from_where, "CONSUME_FROM_LAST_OFFSET");
+        assert_eq!(conn.subscriptions["t1"].sub_string, "TagB");
+    }
+
+    #[test]
+    fn unregister_specific_and_unregister_all_cleans_producers_consumers_and_locks() {
+        let reg = ClientRegistry::new(60_000, 60_000);
+        let q0 = mq("t1", 0);
+        let q1 = mq("t1", 1);
+
+        for (cid, topic) in [("c1", "t1"), ("c2", "t2")] {
+            reg.record_heartbeat(&make_hb(
+                cid,
+                vec!["pg-shared", cid],
+                vec![
+                    ConsumerGroupHeartbeat {
+                        group_name: "cg-shared".into(),
+                        consume_type: "CONSUME_PASSIVELY".into(),
+                        message_model: "CLUSTERING".into(),
+                        consume_from_where: "CONSUME_FROM_FIRST_OFFSET".into(),
+                        subscriptions: vec![sub(topic, "*")],
+                    },
+                    ConsumerGroupHeartbeat {
+                        group_name: format!("cg-{cid}"),
+                        consume_type: "CONSUME_PASSIVELY".into(),
+                        message_model: "CLUSTERING".into(),
+                        consume_from_where: "CONSUME_FROM_FIRST_OFFSET".into(),
+                        subscriptions: vec![sub(topic, "*")],
+                    },
+                ],
+            ));
+        }
+
+        // Lock queues: c1 locks q0 in both groups, c2 locks q1 in cg-shared.
+        assert_eq!(
+            reg.lock_batch_mq("cg-shared", "c1", std::slice::from_ref(&q0)),
+            HashSet::from([q0.clone()])
+        );
+        assert_eq!(
+            reg.lock_batch_mq("cg-c1", "c1", std::slice::from_ref(&q0)),
+            HashSet::from([q0.clone()])
+        );
+        assert_eq!(
+            reg.lock_batch_mq("cg-shared", "c2", &[q0.clone(), q1.clone()]),
+            HashSet::from([q1.clone()])
+        );
+
+        // Unregister c1 from its dedicated consumer group only: removes cg-c1 & its lock, keeps cg-shared.
+        reg.unregister_client("c1", None, Some("cg-c1"));
+        assert!(reg.consumer_connection("cg-c1").is_none());
+        assert_eq!(reg.consumer_ids_by_group("cg-shared"), vec!["c1", "c2"]);
+        // c2 still cannot acquire q0 in cg-shared because c1 only unregistered from cg-c1.
+        assert!(
+            reg.lock_batch_mq("cg-shared", "c2", std::slice::from_ref(&q0))
+                .is_empty()
+        );
+
+        // Unregister c1 from ALL groups (`None, None`): removes from pg-shared, c1, cg-shared, and releases q0.
+        reg.unregister_client("c1", None, None);
+        assert_eq!(reg.producer_connections("pg-shared").len(), 1);
+        assert!(reg.producer_connections("c1").is_empty());
+        assert_eq!(reg.consumer_ids_by_group("cg-shared"), vec!["c2"]);
+        let shared = reg.consumer_connection("cg-shared").unwrap();
+        assert!(!shared.subscriptions.contains_key("t1"));
+        assert!(shared.subscriptions.contains_key("t2"));
+        // q0 is now released so c2 can lock it; q1 remains held by c2.
+        assert_eq!(
+            reg.lock_batch_mq("cg-shared", "c2", std::slice::from_ref(&q0)),
+            HashSet::from([q0.clone()])
+        );
+
+        // Unlocking by non-owner does nothing; unlocking by owner releases the lock.
+        reg.unlock_batch_mq("cg-shared", "c1", std::slice::from_ref(&q0));
+        assert!(
+            reg.lock_batch_mq("cg-shared", "c1", std::slice::from_ref(&q0))
+                .is_empty()
+        );
+        reg.unlock_batch_mq("cg-shared", "c2", std::slice::from_ref(&q0));
+        assert_eq!(
+            reg.lock_batch_mq("cg-shared", "c1", std::slice::from_ref(&q0)),
+            HashSet::from([q0])
+        );
+    }
+
+    #[test]
+    fn expiry_filtering_and_reap_expired_prunes_stale_clients_subs_and_locks() {
+        let reg = ClientRegistry::new(1_000, 1_000);
+        let q0 = mq("t-live", 0);
+        let q1 = mq("t-live", 1);
+
+        reg.record_heartbeat(&make_hb(
+            "stale-c",
+            vec!["pg-mix", "pg-stale"],
+            vec![
+                ConsumerGroupHeartbeat {
+                    group_name: "cg-mix".into(),
+                    consume_type: "CONSUME_PASSIVELY".into(),
+                    message_model: "CLUSTERING".into(),
+                    consume_from_where: "CONSUME_FROM_LAST_OFFSET".into(),
+                    subscriptions: vec![sub("t-stale", "*")],
+                },
+                ConsumerGroupHeartbeat {
+                    group_name: "cg-stale".into(),
+                    consume_type: "CONSUME_PASSIVELY".into(),
+                    message_model: "CLUSTERING".into(),
+                    consume_from_where: "CONSUME_FROM_LAST_OFFSET".into(),
+                    subscriptions: vec![sub("t-stale", "*")],
+                },
+            ],
+        ));
+        reg.record_heartbeat(&make_hb(
+            "live-c",
+            vec!["pg-mix"],
+            vec![ConsumerGroupHeartbeat {
+                group_name: "cg-mix".into(),
+                consume_type: "CONSUME_PASSIVELY".into(),
+                message_model: "CLUSTERING".into(),
+                consume_from_where: "CONSUME_FROM_LAST_OFFSET".into(),
+                subscriptions: vec![sub("t-live", "*")],
+            }],
+        ));
+
+        reg.lock_batch_mq("cg-mix", "stale-c", std::slice::from_ref(&q0));
+        reg.lock_batch_mq("cg-mix", "live-c", std::slice::from_ref(&q1));
+
+        // Age out `stale-c` heartbeats and `q0` lock deterministically without wall-clock sleeps.
+        if let Some(mut st) = reg.consumers.get_mut("cg-mix") {
+            st.clients.get_mut("stale-c").unwrap().last_heartbeat_ms = 1;
+        }
+        if let Some(mut st) = reg.consumers.get_mut("cg-stale") {
+            st.clients.get_mut("stale-c").unwrap().last_heartbeat_ms = 1;
+        }
+        if let Some(mut map) = reg.producers.get_mut("pg-mix") {
+            map.get_mut("stale-c").unwrap().last_heartbeat_ms = 1;
+        }
+        if let Some(mut map) = reg.producers.get_mut("pg-stale") {
+            map.get_mut("stale-c").unwrap().last_heartbeat_ms = 1;
+        }
+        if let Some(mut lock) = reg.mq_locks.get_mut(&("cg-mix".into(), q0.clone())) {
+            lock.expire_at_ms = 1;
+        }
+
+        // Before reaping, query APIs already filter expired clients and return None for all-expired groups.
+        assert!(reg.consumer_connection("cg-stale").is_none());
+        let mix_conn = reg.consumer_connection("cg-mix").unwrap();
+        assert_eq!(mix_conn.clients.len(), 1);
+        assert!(mix_conn.subscriptions.contains_key("t-live"));
+        assert!(!mix_conn.subscriptions.contains_key("t-stale"));
+        assert_eq!(reg.producer_connections("pg-mix").len(), 1);
+        assert!(reg.producer_connections("pg-stale").is_empty());
+
+        // Missing client_subs entry for an existing client is tolerated during subscription rebuild.
+        reg.client_subs
+            .remove(&("cg-mix".into(), "live-c".into()));
+        let mix_no_subs = reg.consumer_connection("cg-mix").unwrap();
+        assert!(mix_no_subs.subscriptions.is_empty());
+        // Restore live-c's subscription before reaping.
+        reg.client_subs
+            .insert(("cg-mix".into(), "live-c".into()), vec![sub("t-live", "*")]);
+
+        // Reap removes expired clients, empty groups, expired client_subs, and expired MQ locks.
+        reg.reap_expired();
+        assert!(!reg.consumers.contains_key("cg-stale"));
+        assert!(reg.consumers.contains_key("cg-mix"));
+        assert!(!reg.producers.contains_key("pg-stale"));
+        assert_eq!(reg.producer_connections("pg-mix").len(), 1);
+        assert!(
+            !reg.client_subs
+                .contains_key(&("cg-mix".into(), "stale-c".into()))
+        );
+        assert!(!reg.mq_locks.contains_key(&("cg-mix".into(), q0)));
+        assert!(reg.mq_locks.contains_key(&("cg-mix".into(), q1)));
+        assert_eq!(reg.groups_subscribing_topic("t-live"), vec!["cg-mix"]);
+        assert!(reg.groups_subscribing_topic("t-stale").is_empty());
+    }
+}

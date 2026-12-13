@@ -1632,8 +1632,11 @@ impl StompSession {
         let seq = self.next_msg_seq;
         self.next_msg_seq = self.next_msg_seq.wrapping_add(1);
 
-        let message_id = format!("{}-{}-{}", self.session_id, channel_id, msg.delivery_tag);
-        let ack_token = format!("ack-{}-{}-{}", channel_id, msg.delivery_tag, seq);
+        // Match official RabbitMQ `rabbitmq_stomp`: `message-id` and `ack` carry the same unique
+        // per-delivery identifier so STOMP 1.2 clients (including `stomp-php`) that pass either
+        // header to ACK/NACK work identically to RabbitMQ.
+        let ack_token = format!("{}-{}-{}-{}", self.session_id, channel_id, msg.delivery_tag, seq);
+        let message_id = ack_token.clone();
 
         let dest_header = if let Some(ref logical) = sub.logical_destination {
             logical.clone()

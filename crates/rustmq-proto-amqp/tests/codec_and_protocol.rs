@@ -343,6 +343,7 @@ fn amqp_codec_round_trip_all_errata_field_types_and_bit_packing() {
         user_id: Some("guest".into()),
         app_id: Some("rustmq-test".into()),
         cluster_id: Some("cluster-1".into()),
+        ..Default::default()
     };
     let hdr = ContentHeader {
         class_id: BASIC_CLASS_ID,

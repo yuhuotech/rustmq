@@ -299,4 +299,114 @@ map auto_home     1000000    750000    250000      75% /Volumes/My Data Disk
         let ratio = parse_df_k_p_output(sample).expect("must parse df -kP with spaces");
         assert!((ratio - 0.75).abs() < 1e-6);
     }
+
+    #[test]
+    fn disk_backpressure_hysteresis_activates_and_recovers() {
+        let mut st = BackpressureState::default();
+        // Exceed disk watermark (>= 0.85) -> activates with disk reason.
+        assert_eq!(st.update(Some(0.90), 0.85, Some(100), 1000), Some(true));
+        assert!(st.is_blocked());
+        assert!(st.reason.contains("disk watermark exceeded"));
+
+        // Inside hysteresis band (0.82 > 0.80) -> remains blocked.
+        assert_eq!(st.update(Some(0.82), 0.85, Some(100), 1000), None);
+        assert!(st.is_blocked());
+
+        // Simultaneously trigger memory block, then clear disk -> remains blocked by memory.
+        assert_eq!(st.update(Some(0.82), 0.85, Some(900), 1000), None);
+        assert_eq!(st.update(Some(0.75), 0.85, Some(900), 1000), None);
+        assert!(st.is_blocked());
+
+        // Clear memory below 70% -> fully recovers and clears reason.
+        assert_eq!(st.update(Some(0.75), 0.85, Some(600), 1000), Some(false));
+        assert!(!st.is_blocked());
+        assert!(st.reason.is_empty());
+    }
+
+    #[test]
+    fn df_parser_and_disk_probe_handle_invalid_inputs() {
+        assert!(
+            probe_disk_usage_ratio(Path::new("/nonexistent/rustmq-missing-path-xyz")).is_none()
+        );
+        assert!(parse_df_k_p_output("").is_none());
+        assert!(parse_df_k_p_output("Filesystem 1024-blocks Used Available Capacity\n").is_none());
+        // cap_idx < 3
+        assert!(parse_df_k_p_output("hdr\nfoo 50%\n").is_none());
+        // zero total (used + avail == 0)
+        assert!(parse_df_k_p_output("hdr\ndev 0 0 0 0% /\n").is_none());
+        // non-numeric columns
+        assert!(parse_df_k_p_output("hdr\ndev NaN x y 50% /\n").is_none());
+    }
+
+    #[tokio::test]
+    async fn watchdog_activates_backpressure_on_both_brokers_and_exits_on_shutdown() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use parking_lot::RwLock;
+        use rustmq_config::RustMqConfig;
+        use rustmq_core_rmq::RabbitMqBroker;
+        use rustmq_core_rocket::RocketMqBroker;
+        use rustmq_storage::StorageHub;
+        use tempfile::tempdir;
+        use tokio::sync::watch;
+
+        use super::{ResourcePressureSnapshot, spawn_resource_watchdog};
+
+        let dir = tempdir().unwrap();
+        let mut cfg = RustMqConfig::default();
+        cfg.node.data_dir = dir.path().to_path_buf();
+        let cfg = Arc::new(cfg);
+
+        let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+        let rmq = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+        let rocket = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+        let snapshot = Arc::new(RwLock::new(ResourcePressureSnapshot {
+            disk_usage_ratio: None,
+            disk_watermark: 0.0,
+            process_rss_bytes: None,
+            max_memory_bytes: 1,
+            backpressure_active: false,
+            reason: String::new(),
+        }));
+
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let handle = spawn_resource_watchdog(
+            dir.path().to_path_buf(),
+            0.0,
+            1,
+            Some(Arc::clone(&rmq)),
+            Some(Arc::clone(&rocket)),
+            Arc::clone(&snapshot),
+            shut_rx,
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if snapshot.read().backpressure_active {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "watchdog failed to activate backpressure"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let (rmq_blocked, reason) = rmq.is_blocked();
+        assert!(rmq_blocked);
+        assert!(!reason.is_empty());
+        assert!(rocket.is_system_busy());
+
+        let _ = shut_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("watchdog task should exit on shutdown")
+            .unwrap();
+
+        rmq.shutdown().await.unwrap();
+        rocket.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
+    }
 }

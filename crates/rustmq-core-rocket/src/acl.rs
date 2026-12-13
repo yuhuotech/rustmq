@@ -537,4 +537,100 @@ mod tests {
             "malformed x-mq-date-time must be rejected"
         );
     }
+
+    #[test]
+    fn acl_defaults_compound_deny_sig_skip_and_grpc_v2_timestamps() {
+        // Compound DENY and empty/NONE permission strings must deny access.
+        assert!(!perm_allows("PUB|DENY", true, false));
+        assert!(!perm_allows("SUB,DENY", false, true));
+        assert!(!perm_allows("NONE", true, false));
+        assert!(!perm_allows("  ", false, true));
+        assert!(perm_allows("pub, sub", true, true));
+
+        // JSON deserialization without default_*_perm invokes default_perm() -> "PUB|SUB".
+        let cred: AclCredential =
+            serde_json::from_str(r#"{"access_key":"k1","secret_key":"s1"}"#).unwrap();
+        assert_eq!(cred.default_topic_perm, "PUB|SUB");
+        assert_eq!(cred.default_group_perm, "PUB|SUB");
+        assert!(!cred.admin);
+
+        // From<&RocketMqAclAccountConfig> preserves all fields.
+        let cfg = rustmq_config::RocketMqAclAccountConfig {
+            access_key: "cfg-ak".into(),
+            secret_key: "cfg-sk".into(),
+            admin: true,
+            default_topic_perm: "PUB".into(),
+            default_group_perm: "SUB".into(),
+            topic_perms: BTreeMap::from([("t1".into(), "DENY".into())]),
+            group_perms: BTreeMap::from([("g1".into(), "PUB|SUB".into())]),
+        };
+        let from_cfg = AclCredential::from(&cfg);
+        assert_eq!(from_cfg.access_key, "cfg-ak");
+        assert!(from_cfg.admin);
+        assert_eq!(from_cfg.topic_perms.get("t1").map(String::as_str), Some("DENY"));
+
+        // compute_signature ignores an already-present Signature field and produces identical output.
+        let mut fields = BTreeMap::new();
+        fields.insert(ACL_ACCESS_KEY.into(), "ak".into());
+        fields.insert("topic".into(), "orders".into());
+        let sig1 = compute_signature("sk", &fields, b"");
+        fields.insert(ACL_SIGNATURE.into(), "pre-existing".into());
+        let sig2 = compute_signature("sk", &fields, b"");
+        assert_eq!(sig1, sig2);
+
+        // Malformed base64 signature fails verify_signature cleanly.
+        assert!(verify_signature("sk", &fields, b"", "!!!not-base64!!!").is_err());
+
+        // parse_grpc_v2_authorization malformed headers return None.
+        assert!(super::parse_grpc_v2_authorization("Basic abc").is_none());
+        assert!(super::parse_grpc_v2_authorization("MQv2-HMAC-SHA1 Credential=ak").is_none());
+        assert!(super::parse_grpc_v2_authorization("MQv2-HMAC-SHA1 Signature=aa").is_none());
+        assert!(
+            super::parse_grpc_v2_authorization("MQv2-HMAC-SHA1 Credential=, Signature=aa").is_none()
+        );
+
+        // parse_grpc_v2_utc_secs supports both compact and ISO-8601 extended formats, leap years,
+        // 30-day months, fractional seconds, and rejects out-of-range dates/times.
+        let compact = super::parse_grpc_v2_utc_secs("20240229T123045Z").unwrap();
+        let extended = super::parse_grpc_v2_utc_secs("2024-02-29T12:30:45.789z").unwrap();
+        assert_eq!(compact, extended);
+        assert_eq!(super::format_utc_epoch_secs(compact), "20240229T123045Z");
+        // Century leap-year rules: 2000 is leap, 1900 and 2025 are not.
+        assert!(super::parse_grpc_v2_utc_secs("2000-02-29T00:00:00Z").is_some());
+        assert!(super::parse_grpc_v2_utc_secs("1900-02-29T00:00:00Z").is_none());
+        assert!(super::parse_grpc_v2_utc_secs("2025-02-29T00:00:00Z").is_none());
+        assert!(super::parse_grpc_v2_utc_secs("2025-02-28T23:59:59Z").is_some());
+        // 30-day month bounds.
+        assert!(super::parse_grpc_v2_utc_secs("2025-04-30T00:00:00Z").is_some());
+        assert!(super::parse_grpc_v2_utc_secs("2025-04-31T00:00:00Z").is_none());
+        // Out-of-range month/day/hour/minute/second and bad format.
+        for invalid in [
+            "2025-00-10T00:00:00Z",
+            "2025-13-10T00:00:00Z",
+            "2025-01-00T00:00:00Z",
+            "2025-01-32T00:00:00Z",
+            "2025-01-10T24:00:00Z",
+            "2025-01-10T00:60:00Z",
+            "2025-01-10T00:00:60Z",
+            "2025-01-10 00:00:00Z",
+            "20250110T000000",
+        ] {
+            assert!(
+                super::parse_grpc_v2_utc_secs(invalid).is_none(),
+                "expected None for '{invalid}'"
+            );
+        }
+
+        // Live UTC now roundtrip + verify_grpc_v2_signature_for_session edge cases.
+        let now_dt = super::format_grpc_v2_utc_now();
+        let auth = super::compute_grpc_v2_authorization("ak", "secret", &now_dt);
+        let (ak, sig_hex) = super::parse_grpc_v2_authorization(&auth).unwrap();
+        assert_eq!(ak, "ak");
+        super::verify_grpc_v2_signature("secret", &now_dt, &sig_hex).unwrap();
+        assert!(super::verify_grpc_v2_signature_for_session("secret", "   ", &sig_hex).is_err());
+        assert!(super::verify_grpc_v2_signature_for_session("secret", &now_dt, "zz").is_err());
+        assert!(
+            super::verify_grpc_v2_signature_for_session("wrong-secret", &now_dt, &sig_hex).is_err()
+        );
+    }
 }

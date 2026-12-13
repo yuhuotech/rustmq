@@ -21,7 +21,7 @@ use crate::chunk::{OSIRIS_HEADER_LEN, pack_stream_entries_into_chunk, select_chu
 use crate::codec::{FrameReadError, decode_command, encode_framed_command, read_frame_buffered};
 use crate::protocol::{
     BrokerInfo, CommandVersion, DEFAULT_FRAME_MAX, DEFAULT_HEARTBEAT_SECS, DEFAULT_STREAM_PORT,
-    PublishErrorEntry, PublishMessage, ResponseCode, StreamCommand, StreamMetadata,
+    PublishErrorEntry, PublishMessage, ResponseCode, StreamCommand, StreamMetadata, command_key,
     server_supported_version_range,
 };
 
@@ -427,7 +427,7 @@ where
                                 warn!(peer = %conn.peer_addr, error = %e, "malformed stream command frame");
                                 let _ = conn.try_send_control(&StreamCommand::Close {
                                     correlation_id: 0,
-                                    closing_code: ResponseCode::UnknownFrame,
+                                    closing_code: ResponseCode::UnknownFrame.as_u16(),
                                     closing_reason: e.to_string(),
                                 });
                                 conn_err = Some(e);
@@ -464,7 +464,7 @@ where
                         warn!(peer = %conn.peer_addr, size, max, "stream frame exceeded frame_max");
                         let _ = conn.try_send_control(&StreamCommand::Close {
                             correlation_id: 0,
-                            closing_code: ResponseCode::FrameTooLarge,
+                            closing_code: ResponseCode::FrameTooLarge.as_u16(),
                             closing_reason: format!("frame size {size} exceeds frame_max {max}"),
                         });
                         conn_err = Some(RustMqError::Protocol(format!(
@@ -486,7 +486,7 @@ where
                 warn!(peer = %conn.peer_addr, "stream connection handshake timed out before Open");
                 let _ = conn.try_send_control(&StreamCommand::Close {
                     correlation_id: 0,
-                    closing_code: ResponseCode::Ok,
+                    closing_code: ResponseCode::Ok.as_u16(),
                     closing_reason: "Handshake timeout".into(),
                 });
                 break;
@@ -496,7 +496,7 @@ where
                     conn.stop_all_subscriptions().await;
                     let _ = conn.try_send_control(&StreamCommand::Close {
                         correlation_id: 0,
-                        closing_code: ResponseCode::Ok,
+                        closing_code: ResponseCode::Ok.as_u16(),
                         closing_reason: "Server shutting down".into(),
                     });
                     break;
@@ -514,7 +514,7 @@ where
                         warn!(peer = %conn.peer_addr, "stream connection heartbeat timeout");
                         let _ = conn.try_send_control(&StreamCommand::Close {
                             correlation_id: 0,
-                            closing_code: ResponseCode::Ok,
+                            closing_code: ResponseCode::Ok.as_u16(),
                             closing_reason: "Heartbeat timeout".into(),
                         });
                         break;
@@ -683,18 +683,38 @@ async fn dispatch_command(conn: &mut ConnectionState, cmd: StreamCommand) -> Res
             correlation_id,
             commands,
         } => {
-            let mut negotiated = Vec::with_capacity(commands.len());
+            let mut negotiated = Vec::with_capacity(commands.len() + 4);
+            let mut seen_keys = HashSet::with_capacity(commands.len() + 4);
             for cv in commands {
                 if let Some((srv_min, srv_max)) = server_supported_version_range(cv.key) {
                     let min_v = cv.min_version.max(srv_min);
                     let max_v = cv.max_version.min(srv_max);
-                    if min_v <= max_v {
+                    if min_v <= max_v && seen_keys.insert(cv.key) {
                         negotiated.push(CommandVersion {
                             key: cv.key,
                             min_version: min_v,
                             max_version: max_v,
                         });
                     }
+                }
+            }
+            // Per RabbitMQ Stream protocol, clients (e.g. official Java stream-client) only send
+            // server-initiated commands in ExchangeCommandVersionsRequest and expect the broker to
+            // advertise its supported client-initiated multi-version / extension commands.
+            for &key in &[
+                command_key::PUBLISH,
+                command_key::STREAM_STATS,
+                command_key::CREATE_SUPER_STREAM,
+                command_key::DELETE_SUPER_STREAM,
+            ] {
+                if seen_keys.insert(key)
+                    && let Some((srv_min, srv_max)) = server_supported_version_range(key)
+                {
+                    negotiated.push(CommandVersion {
+                        key,
+                        min_version: srv_min,
+                        max_version: srv_max,
+                    });
                 }
             }
             conn.send(&StreamCommand::ExchangeCommandVersionsResponse {
@@ -973,7 +993,7 @@ async fn dispatch_command(conn: &mut ConnectionState, cmd: StreamCommand) -> Res
             );
             conn.send(&StreamCommand::Close {
                 correlation_id: 0,
-                closing_code: ResponseCode::UnknownFrame,
+                closing_code: ResponseCode::UnknownFrame.as_u16(),
                 closing_reason: format!("unknown command key 0x{key:04x} version {version}"),
             })
             .await?;
@@ -983,7 +1003,7 @@ async fn dispatch_command(conn: &mut ConnectionState, cmd: StreamCommand) -> Res
             warn!(peer = %conn.peer_addr, cmd = ?other, "unexpected server-only frame from client");
             conn.send(&StreamCommand::Close {
                 correlation_id: 0,
-                closing_code: ResponseCode::UnknownFrame,
+                closing_code: ResponseCode::UnknownFrame.as_u16(),
                 closing_reason: "unexpected command direction".into(),
             })
             .await?;

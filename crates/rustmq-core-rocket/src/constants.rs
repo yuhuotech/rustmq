@@ -85,11 +85,13 @@ pub const PROPERTY_DLQ_ORIGIN_TOPIC: &str = "DLQ_ORIGIN_TOPIC";
 pub const PROPERTY_DLQ_ORIGIN_MESSAGE_ID: &str = "DLQ_ORIGIN_MESSAGE_ID";
 pub const PROPERTY_MSG_REGION: &str = "MSG_REGION";
 pub const PROPERTY_TRACE_SWITCH: &str = "TRACE_ON";
+pub const PROPERTY_CLUSTER: &str = "CLUSTER";
 pub const PROPERTY_CORRELATION_ID: &str = "CORRELATION_ID";
 pub const PROPERTY_MESSAGE_REPLY_TO_CLIENT: &str = "REPLY_TO_CLIENT";
 pub const PROPERTY_MESSAGE_TYPE: &str = "MSG_TYPE";
-pub const MESSAGE_TYPE_REQUEST: &str = "Req";
-pub const MESSAGE_TYPE_REPLY: &str = "Reply";
+/// Apache RocketMQ `MixAll.REPLY_MESSAGE_FLAG` / `MessageConst` request-reply values.
+pub const MESSAGE_TYPE_REQUEST: &str = "request";
+pub const MESSAGE_TYPE_REPLY: &str = "reply";
 pub const PROPERTY_INNER_MULTI_DISPATCH: &str = "INNER_MULTI_DISPATCH";
 pub const PROPERTY_INNER_MULTI_QUEUE_OFFSET: &str = "INNER_MULTI_QUEUE_OFFSET";
 
@@ -175,5 +177,60 @@ pub fn split_namespace(qualified: &str) -> (&str, &str) {
     match qualified.split_once(NAMESPACE_SEPARATOR) {
         Some((ns, name)) if !ns.is_empty() && !name.is_empty() => (ns, name),
         _ => ("", qualified),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qualify_and_split_namespace_covers_retry_dlq_lmq_and_system_topics() {
+        // Normal topic qualification and idempotency.
+        assert_eq!(qualify_with_namespace("ns1", "orders"), "ns1%orders");
+        assert_eq!(qualify_with_namespace("ns1", "ns1%orders"), "ns1%orders");
+        assert_eq!(qualify_with_namespace("  ns1  ", "orders"), "ns1%orders");
+
+        // Empty namespace/name, system topics, and LMQ remain untouched.
+        assert_eq!(qualify_with_namespace("", "orders"), "orders");
+        assert_eq!(qualify_with_namespace("ns1", ""), "");
+        assert_eq!(
+            qualify_with_namespace("ns1", AUTO_CREATE_TOPIC_KEY_TOPIC),
+            AUTO_CREATE_TOPIC_KEY_TOPIC
+        );
+        assert_eq!(qualify_with_namespace("ns1", SCHEDULE_TOPIC), SCHEDULE_TOPIC);
+        assert_eq!(qualify_with_namespace("ns1", "%LMQ%dev1"), "%LMQ%dev1");
+
+        // %RETRY% and %DLQ% topics scope the inner group name and are idempotent.
+        assert_eq!(
+            qualify_with_namespace("ns1", "%RETRY%cg-orders"),
+            "%RETRY%ns1%cg-orders"
+        );
+        assert_eq!(
+            qualify_with_namespace("ns1", "%RETRY%ns1%cg-orders"),
+            "%RETRY%ns1%cg-orders"
+        );
+        assert_eq!(
+            qualify_with_namespace("ns1", "%DLQ%cg-orders"),
+            "%DLQ%ns1%cg-orders"
+        );
+        assert_eq!(
+            qualify_with_namespace("ns1", "%DLQ%ns1%cg-orders"),
+            "%DLQ%ns1%cg-orders"
+        );
+
+        // split_namespace behavior across qualified, plain, %-prefixed, and system topics.
+        assert_eq!(split_namespace("ns1%orders"), ("ns1", "orders"));
+        assert_eq!(split_namespace("orders"), ("", "orders"));
+        assert_eq!(split_namespace("ns1%"), ("", "ns1%"));
+        assert_eq!(split_namespace("%RETRY%ns1%cg"), ("", "%RETRY%ns1%cg"));
+        assert_eq!(split_namespace("%DLQ%ns1%cg"), ("", "%DLQ%ns1%cg"));
+        assert_eq!(split_namespace("%LMQ%dev1"), ("", "%LMQ%dev1"));
+        assert_eq!(
+            split_namespace(AUTO_CREATE_TOPIC_KEY_TOPIC),
+            ("", AUTO_CREATE_TOPIC_KEY_TOPIC)
+        );
+        assert!(!is_lmq("%LMQ%"));
+        assert!(is_lmq("%LMQ%a"));
     }
 }

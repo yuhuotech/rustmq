@@ -33,7 +33,8 @@ use crate::constants::{
     AUTO_CREATE_TOPIC_KEY_TOPIC, DEFAULT_CLIENT_EXPIRE_MS, DEFAULT_MQ_LOCK_TTL_MS,
     DEFAULT_TRANSACTION_CHECK_INTERVAL_MS, DEFAULT_TRANSACTION_CHECK_MAX,
     DEFAULT_TRANSACTION_TIMEOUT_MS, DLQ_GROUP_TOPIC_PREFIX, PERM_INHERIT, PERM_READ, PERM_WRITE,
-    PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS, PROPERTY_CORRELATION_ID, PROPERTY_DELAY_TIME_LEVEL,
+    PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS, PROPERTY_CLUSTER, PROPERTY_CORRELATION_ID,
+    PROPERTY_DELAY_TIME_LEVEL,
     PROPERTY_DLQ_ORIGIN_MESSAGE_ID, PROPERTY_DLQ_ORIGIN_TOPIC, PROPERTY_INNER_MULTI_DISPATCH,
     PROPERTY_KEYS, PROPERTY_MESSAGE_REPLY_TO_CLIENT, PROPERTY_MESSAGE_TYPE,
     PROPERTY_ORIGIN_MESSAGE_ID, PROPERTY_POP_CK,
@@ -897,7 +898,10 @@ impl RocketMqBroker {
         if msg
             .properties
             .get(PROPERTY_MESSAGE_TYPE)
-            .is_some_and(|t| t.eq_ignore_ascii_case(crate::constants::MESSAGE_TYPE_REQUEST))
+            .is_some_and(|t| {
+                t.eq_ignore_ascii_case(crate::constants::MESSAGE_TYPE_REQUEST)
+                    || t.eq_ignore_ascii_case("req")
+            })
         {
             return;
         }
@@ -1458,7 +1462,7 @@ impl RocketMqBroker {
 
         let target_qid = self.pick_write_queue_id(&topic_cfg, req.queue_id);
 
-        // Ensure UNIQ_KEY exists for idempotency & key lookups.
+        // Ensure UNIQ_KEY and CLUSTER exist (official SendMessageProcessor stamps CLUSTER for Request-Reply).
         if !req
             .properties
             .contains_key(PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX)
@@ -1467,6 +1471,9 @@ impl RocketMqBroker {
             req.properties
                 .insert(PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX.to_string(), uniq);
         }
+        req.properties
+            .entry(PROPERTY_CLUSTER.to_string())
+            .or_insert_with(|| self.cluster_name.clone());
 
         // 1. Check 2PC Transaction Prepared (Half) flag.
         let is_tx_prepared = (req.sys_flag & SYS_FLAG_TRANSACTION_TYPE_MASK)
@@ -1579,6 +1586,9 @@ impl RocketMqBroker {
                     Uuid::new_v4().simple().to_string().to_uppercase(),
                 );
             }
+            item.properties
+                .entry(PROPERTY_CLUSTER.to_string())
+                .or_insert_with(|| self.cluster_name.clone());
             if !req.producer_group.is_empty()
                 && !item.properties.contains_key(PROPERTY_PRODUCER_GROUP)
             {
@@ -4186,6 +4196,7 @@ impl RocketMqBroker {
             TopicConfig::new(RMQ_SYS_TRANS_OP_HALF_TOPIC, 1, 1),
             TopicConfig::new(RMQ_SYS_TIMER_TOPIC, 1, 1),
             TopicConfig::new(&self.cluster_name, 1, 1),
+            TopicConfig::new(format!("{}_REPLY_TOPIC", self.cluster_name), 4, 4),
         ];
 
         for cfg in defaults.drain(..) {
@@ -5205,6 +5216,7 @@ fn consume_queue_contains_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constants::PROPERTY_TAGS;
 
     fn sample_ck(handle: &str, queue_offset: i64, expire_at_ms: u64) -> PopCheckPoint {
         PopCheckPoint {
@@ -5273,5 +5285,132 @@ mod tests {
         let wild = CompiledFilter::compile(&SubscriptionFilter::Tag("TagA || *".into())).unwrap();
         assert!(matches!(wild, CompiledFilter::All));
         assert!(wild.fast_tag_hash_might_match(h_c));
+
+        // Empty-only branches collapse to All; deduplicated single branch collapses to SingleTag.
+        let empty_or = CompiledFilter::compile(&SubscriptionFilter::Tag(" || ".into())).unwrap();
+        assert!(matches!(empty_or, CompiledFilter::All));
+        let dedup = CompiledFilter::compile(&SubscriptionFilter::Tag("TagA || TagA".into())).unwrap();
+        assert!(matches!(dedup, CompiledFilter::SingleTag { ref tag, .. } if tag == "TagA"));
+
+        // MultiTag::matches verifies actual tag string (matched, unmatched, and missing tag).
+        let addr: SocketAddr = "127.0.0.1:10911".parse().unwrap();
+        let make_msg_with_tag = |tag: Option<&str>| {
+            let mut props = BTreeMap::new();
+            if let Some(t) = tag {
+                props.insert(PROPERTY_TAGS.to_string(), t.to_string());
+            }
+            MessageExt {
+                topic: "t1".into(),
+                queue_id: 0,
+                flag: 0,
+                queue_offset: 0,
+                physical_offset: 0,
+                sys_flag: 0,
+                born_timestamp: 1000,
+                born_host: addr,
+                store_timestamp: 1000,
+                store_host: addr,
+                reconsume_times: 0,
+                prepared_transaction_offset: 0,
+                body: Bytes::new(),
+                body_crc: 0,
+                properties: props,
+            }
+        };
+        assert!(f.matches(&make_msg_with_tag(Some("TagA"))));
+        assert!(f.matches(&make_msg_with_tag(Some("TagB"))));
+        assert!(!f.matches(&make_msg_with_tag(Some("TagC"))));
+        assert!(!f.matches(&make_msg_with_tag(None)));
+    }
+
+    #[test]
+    fn pop_checkpoint_store_replace_and_bulk_removals() {
+        let store = PopCheckpointStore::default();
+        store.insert(sample_ck("h1", 1, 100));
+        // Re-inserting same receipt handle replaces old indices cleanly.
+        store.insert(sample_ck("h1", 2, 500));
+        assert_eq!(store.min_inflight_offset("g1", "t1", 0), Some(2));
+        assert!(store.take_expired(200).is_empty());
+
+        let mut ck_retry = sample_ck("h-retry", 3, 600);
+        ck_retry.group = "g2".into();
+        ck_retry.topic = "logical-a".into();
+        ck_retry.source_topic = "%RETRY%g2".into();
+        store.insert(ck_retry);
+
+        let mut ck_other = sample_ck("h-other", 4, 700);
+        ck_other.group = "g2".into();
+        ck_other.topic = "logical-b".into();
+        ck_other.source_topic = "logical-b".into();
+        store.insert(ck_other);
+
+        // remove_for_topic matches logical topic and cleans its indices.
+        let removed_topic = store.remove_for_topic("logical-a");
+        assert_eq!(removed_topic.len(), 1);
+        assert_eq!(removed_topic[0].receipt_handle, "h-retry");
+        assert!(store.remove_for_topic("logical-a").is_empty());
+
+        // remove_for_group removes remaining checkpoints for g2 while leaving g1 intact.
+        let removed_group = store.remove_for_group("g2");
+        assert_eq!(removed_group.len(), 1);
+        assert_eq!(removed_group[0].receipt_handle, "h-other");
+        assert_eq!(store.min_inflight_offset("g1", "t1", 0), Some(2));
+    }
+
+    #[test]
+    fn validation_error_mapping_offset_key_and_cq_binary_search() {
+        // Topic & group validation edge cases.
+        let long_name = "a".repeat(128);
+        for bad in ["", long_name.as_str(), "a/b", "a\\b", "a\0b", "a..b", "."] {
+            assert!(validate_topic_name(bad).is_err(), "bad topic: {bad:?}");
+            assert!(validate_group_name(bad).is_err(), "bad group: {bad:?}");
+        }
+        assert!(validate_group_name("   ").is_err());
+        assert!(validate_topic_name("valid-topic_1").is_ok());
+        assert!(validate_group_name("valid-group_1").is_ok());
+
+        // broker_err_to_common mapping.
+        assert!(matches!(
+            broker_err_to_common(BrokerError::InvalidArgument("a".into())),
+            RustMqError::Protocol(_)
+        ));
+        assert!(matches!(
+            broker_err_to_common(BrokerError::InvalidReceiptHandle("b".into())),
+            RustMqError::Protocol(_)
+        ));
+        assert!(matches!(
+            broker_err_to_common(BrokerError::NoPermission("c".into())),
+            RustMqError::Io(_)
+        ));
+
+        // parse_offset_key valid & invalid inputs.
+        assert_eq!(
+            parse_offset_key("offset/g1/t1/3", "offset/"),
+            Some(("g1".into(), "t1".into(), 3))
+        );
+        assert!(parse_offset_key("wrong/g1/t1/3", "offset/").is_none());
+        assert!(parse_offset_key("offset/g1/t1/notint", "offset/").is_none());
+        assert!(parse_offset_key("offset/noslash", "offset/").is_none());
+
+        // consume_queue_contains_offset binary search across all boundary cases.
+        let dir = tempfile::tempdir().unwrap();
+        let cq = FixedIndexLog::<CONSUME_QUEUE_ENTRY_SIZE>::open(dir.path(), 64).unwrap();
+        assert!(!consume_queue_contains_offset(&cq, 100));
+
+        for off in [100i64, 200, 300, 400, 500] {
+            let entry = ConsumeQueueEntry {
+                commit_log_offset: off,
+                size: 50,
+                tags_code: 0,
+            };
+            cq.append(&entry.to_bytes()).unwrap();
+        }
+        assert!(!consume_queue_contains_offset(&cq, 600)); // > last
+        assert!(consume_queue_contains_offset(&cq, 500)); // == last
+        assert!(consume_queue_contains_offset(&cq, 100)); // == first
+        assert!(consume_queue_contains_offset(&cq, 300)); // == mid
+        assert!(!consume_queue_contains_offset(&cq, 50)); // < first (mid == lo)
+        assert!(!consume_queue_contains_offset(&cq, 250)); // gap between 200 and 300
+        assert!(!consume_queue_contains_offset(&cq, 450)); // gap between 400 and 500 (mid == hi)
     }
 }

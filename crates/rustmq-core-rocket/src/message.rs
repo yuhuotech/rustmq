@@ -841,4 +841,219 @@ mod tests {
             "zlib bomb > 64 MiB must be rejected"
         );
     }
+
+    #[test]
+    fn message_ext_encode_decode_errors_v2_and_helpers() {
+        let addr: SocketAddr = "127.0.0.1:10911".parse().unwrap();
+        let make_msg = || MessageExt {
+            topic: "orders".into(),
+            queue_id: 1,
+            flag: 0,
+            queue_offset: 7,
+            physical_offset: 256,
+            sys_flag: 0,
+            born_timestamp: 1_700_000_000_000,
+            born_host: addr,
+            store_timestamp: 1_700_000_000_001,
+            store_host: addr,
+            reconsume_times: 0,
+            prepared_transaction_offset: 0,
+            body: Bytes::from_static(b"hello"),
+            body_crc: 0,
+            properties: BTreeMap::new(),
+        };
+
+        // Uncompressed decompressed_body(), idempotent compress_in_place(), tags_code=0, msg_id fallback.
+        let mut m = make_msg();
+        assert_eq!(m.decompressed_body().unwrap(), Bytes::from_static(b"hello"));
+        assert_eq!(m.tags_code(), 0);
+        assert_eq!(m.msg_id(), m.offset_msg_id());
+        m.compress_in_place().unwrap();
+        let compressed_copy = m.body.clone();
+        m.compress_in_place().unwrap();
+        assert_eq!(m.body, compressed_copy);
+
+        // Encode errors: topic > 255 bytes, invalid property key/value, properties > 32767 bytes.
+        let mut long_topic = make_msg();
+        long_topic.topic = "t".repeat(256);
+        assert!(long_topic.encode().is_err());
+
+        for (k, v) in [
+            ("", "v"),
+            ("k\x01", "v"),
+            ("k\x02", "v"),
+            ("k", "v\x01"),
+            ("k", "v\x02"),
+        ] {
+            let mut bad_prop = make_msg();
+            bad_prop.properties.insert(k.into(), v.into());
+            assert!(bad_prop.encode().is_err());
+            assert!(super::validate_properties(&bad_prop.properties).is_err());
+        }
+
+        let mut huge_props = make_msg();
+        huge_props.properties.insert("big".into(), "x".repeat(33_000));
+        assert!(huge_props.encode().is_err());
+
+        // Empty properties encode/decode & malformed properties entry without '\x01'.
+        assert_eq!(encode_properties(&BTreeMap::new()), "");
+        assert!(decode_properties("").is_empty());
+        let partial = decode_properties("orphan\x02k1\x01v1\x02");
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial.get("k1").map(String::as_str), Some("v1"));
+
+        // Encode/decode with empty properties + body_crc == 0 on wire (skips CRC check).
+        let empty_prop_msg = make_msg();
+        let mut wire0 = empty_prop_msg.encode().unwrap().to_vec();
+        wire0[8..12].copy_from_slice(&0i32.to_be_bytes()); // body_crc = 0
+        let (dec0, consumed0) = MessageExt::decode(&wire0).unwrap();
+        assert_eq!(consumed0, wire0.len());
+        assert!(dec0.properties.is_empty());
+        assert_eq!(dec0.body_crc, 0);
+
+        // Valid RocketMQ V2 MessageExt (2-byte big-endian topic length).
+        let mut v2_wire = Vec::new();
+        let v1_wire = empty_prop_msg.encode().unwrap();
+        // Copy header through body (totalSize + 1 extra byte for 2-byte topic len).
+        let body_end = v1_wire.len() - (1 + empty_prop_msg.topic.len() + 2);
+        let v2_total = (v1_wire.len() + 1) as i32;
+        v2_wire.extend_from_slice(&v2_total.to_be_bytes());
+        v2_wire.extend_from_slice(&super::MESSAGE_MAGIC_CODE_V2.to_be_bytes());
+        v2_wire.extend_from_slice(&v1_wire[8..body_end]);
+        v2_wire.extend_from_slice(&(empty_prop_msg.topic.len() as i16).to_be_bytes());
+        v2_wire.extend_from_slice(empty_prop_msg.topic.as_bytes());
+        v2_wire.extend_from_slice(&0i16.to_be_bytes());
+        let (dec_v2, consumed_v2) = MessageExt::decode(&v2_wire).unwrap();
+        assert_eq!(consumed_v2, v2_wire.len());
+        assert_eq!(dec_v2.topic, "orders");
+        assert_eq!(dec_v2.body, Bytes::from_static(b"hello"));
+
+        // decode_many round-trip on 2 concatenated frames.
+        let mut concat = v1_wire.to_vec();
+        concat.extend_from_slice(&v2_wire);
+        let many = MessageExt::decode_many(&concat).unwrap();
+        assert_eq!(many.len(), 2);
+
+        // Decode error paths: <4 bytes, total_size < 91, truncated frame, bad magic,
+        // bad body_len, bad topic_len, bad props_len, trailing bytes inside total_size,
+        // truncated IPv6 host inside minimum 91-byte frame.
+        assert!(MessageExt::decode(&[0, 1]).is_err());
+        assert!(MessageExt::decode(&40i32.to_be_bytes()).is_err());
+        assert!(MessageExt::decode(&v1_wire[..v1_wire.len() - 1]).is_err());
+
+        let mut bad_magic = v1_wire.to_vec();
+        bad_magic[4..8].copy_from_slice(&0x1234_5678i32.to_be_bytes());
+        assert!(MessageExt::decode(&bad_magic).is_err());
+
+        // bodyLength offset for IPv4/IPv4 is 4+4+4+4+4+8+8+4+8+8+8+8+4+8 = 84
+        let mut bad_body_len = v1_wire.to_vec();
+        bad_body_len[84..88].copy_from_slice(&(-1i32).to_be_bytes());
+        assert!(MessageExt::decode(&bad_body_len).is_err());
+        bad_body_len[84..88].copy_from_slice(&9999i32.to_be_bytes());
+        assert!(MessageExt::decode(&bad_body_len).is_err());
+
+        // topic_len overflow beyond total_size.
+        let mut bad_topic_len = v1_wire.to_vec();
+        bad_topic_len[body_end] = 250;
+        assert!(MessageExt::decode(&bad_topic_len).is_err());
+
+        // props_len negative & overflow.
+        let props_len_pos = v1_wire.len() - 2;
+        let mut bad_props_neg = v1_wire.to_vec();
+        bad_props_neg[props_len_pos..props_len_pos + 2].copy_from_slice(&(-1i16).to_be_bytes());
+        assert!(MessageExt::decode(&bad_props_neg).is_err());
+        let mut bad_props_ovf = v1_wire.to_vec();
+        bad_props_ovf[props_len_pos..props_len_pos + 2].copy_from_slice(&50i16.to_be_bytes());
+        assert!(MessageExt::decode(&bad_props_ovf).is_err());
+
+        // Declared totalSize larger than actual consumed fields (trailing garbage inside frame).
+        let mut trailing = v1_wire.to_vec();
+        trailing.push(0xAA);
+        let new_total = trailing.len() as i32;
+        trailing[0..4].copy_from_slice(&new_total.to_be_bytes());
+        assert!(MessageExt::decode(&trailing).is_err());
+
+        // IPv6 flag set on a minimal 91-byte buffer causes truncated IPv6 host error.
+        let mut trunc_v6 = vec![0u8; 91];
+        trunc_v6[0..4].copy_from_slice(&91i32.to_be_bytes());
+        trunc_v6[4..8].copy_from_slice(&MESSAGE_MAGIC_CODE.to_be_bytes());
+        // sysFlag offset is 36..40
+        let v6_flags = super::SYS_FLAG_BORNHOST_V6 | super::SYS_FLAG_STOREHOST_V6;
+        trunc_v6[36..40].copy_from_slice(&v6_flags.to_be_bytes());
+        assert!(MessageExt::decode(&trunc_v6).is_err());
+
+        // Low-level reader EOF checks.
+        let mut cur = 0usize;
+        assert!(super::read_socket_addr(&[1, 2], &mut cur, false).is_err());
+        assert!(super::read_socket_addr(&[1; 10], &mut cur, true).is_err());
+        assert!(super::read_u8(&[], &mut cur).is_err());
+        assert!(super::read_i16(&[1], &mut cur).is_err());
+        assert!(super::read_i32(&[1, 2, 3], &mut cur).is_err());
+        assert!(super::read_i64(&[1, 2, 3, 4], &mut cur).is_err());
+    }
+
+    #[test]
+    fn message_id_gzip_transcoding_and_batch_error_paths() {
+        // decode_message_id invalid hex, invalid length, invalid IPv4 port, invalid IPv6 port.
+        assert!(decode_message_id("zzzz").is_err());
+        assert!(decode_message_id("AABBCC").is_err());
+
+        let mut bad_v4_port = [0u8; 16];
+        bad_v4_port[4..8].copy_from_slice(&70_000i32.to_be_bytes());
+        assert!(decode_message_id(&hex::encode_upper(bad_v4_port)).is_err());
+
+        let mut bad_v6_port = [0u8; 28];
+        bad_v6_port[16..20].copy_from_slice(&(-5i32).to_be_bytes());
+        assert!(decode_message_id(&hex::encode_upper(bad_v6_port)).is_err());
+
+        // GZIP compress/decompress, gzip_to_zlib, zlib_to_gzip, and already-GZIP passthrough.
+        let raw = b"rocketmq-5x-grpc-gzip-zlib-roundtrip-payload";
+        let gz = super::compress_gzip(raw).unwrap();
+        assert_eq!(super::decompress_gzip(&gz).unwrap(), raw);
+        let zl = super::gzip_to_zlib(&gz).unwrap();
+        assert_eq!(decompress_zlib(&zl).unwrap(), raw);
+        let gz2 = super::zlib_to_gzip(&zl).unwrap();
+        assert_eq!(super::decompress_gzip(&gz2).unwrap(), raw);
+        // Legacy already-gzipped input passes through zlib_to_gzip untouched.
+        assert_eq!(super::zlib_to_gzip(&gz).unwrap(), gz);
+
+        // GZIP decompression bomb > 64 MiB must be rejected.
+        let zeros = vec![0u8; 65 * 1024 * 1024];
+        let gz_bomb = super::compress_gzip(&zeros).unwrap();
+        assert!(super::decompress_gzip(&gz_bomb).is_err());
+
+        // encode_batch_messages rejects properties > 32767 bytes.
+        let bad_batch = vec![BatchMessageItem {
+            flag: 0,
+            body: Bytes::from_static(b"x"),
+            properties: BTreeMap::from([("k".into(), "v".repeat(33_000))]),
+        }];
+        assert!(encode_batch_messages(&bad_batch).is_err());
+
+        // decode_batch_messages error paths.
+        // 1) totalSize < 22
+        assert!(decode_batch_messages(&10i32.to_be_bytes()).is_err());
+        // 2) truncated item (declared 100 bytes, only 22 present)
+        let mut trunc_item = vec![0u8; 22];
+        trunc_item[0..4].copy_from_slice(&100i32.to_be_bytes());
+        assert!(decode_batch_messages(&trunc_item).is_err());
+        // 3) negative / overflowing body_len
+        let mut bad_body = vec![0u8; 22];
+        bad_body[0..4].copy_from_slice(&22i32.to_be_bytes());
+        bad_body[16..20].copy_from_slice(&(-1i32).to_be_bytes());
+        assert!(decode_batch_messages(&bad_body).is_err());
+        bad_body[16..20].copy_from_slice(&50i32.to_be_bytes());
+        assert!(decode_batch_messages(&bad_body).is_err());
+        // 4) negative / overflowing props_len
+        let mut bad_props = vec![0u8; 22];
+        bad_props[0..4].copy_from_slice(&22i32.to_be_bytes());
+        bad_props[20..22].copy_from_slice(&(-1i16).to_be_bytes());
+        assert!(decode_batch_messages(&bad_props).is_err());
+        bad_props[20..22].copy_from_slice(&10i16.to_be_bytes());
+        assert!(decode_batch_messages(&bad_props).is_err());
+        // 5) item size mismatch (trailing byte inside totalSize)
+        let mut size_mismatch = vec![0u8; 23];
+        size_mismatch[0..4].copy_from_slice(&23i32.to_be_bytes());
+        assert!(decode_batch_messages(&size_mismatch).is_err());
+    }
 }

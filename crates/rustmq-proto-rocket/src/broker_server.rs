@@ -10,12 +10,12 @@ use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use rustmq_common::Result;
 use rustmq_core_rocket::constants::{
-    MESSAGE_TYPE_REPLY, MESSAGE_TYPE_REQUEST, PERM_READ, PERM_WRITE, PROPERTY_CORRELATION_ID,
-    PROPERTY_DLQ_ORIGIN_MESSAGE_ID, PROPERTY_DLQ_ORIGIN_TOPIC, PROPERTY_FIRST_POP_TIME,
-    PROPERTY_INNER_MULTI_DISPATCH, PROPERTY_MESSAGE_REPLY_TO_CLIENT, PROPERTY_MESSAGE_TYPE,
-    PROPERTY_POP_CK, PROPERTY_REAL_QUEUE_ID, PROPERTY_REAL_TOPIC, PROPERTY_RETRY_TOPIC,
-    RETRY_GROUP_TOPIC_PREFIX, SYS_FLAG_TRANSACTION_COMMIT_TYPE, SYS_FLAG_TRANSACTION_ROLLBACK_TYPE,
-    is_lmq, is_system_topic,
+    AUTO_CREATE_TOPIC_KEY_TOPIC, MESSAGE_TYPE_REPLY, MESSAGE_TYPE_REQUEST, PERM_READ, PERM_WRITE,
+    PROPERTY_CORRELATION_ID, PROPERTY_DLQ_ORIGIN_MESSAGE_ID, PROPERTY_DLQ_ORIGIN_TOPIC,
+    PROPERTY_FIRST_POP_TIME, PROPERTY_INNER_MULTI_DISPATCH, PROPERTY_MESSAGE_REPLY_TO_CLIENT,
+    PROPERTY_MESSAGE_TYPE, PROPERTY_POP_CK, PROPERTY_PRODUCER_GROUP, PROPERTY_REAL_QUEUE_ID,
+    PROPERTY_REAL_TOPIC, PROPERTY_RETRY_TOPIC, RETRY_GROUP_TOPIC_PREFIX,
+    SYS_FLAG_TRANSACTION_COMMIT_TYPE, SYS_FLAG_TRANSACTION_ROLLBACK_TYPE, is_lmq, is_system_topic,
 };
 use rustmq_core_rocket::{
     AclCredential, BrokerError, BrokerResult, ClientHeartbeat, ConsumerGroupHeartbeat,
@@ -222,24 +222,34 @@ impl ConnectionTxContext {
         let handle = tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
                 let opaque = SERVER_OPAQUE.fetch_add(1, Ordering::Relaxed);
-                let corr_id = msg
+                let producer_group = msg
                     .properties
-                    .get(PROPERTY_CORRELATION_ID)
+                    .get(PROPERTY_PRODUCER_GROUP)
                     .cloned()
                     .unwrap_or_default();
-                let body = msg.encode().unwrap_or_default();
+                let props_str = rustmq_core_rocket::encode_properties(&msg.properties);
+                // Match Apache RocketMQ 4.x `ReplyMessageRequestHeader` (@CFNotNull fields)
+                // and raw message payload body decoded by `ClientRemotingProcessor.receiveReplyMessage`.
                 let push_cmd = RemotingCommand::new_request(
                     request_code::PUSH_REPLY_MESSAGE_TO_CLIENT,
                     opaque,
                     serialize_type,
                 )
-                .with_ext("CORRELATION_ID", corr_id)
+                .with_ext("producerGroup", producer_group)
                 .with_ext("topic", msg.topic.clone())
-                .with_ext("msgId", msg.offset_msg_id())
-                .with_ext("uniqMsgId", msg.msg_id())
+                .with_ext("defaultTopic", AUTO_CREATE_TOPIC_KEY_TOPIC)
+                .with_ext("defaultTopicQueueNums", "4")
                 .with_ext("queueId", msg.queue_id.to_string())
-                .with_ext("queueOffset", msg.queue_offset.to_string())
-                .with_body(body);
+                .with_ext("sysFlag", msg.sys_flag.to_string())
+                .with_ext("bornTimestamp", msg.born_timestamp.to_string())
+                .with_ext("flag", msg.flag.to_string())
+                .with_ext("properties", props_str)
+                .with_ext("reconsumeTimes", msg.reconsume_times.to_string())
+                .with_ext("unitMode", "false")
+                .with_ext("bornHost", msg.born_host.to_string())
+                .with_ext("storeHost", msg.store_host.to_string())
+                .with_ext("storeTimestamp", msg.store_timestamp.to_string())
+                .with_body(msg.body.clone());
                 if outbound.send(push_cmd).is_err() {
                     break;
                 }
@@ -256,7 +266,7 @@ impl ConnectionTxContext {
         }
     }
 
-    fn cleanup(&self, broker: &RocketMqBroker) {
+    async fn cleanup(&self, broker: &RocketMqBroker) {
         let group_entries: Vec<(String, (u64, JoinHandle<()>))> = {
             let mut guard = self.registered_groups.lock();
             guard.drain().collect()
@@ -264,6 +274,7 @@ impl ConnectionTxContext {
         for (pg, (id, handle)) in group_entries {
             broker.unregister_tx_check_listener(&pg, id);
             handle.abort();
+            let _ = handle.await;
         }
 
         let client_entries: Vec<(String, (u64, JoinHandle<()>))> = {
@@ -273,6 +284,7 @@ impl ConnectionTxContext {
         for (cid, (id, handle)) in client_entries {
             broker.unregister_client_push_channel(&cid, id);
             handle.abort();
+            let _ = handle.await;
         }
     }
 }
@@ -382,6 +394,7 @@ async fn handle_broker_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
     // even when a client closes the TCP connection right after sending a oneway RPC.
     for h in long_poll_tasks {
         h.abort();
+        let _ = h.await;
     }
     let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     for mut h in work_tasks {
@@ -390,9 +403,11 @@ async fn handle_broker_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
             .is_err()
         {
             h.abort();
+            let _ = h.await;
         }
     }
-    tx_ctx.cleanup(&broker);
+    tx_ctx.cleanup(&broker).await;
+    drop(tx_ctx);
     drop(outbound_tx);
     let _ = writer_task.await;
     if let Some(e) = conn_err {
@@ -565,7 +580,7 @@ fn strip_forged_remoting_properties(props: &mut BTreeMap<String, String>, is_rep
     if !is_reply_cmd
         && props
             .get(PROPERTY_MESSAGE_TYPE)
-            .is_some_and(|v| v == MESSAGE_TYPE_REPLY)
+            .is_some_and(|v| v.eq_ignore_ascii_case(MESSAGE_TYPE_REPLY))
     {
         props.remove(PROPERTY_MESSAGE_TYPE);
     }
@@ -764,6 +779,14 @@ async fn handle_send_message(
 
     if !hdr.producer_group.is_empty() {
         tx_ctx.ensure_tx_listener(broker, &hdr.producer_group, cmd.serialize_type);
+    }
+    if !is_reply_cmd
+        && let Some(reply_to_client) = hdr
+            .properties
+            .get(PROPERTY_MESSAGE_REPLY_TO_CLIENT)
+            .filter(|s| !s.is_empty())
+    {
+        tx_ctx.ensure_client_push(broker, reply_to_client, cmd.serialize_type);
     }
 
     let req = PutMessageRequest {

@@ -75,3 +75,68 @@ pub async fn run_storage_benchmark(dir: &Path, opts: BenchOptions) -> Result<()>
     log.close().await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn run_storage_benchmark_all_flush_policies_and_remainder_distribution() {
+        for policy in [
+            FlushPolicy::Async,
+            FlushPolicy::GroupCommit,
+            FlushPolicy::Sync,
+        ] {
+            let dir = tempdir().unwrap();
+            let res = run_storage_benchmark(
+                dir.path(),
+                BenchOptions {
+                    records: 17,
+                    payload_bytes: 64,
+                    concurrency: 4,
+                    flush_policy: policy,
+                    segment_size: 1024 * 1024,
+                },
+            )
+            .await;
+            assert!(res.is_ok(), "benchmark failed for policy {policy:?}: {res:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_storage_benchmark_handles_zero_concurrency_and_zero_records() {
+        let dir = tempdir().unwrap();
+        let res = run_storage_benchmark(
+            dir.path(),
+            BenchOptions {
+                records: 0,
+                payload_bytes: 32,
+                concurrency: 0,
+                flush_policy: FlushPolicy::Async,
+                segment_size: 1024 * 1024,
+            },
+        )
+        .await;
+        assert!(res.is_ok(), "zero records / zero concurrency must succeed: {res:?}");
+    }
+
+    #[tokio::test]
+    async fn run_storage_benchmark_rejects_file_path_as_directory() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("not-a-directory");
+        std::fs::write(&file_path, b"occupied").unwrap();
+        let err = run_storage_benchmark(
+            &file_path,
+            BenchOptions {
+                records: 4,
+                payload_bytes: 16,
+                concurrency: 1,
+                flush_policy: FlushPolicy::Async,
+                segment_size: 1024 * 1024,
+            },
+        )
+        .await;
+        assert!(err.is_err(), "opening SegmentLog on a regular file must fail");
+    }
+}

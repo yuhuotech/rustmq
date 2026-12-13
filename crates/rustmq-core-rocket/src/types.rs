@@ -560,3 +560,163 @@ pub type RocketSyncDataCommitHook = Arc<
         + Send
         + Sync,
 >;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topic_config_and_storage_options_defaults() {
+        let clamped = TopicConfig::new("t-zero", 0, 0);
+        assert_eq!(clamped.read_queue_nums, 1);
+        assert_eq!(clamped.write_queue_nums, 1);
+        assert_eq!(clamped.perm, PERM_READ | PERM_WRITE);
+
+        let user = TopicConfig::default_user_topic("orders");
+        assert_eq!(user.topic_name, "orders");
+        assert_eq!(user.read_queue_nums, DEFAULT_TOPIC_QUEUE_NUMS);
+        assert_eq!(user.write_queue_nums, DEFAULT_TOPIC_QUEUE_NUMS);
+
+        let opts = BrokerStorageOptions::default();
+        assert_eq!(
+            opts.cq_entries_per_segment,
+            crate::constants::DEFAULT_CQ_ENTRIES_PER_SEGMENT
+        );
+    }
+
+    #[test]
+    fn subscription_filter_from_type_and_expr_variants() {
+        assert_eq!(
+            SubscriptionFilter::from_type_and_expr(Some("SQL92"), Some(" a = 1 ")),
+            SubscriptionFilter::Sql92("a = 1".into())
+        );
+        assert_eq!(
+            SubscriptionFilter::from_type_and_expr(Some("sql"), Some("b > 2")),
+            SubscriptionFilter::Sql92("b > 2".into())
+        );
+        assert_eq!(
+            SubscriptionFilter::from_type_and_expr(Some("TAG"), Some("  ")),
+            SubscriptionFilter::Tag("*".into())
+        );
+        assert_eq!(
+            SubscriptionFilter::from_type_and_expr(None, Some("TagA || TagB")),
+            SubscriptionFilter::Tag("TagA || TagB".into())
+        );
+        assert_eq!(
+            SubscriptionFilter::from_type_and_expr(None, None),
+            SubscriptionFilter::Tag("*".into())
+        );
+    }
+
+    #[test]
+    fn broker_error_display_and_from_common_error() {
+        let cases = [
+            (BrokerError::SystemBusy("wm".into()), "system busy: wm"),
+            (
+                BrokerError::TopicNotExist("t1".into()),
+                "topic not exist: t1",
+            ),
+            (
+                BrokerError::NoPermission("denied".into()),
+                "no permission: denied",
+            ),
+            (
+                BrokerError::AuthFailed("bad sig".into()),
+                "authentication failed: bad sig",
+            ),
+            (
+                BrokerError::QueryNotFound("missing".into()),
+                "query not found: missing",
+            ),
+            (
+                BrokerError::InvalidArgument("bad arg".into()),
+                "invalid argument: bad arg",
+            ),
+            (
+                BrokerError::MessageTooLarge("big".into()),
+                "message too large: big",
+            ),
+            (
+                BrokerError::InvalidReceiptHandle("bad rh".into()),
+                "invalid receipt handle: bad rh",
+            ),
+            (
+                BrokerError::Internal("io fail".into()),
+                "internal storage error: io fail",
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), expected);
+        }
+
+        let too_large = BrokerError::from(rustmq_common::RustMqError::RecordTooLarge {
+            size: 5000,
+            max_size: 4096,
+        });
+        assert_eq!(
+            too_large,
+            BrokerError::MessageTooLarge("size 5000 exceeds max 4096".into())
+        );
+
+        let proto = BrokerError::from(rustmq_common::RustMqError::Protocol("bad wire".into()));
+        assert_eq!(proto, BrokerError::InvalidArgument("bad wire".into()));
+
+        let other = BrokerError::from(rustmq_common::RustMqError::Kv("kv down".into()));
+        assert!(matches!(other, BrokerError::Internal(msg) if msg.contains("kv down")));
+    }
+
+    #[test]
+    fn subscription_data_deserializes_null_defaults_and_flexible_numbers() {
+        // Minimal payload triggers default_sub_string & default_expr_type & empty collections.
+        let minimal: SubscriptionData = serde_json::from_str(r#"{"topic":"orders"}"#).unwrap();
+        assert_eq!(minimal.topic, "orders");
+        assert_eq!(minimal.sub_string, "*");
+        assert_eq!(minimal.expression_type, "TAG");
+        assert!(minimal.tags_set.is_empty());
+        assert!(minimal.code_set.is_empty());
+        assert_eq!(minimal.sub_version, 0);
+
+        // Explicit nulls for tagsSet, codeSet, subVersion.
+        let nulls: SubscriptionData = serde_json::from_str(
+            r#"{"topic":"orders","tagsSet":null,"codeSet":null,"subVersion":null}"#,
+        )
+        .unwrap();
+        assert!(nulls.tags_set.is_empty());
+        assert!(nulls.code_set.is_empty());
+        assert_eq!(nulls.sub_version, 0);
+
+        // Mixed i32, i64 (> i32::MAX), and whitespace-padded string in codeSet, plus string subVersion.
+        let mixed: SubscriptionData = serde_json::from_str(
+            r#"{
+                "topic": "orders",
+                "subString": "TagA || TagB",
+                "expressionType": "TAG",
+                "tagsSet": ["TagA", "TagB"],
+                "codeSet": [42, 2147483648, " -7 "],
+                "subVersion": " 1700000123 "
+            }"#,
+        )
+        .unwrap();
+        assert!(mixed.tags_set.contains("TagA"));
+        assert!(mixed.tags_set.contains("TagB"));
+        assert!(mixed.code_set.contains(&42));
+        assert!(mixed.code_set.contains(&i32::MIN)); // 2147483648_i64 as i32
+        assert!(mixed.code_set.contains(&-7));
+        assert_eq!(mixed.sub_version, 1_700_000_123);
+
+        // Numeric subVersion.
+        let num_ver: SubscriptionData =
+            serde_json::from_str(r#"{"topic":"orders","subVersion":999}"#).unwrap();
+        assert_eq!(num_ver.sub_version, 999);
+
+        // Invalid string values in codeSet and subVersion must fail deserialization.
+        assert!(
+            serde_json::from_str::<SubscriptionData>(r#"{"topic":"t","codeSet":["bad"]}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<SubscriptionData>(r#"{"topic":"t","subVersion":"nan"}"#)
+                .is_err()
+        );
+    }
+}

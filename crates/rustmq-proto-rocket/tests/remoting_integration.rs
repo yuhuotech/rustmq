@@ -904,7 +904,8 @@ async fn live_tcp_request_reply_push_back_roundtrip() {
         response_code::SUCCESS
     );
 
-    // 4. Client A immediately receives PUSH_REPLY_MESSAGE_TO_CLIENT (326) on its live TCP socket!
+    // 4. Client A immediately receives PUSH_REPLY_MESSAGE_TO_CLIENT (326) with official
+    // Apache RocketMQ 4.x ReplyMessageRequestHeader fields and raw reply body bytes!
     let pushed = tokio::time::timeout(Duration::from_secs(2), read_command(&mut client_a))
         .await
         .expect("timed out waiting for PUSH_REPLY_MESSAGE_TO_CLIENT")
@@ -912,16 +913,31 @@ async fn live_tcp_request_reply_push_back_roundtrip() {
         .expect("client_a stream closed before reply push");
     assert_eq!(pushed.code, request_code::PUSH_REPLY_MESSAGE_TO_CLIENT);
     assert_eq!(
-        pushed.ext_fields.get("CORRELATION_ID").map(String::as_str),
-        Some("corr-9001")
-    );
-    assert_eq!(
         pushed.ext_fields.get("topic").map(String::as_str),
         Some("DefaultCluster_REPLY_TOPIC")
     );
-    assert!(pushed.ext_fields.contains_key("msgId"));
-    let (reply_msg, _) = MessageExt::decode(&pushed.body).unwrap();
-    assert_eq!(reply_msg.body, Bytes::from_static(b"rpc-pong-9001"));
+    assert!(pushed.ext_fields.contains_key("producerGroup"));
+    assert!(pushed.ext_fields.contains_key("defaultTopic"));
+    assert!(pushed.ext_fields.contains_key("defaultTopicQueueNums"));
+    assert!(pushed.ext_fields.contains_key("queueId"));
+    assert!(pushed.ext_fields.contains_key("sysFlag"));
+    assert!(pushed.ext_fields.contains_key("bornTimestamp"));
+    assert!(pushed.ext_fields.contains_key("flag"));
+    assert!(pushed.ext_fields.contains_key("bornHost"));
+    assert!(pushed.ext_fields.contains_key("storeHost"));
+    assert!(pushed.ext_fields.contains_key("storeTimestamp"));
+    let pushed_props = rustmq_core_rocket::decode_properties(
+        pushed.ext_fields.get("properties").map(String::as_str).unwrap_or(""),
+    );
+    assert_eq!(
+        pushed_props.get("CORRELATION_ID").map(String::as_str),
+        Some("corr-9001")
+    );
+    assert_eq!(
+        pushed_props.get("CLUSTER").map(String::as_str),
+        Some("DefaultCluster")
+    );
+    assert_eq!(pushed.body, Bytes::from_static(b"rpc-pong-9001"));
 
     // Client A sends a normal Remoting ACK response for the server push; connection stays usable.
     let push_ack = RemotingCommand::create_response(&pushed, response_code::SUCCESS, None);
