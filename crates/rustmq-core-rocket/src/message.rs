@@ -518,6 +518,7 @@ pub fn zlib_to_gzip(data: &[u8]) -> Result<Vec<u8>> {
 pub fn encode_batch_messages(items: &[BatchMessageItem]) -> Result<Bytes> {
     let mut buf = BytesMut::new();
     for item in items {
+        validate_properties(&item.properties).map_err(|e| RustMqError::Protocol(e.to_string()))?;
         let props_str = encode_properties(&item.properties);
         let props_bytes = props_str.as_bytes();
         if props_bytes.len() > i16::MAX as usize {

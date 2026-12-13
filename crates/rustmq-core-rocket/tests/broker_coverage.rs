@@ -504,13 +504,21 @@ async fn batch_lmq_reply_push_sync_hook_wipe_perm_and_delay_sec_paths() {
     let (live_tx, mut live_rx) = mpsc::unbounded_channel();
     let live_id = broker.register_client_push_channel("client-rr".into(), live_tx);
 
-    // Sync replication hook records every batch item.
-    let replicated_count = Arc::new(AtomicUsize::new(0));
-    let replicated_clone = Arc::clone(&replicated_count);
-    broker.set_sync_data_commit_hook(Some(Arc::new(move |_cmd| {
-        let c = Arc::clone(&replicated_clone);
+    // Sync replication hook records atomic batch commit count and total replicated messages.
+    let replicated_calls = Arc::new(AtomicUsize::new(0));
+    let replicated_msgs = Arc::new(AtomicUsize::new(0));
+    let calls_clone = Arc::clone(&replicated_calls);
+    let msgs_clone = Arc::clone(&replicated_msgs);
+    broker.set_sync_data_commit_hook(Some(Arc::new(move |cmd| {
+        let c = Arc::clone(&calls_clone);
+        let m = Arc::clone(&msgs_clone);
+        let n = match &cmd {
+            RocketReplicatedCommand::ReplicateBatch { wire_messages, .. } => wire_messages.len(),
+            _ => 1,
+        };
         Box::pin(async move {
             c.fetch_add(1, Ordering::SeqCst);
+            m.fetch_add(n, Ordering::SeqCst);
             Ok(())
         })
     })));
@@ -567,7 +575,8 @@ async fn batch_lmq_reply_push_sync_hook_wipe_perm_and_delay_sec_paths() {
         .await
         .unwrap();
     assert_eq!(batch_res.len(), 3);
-    assert_eq!(replicated_count.load(Ordering::SeqCst), 3);
+    assert_eq!(replicated_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(replicated_msgs.load(Ordering::SeqCst), 3);
     assert_eq!(broker.get_max_offset("%LMQ%b1", 0), 1);
 
     let pushed = live_rx.try_recv().expect("reply message should be pushed");
@@ -1970,6 +1979,215 @@ async fn send_msg_back_rejects_half_tx_dlq_and_cross_group_retry_and_view_enforc
             .topic,
         "biz-topic"
     );
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn delete_topic_tombstone_prevents_recovery_resurrection_and_purges_delay_and_half_tx() {
+    use rustmq_core_rocket::constants::PROPERTY_TRANSACTION_PREPARED;
+
+    let dir = tempdir().unwrap();
+    let cfg = make_cfg(dir.path());
+
+    let half_res_offset;
+    {
+        let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+        let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+        broker
+            .upsert_topic(TopicConfig::new("resurrect-t", 1, 1))
+            .unwrap();
+
+        // 1. Write normal, delayed, and 2PC half messages before topic deletion.
+        broker
+            .put_message(put_req("resurrect-t", Some(0), b"old-deleted"))
+            .await
+            .unwrap();
+
+        let mut delay_req = put_req("resurrect-t", Some(0), b"old-delayed");
+        delay_req
+            .properties
+            .insert(PROPERTY_DELAY_TIME_LEVEL.into(), "1".into());
+        broker.put_message(delay_req).await.unwrap();
+
+        let mut half_req = put_req("resurrect-t", Some(0), b"old-half");
+        half_req.sys_flag = SYS_FLAG_TRANSACTION_PREPARED_TYPE;
+        half_req
+            .properties
+            .insert(PROPERTY_TRANSACTION_PREPARED.into(), "true".into());
+        let half_res = broker.put_message(half_req).await.unwrap();
+        half_res_offset = half_res.commit_log_offset;
+
+        // 2. Delete the topic -> must tombstone, purge pending delay tasks & half txs.
+        assert!(broker.delete_topic("resurrect-t").unwrap());
+
+        // Attempting to commit the deleted topic's old half-tx must fail (purged on delete).
+        let end_res = broker
+            .end_transaction(EndTransactionRequest {
+                producer_group: "pg-test".into(),
+                commit_log_offset: half_res_offset,
+                tran_state_table_offset: 0,
+                transaction_id: None,
+                msg_id: None,
+                expected_topic: None,
+                commit_or_rollback: TransactionCommitState::Commit,
+                from_transaction_check: false,
+                enforce_producer_group: false,
+            })
+            .await;
+        assert!(
+            end_res.is_err(),
+            "half-tx for deleted topic must be purged on delete_topic"
+        );
+
+        // 3. Recreate topic with the same name and write a fresh message.
+        broker
+            .upsert_topic(TopicConfig::new("resurrect-t", 1, 1))
+            .unwrap();
+        broker
+            .put_message(put_req("resurrect-t", Some(0), b"new-after-recreate"))
+            .await
+            .unwrap();
+
+        broker.shutdown().await.unwrap();
+        // Force full CommitLog replay by removing ConsumeQueue files.
+        fs::remove_dir_all(cfg.rocketmq_data_dir().join("consumequeue")).unwrap();
+        storage.shutdown().await.unwrap();
+    }
+
+    // 4. Reopen: pre-deletion "old-deleted" must NOT be resurrected, and old delayed message must NOT deliver!
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+    assert_eq!(
+        broker.get_max_offset("resurrect-t", 0),
+        1,
+        "deleted topic's pre-deletion records must not resurrect into recreated topic on CQ rebuild"
+    );
+    let pulled = broker
+        .pull_message(PullMessageRequest {
+            consumer_group: "cg-resurrect".into(),
+            topic: "resurrect-t".into(),
+            queue_id: 0,
+            queue_offset: 0,
+            max_msg_nums: 8,
+            sys_flag: 0,
+            commit_offset: -1,
+            suspend_timeout_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(pulled.status, PullStatus::Found);
+    assert_eq!(pulled.messages.len(), 1);
+    assert_eq!(pulled.messages[0].body, Bytes::from_static(b"new-after-recreate"));
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn long_group_retry_topic_batch_props_validation_and_atomic_batch_raft_commit() {
+    use rustmq_core_rocket::encode_batch_messages;
+
+    // 1. encode_batch_messages must reject illegal property separator characters.
+    let mut bad_props = BTreeMap::new();
+    bad_props.insert("bad\x01key".into(), "val".into());
+    assert!(
+        encode_batch_messages(&[BatchMessageItem {
+            flag: 0,
+            body: Bytes::from_static(b"x"),
+            properties: bad_props,
+        }])
+        .is_err(),
+        "encode_batch_messages must validate properties against wire separators"
+    );
+
+    let dir = tempdir().unwrap();
+    let cfg = make_cfg(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    // 2. 125-char consumer group (valid <= 127) must succeed and create its %RETRY% topic.
+    let long_group = format!("cg-{}", "a".repeat(122));
+    assert_eq!(long_group.len(), 125);
+    broker
+        .upsert_subscription_group(SubscriptionGroupConfig::default_for_group(&long_group))
+        .unwrap();
+    let rt = retry_topic(&long_group);
+    assert!(
+        broker.get_topic(&rt).is_some(),
+        "125-char consumer group must create its %RETRY% topic (len={})",
+        rt.len()
+    );
+
+    // 3. put_batch_messages must commit via a SINGLE atomic Raft hook call, not N separate calls.
+    broker
+        .upsert_topic(TopicConfig::new("batch-raft-t", 1, 1))
+        .unwrap();
+    let captured_cmds = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let captured_ref = Arc::clone(&captured_cmds);
+    broker.set_sync_data_commit_hook(Some(Arc::new(move |cmd| {
+        captured_ref.lock().push(cmd);
+        Box::pin(async { Ok(()) })
+    })));
+    let res = broker
+        .put_batch_messages(PutBatchRequest {
+            topic: "batch-raft-t".into(),
+            queue_id: Some(0),
+            producer_group: "pg-batch".into(),
+            sys_flag: 0,
+            born_timestamp: 0,
+            born_host: "127.0.0.1:12345".parse().unwrap(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            items: vec![
+                BatchMessageItem {
+                    flag: 0,
+                    body: Bytes::from_static(b"b1"),
+                    properties: BTreeMap::new(),
+                },
+                BatchMessageItem {
+                    flag: 0,
+                    body: Bytes::from_static(b"b2"),
+                    properties: BTreeMap::new(),
+                },
+                BatchMessageItem {
+                    flag: 0,
+                    body: Bytes::from_static(b"b3"),
+                    properties: BTreeMap::new(),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.len(), 3);
+    let cmds = captured_cmds.lock().clone();
+    assert_eq!(
+        cmds.len(),
+        1,
+        "put_batch_messages must replicate atomically in 1 Raft call, not 3 separate calls"
+    );
+    assert!(matches!(
+        &cmds[0],
+        RocketReplicatedCommand::ReplicateBatch { wire_messages, .. } if wire_messages.len() == 3
+    ));
+
+    // Apply the replicated batch on a fresh follower broker and confirm all 3 messages land contiguously.
+    let follower_dir = tempdir().unwrap();
+    let follower_cfg = make_cfg(follower_dir.path());
+    let follower_storage = Arc::new(StorageHub::open(&follower_cfg).unwrap());
+    let follower = RocketMqBroker::open(&follower_cfg, Arc::clone(&follower_storage)).unwrap();
+    follower
+        .upsert_topic(TopicConfig::new("batch-raft-t", 1, 1))
+        .unwrap();
+    follower
+        .apply_replicated_command(cmds[0].clone())
+        .await
+        .unwrap();
+    assert_eq!(follower.get_max_offset("batch-raft-t", 0), 3);
+    follower.shutdown().await.unwrap();
+    follower_storage.shutdown().await.unwrap();
 
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();

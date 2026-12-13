@@ -1780,6 +1780,33 @@ fn handle_update_topic(broker: &RocketMqBroker, cmd: &RemotingCommand) -> Remoti
         .get("order")
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
 
+    let mut attributes = broker
+        .get_topic(&topic)
+        .map(|existing| existing.attributes)
+        .unwrap_or_default();
+    if let Some(raw_attrs) = ext.get("attributes") {
+        for pair in raw_attrs.split(',') {
+            let trimmed = pair.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(del_key) = trimmed.strip_prefix('-') {
+                let del_key = del_key.trim();
+                if !del_key.is_empty() {
+                    attributes.remove(del_key);
+                }
+            } else {
+                let kv = trimmed.strip_prefix('+').unwrap_or(trimmed);
+                if let Some((k, v)) = kv.split_once('=') {
+                    let k = k.trim();
+                    if !k.is_empty() {
+                        attributes.insert(k.to_string(), v.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+
     let cfg = TopicConfig {
         topic_name: topic,
         read_queue_nums: read_q,
@@ -1788,7 +1815,7 @@ fn handle_update_topic(broker: &RocketMqBroker, cmd: &RemotingCommand) -> Remoti
         topic_filter_type,
         topic_sys_flag,
         order,
-        attributes: BTreeMap::new(),
+        attributes,
     };
     match broker.upsert_topic(cfg) {
         Ok(()) => RemotingCommand::create_response(cmd, response_code::SUCCESS, None),
@@ -1813,6 +1840,8 @@ struct WireTopicConfig {
     topic_filter_type: String,
     topic_sys_flag: u32,
     order: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    attributes: BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -1835,6 +1864,7 @@ fn handle_get_all_topic_config(broker: &RocketMqBroker, cmd: &RemotingCommand) -
                 topic_filter_type: t.topic_filter_type,
                 topic_sys_flag: t.topic_sys_flag,
                 order: t.order,
+                attributes: t.attributes,
             },
         );
     }

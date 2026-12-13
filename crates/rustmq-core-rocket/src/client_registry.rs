@@ -211,13 +211,17 @@ impl ClientRegistry {
         let now = now_millis();
         let mut groups = Vec::new();
         for entry in self.consumers.iter() {
+            let group = entry.key();
             let state = entry.value();
-            let has_live_client = state
-                .clients
-                .values()
-                .any(|info| now.saturating_sub(info.last_heartbeat_ms) <= self.client_expire_ms);
-            if has_live_client && state.subscriptions.contains_key(topic) {
-                groups.push(entry.key().clone());
+            let live_subscribed = state.clients.iter().any(|(cid, info)| {
+                now.saturating_sub(info.last_heartbeat_ms) <= self.client_expire_ms
+                    && self
+                        .client_subs
+                        .get(&(group.clone(), cid.clone()))
+                        .is_some_and(|subs| subs.iter().any(|s| s.topic == topic))
+            });
+            if live_subscribed {
+                groups.push(group.clone());
             }
         }
         groups.sort();
@@ -545,6 +549,11 @@ mod tests {
         assert_eq!(mix_conn.clients.len(), 1);
         assert!(mix_conn.subscriptions.contains_key("t-live"));
         assert!(!mix_conn.subscriptions.contains_key("t-stale"));
+        assert!(
+            reg.groups_subscribing_topic("t-stale").is_empty(),
+            "expired client subscription must not appear in groups_subscribing_topic before reap"
+        );
+        assert_eq!(reg.groups_subscribing_topic("t-live"), vec!["cg-mix"]);
         assert_eq!(reg.producer_connections("pg-mix").len(), 1);
         assert!(reg.producer_connections("pg-stale").is_empty());
 

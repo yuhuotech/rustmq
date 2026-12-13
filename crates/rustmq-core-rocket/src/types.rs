@@ -546,6 +546,11 @@ pub enum RocketReplicatedCommand {
         queue_id: i32,
         wire_bytes: Vec<u8>,
     },
+    ReplicateBatch {
+        topic: String,
+        queue_id: i32,
+        wire_messages: Vec<Vec<u8>>,
+    },
 }
 
 /// Asynchronous / fire-and-enqueue metadata replication hook for topics, groups, and offsets.

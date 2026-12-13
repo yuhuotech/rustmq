@@ -450,6 +450,9 @@ impl ClusterBridge {
                         let shard_key = match &cmd {
                             RocketReplicatedCommand::ReplicateMessage {
                                 topic, queue_id, ..
+                            }
+                            | RocketReplicatedCommand::ReplicateBatch {
+                                topic, queue_id, ..
                             } => format!("rocket:{topic}:{queue_id}"),
                             _ => "rocket:meta".to_string(),
                         };

@@ -62,6 +62,7 @@ use crate::types::{
 };
 
 const KV_PREFIX_TOPIC: &str = "topic/";
+const KV_PREFIX_TOPIC_TOMBSTONE: &str = "topic_tombstone/";
 const KV_PREFIX_SUB_GROUP: &str = "sub_group/";
 const KV_PREFIX_KV_CONFIG: &str = "kv_config/";
 const KV_PREFIX_ACL: &str = "acl/";
@@ -298,6 +299,9 @@ pub struct RocketMqBroker {
     hash_index: Arc<HashIndexLog>,
 
     topics: DashMap<String, TopicConfig>,
+    /// Per-topic minimum CommitLog offset barrier written on topic deletion so crash/CQ
+    /// recovery never resurrects pre-deletion records into a recreated topic of the same name.
+    topic_tombstones: DashMap<String, u64>,
     sub_groups: DashMap<String, SubscriptionGroupConfig>,
     offsets: DashMap<(String, String, i32), i64>,
     pop_offsets: DashMap<(String, String, i32), i64>,
@@ -422,6 +426,7 @@ impl RocketMqBroker {
             commit_log,
             hash_index,
             topics: DashMap::new(),
+            topic_tombstones: DashMap::new(),
             sub_groups: DashMap::new(),
             offsets: DashMap::new(),
             pop_offsets: DashMap::new(),
@@ -1074,7 +1079,99 @@ impl RocketMqBroker {
                 .map(|_| ())
                 .map_err(broker_err_to_common)
             }
+            RocketReplicatedCommand::ReplicateBatch {
+                topic,
+                queue_id,
+                wire_messages,
+            } => self
+                .apply_replicated_batch(&topic, queue_id, wire_messages)
+                .await
+                .map_err(broker_err_to_common),
         }
+    }
+
+    async fn apply_replicated_batch(
+        &self,
+        topic: &str,
+        queue_id: i32,
+        wire_messages: Vec<Vec<u8>>,
+    ) -> BrokerResult<()> {
+        if wire_messages.is_empty() {
+            return Ok(());
+        }
+        validate_topic_name(topic)?;
+        let mut msgs = Vec::with_capacity(wire_messages.len());
+        let mut tags_codes = Vec::with_capacity(wire_messages.len());
+        let mut encoded_payloads = Vec::with_capacity(wire_messages.len());
+        for raw in wire_messages {
+            let (msg, _) = MessageExt::decode(&raw)?;
+            tags_codes.push(msg.tags_code());
+            encoded_payloads.push(Bytes::from(raw));
+            msgs.push(msg);
+        }
+
+        let cq = self.get_or_open_consume_queue(topic, queue_id)?;
+        let _guard = cq.write_lock.lock().await;
+        let base_q_offset = cq.log.next_index() as i64;
+        for (idx, msg) in msgs.iter_mut().enumerate() {
+            msg.topic = topic.to_string();
+            msg.queue_id = queue_id;
+            msg.queue_offset = base_q_offset + idx as i64;
+            msg.store_host = self.store_host;
+        }
+        let wire_sizes: Vec<i32> = encoded_payloads.iter().map(|b| b.len() as i32).collect();
+        let locs = self.commit_log.append_batch(encoded_payloads).await?;
+        let mut cq_entries = Vec::with_capacity(msgs.len());
+        let mut cq_raw_entries = Vec::with_capacity(msgs.len());
+        let mut latest_store_ts = 0u64;
+        for ((msg, loc), (wire_size, tags_code)) in msgs
+            .iter_mut()
+            .zip(locs)
+            .zip(wire_sizes.into_iter().zip(tags_codes))
+        {
+            msg.physical_offset = loc.offset as i64;
+            latest_store_ts = latest_store_ts.max(msg.store_timestamp.max(0) as u64);
+            let entry = ConsumeQueueEntry {
+                commit_log_offset: msg.physical_offset,
+                size: wire_size,
+                tags_code,
+            };
+            cq_raw_entries.push(entry.to_bytes());
+            cq_entries.push(entry);
+        }
+        let _ = cq.log.append_batch(&cq_raw_entries)?;
+        cq.last_update_ms.store(latest_store_ts, Ordering::Release);
+
+        let staging_topic = is_internal_staging_topic(topic);
+        if !staging_topic {
+            for msg in &msgs {
+                self.index_message_keys(
+                    topic,
+                    &msg.properties,
+                    msg.physical_offset,
+                    msg.store_timestamp,
+                )?;
+            }
+        }
+        drop(_guard);
+
+        if !staging_topic && self.enable_lmq() {
+            for (msg, cq_entry) in msgs.iter().zip(cq_entries) {
+                if let Some(raw_targets) = msg.properties.get(PROPERTY_INNER_MULTI_DISPATCH) {
+                    self.dispatch_lmq_entries(
+                        topic,
+                        raw_targets,
+                        cq_entry,
+                        msg.store_timestamp.max(0) as u64,
+                    )
+                    .await?;
+                }
+            }
+        }
+        self.msg_put_total
+            .fetch_add(msgs.len() as u64, Ordering::Relaxed);
+        cq.notify.notify_waiters();
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -1285,6 +1382,63 @@ impl RocketMqBroker {
             self.pop_fifo_locks.remove(&k);
         }
 
+        // Persist a topic tombstone at current CommitLog committed_offset so future
+        // crash/ConsumeQueue recovery skips all pre-deletion records if the topic is recreated.
+        let tombstone_offset = self.commit_log.committed_offset();
+        self.topic_tombstones
+            .insert(topic.to_string(), tombstone_offset);
+        meta_deletes.push(KvBatchOp::Put {
+            namespace: KvNamespace::RocketMqMeta,
+            key: format!("{KV_PREFIX_TOPIC_TOMBSTONE}{topic}").into_bytes(),
+            value: tombstone_offset.to_be_bytes().to_vec(),
+        });
+
+        // Purge pending scheduled/delayed tasks targeting the deleted topic.
+        let mut deleted_delay_keys: HashSet<String> = HashSet::new();
+        for (k, v) in self
+            .meta_kv
+            .scan_prefix(KvNamespace::RocketMqMeta, KV_PREFIX_DELAY.as_bytes())?
+        {
+            if let Ok(task) = serde_json::from_slice::<DelayedTask>(&v)
+                && task.real_topic == topic
+                && let Ok(ks) = String::from_utf8(k)
+            {
+                deleted_delay_keys.insert(ks.clone());
+                meta_deletes.push(KvBatchOp::Delete {
+                    namespace: KvNamespace::RocketMqMeta,
+                    key: ks.into_bytes(),
+                });
+            }
+        }
+        if !deleted_delay_keys.is_empty() {
+            let mut heap = self.delay_heap.lock();
+            let kept: Vec<_> = heap
+                .drain()
+                .filter(|Reverse((_, _, ks))| !deleted_delay_keys.contains(ks))
+                .collect();
+            for item in kept {
+                heap.push(item);
+            }
+        }
+
+        // Purge pending 2PC half transactions targeting the deleted topic under `tx_kv_lock`.
+        {
+            let _tx_guard = self.tx_kv_lock.lock();
+            let half_offsets: Vec<i64> = self
+                .half_txs
+                .iter()
+                .filter(|e| e.value().real_topic == topic)
+                .map(|e| *e.key())
+                .collect();
+            for off in half_offsets {
+                let _ = self.remove_half_tx(off);
+                meta_deletes.push(KvBatchOp::Delete {
+                    namespace: KvNamespace::RocketMqMeta,
+                    key: format!("{KV_PREFIX_TX_HALF}{off:020}").into_bytes(),
+                });
+            }
+        }
+
         if !offset_deletes.is_empty() {
             self.meta_kv.write_batch(&offset_deletes)?;
         }
@@ -1365,10 +1519,10 @@ impl RocketMqBroker {
         // Automatically ensure the group's `%RETRY%` topic exists so consumers can rebalance immediately.
         let retry_topic = retry_topic(&group_name);
         if !self.topics.contains_key(&retry_topic) {
-            let _ = self.upsert_topic_inner(
+            self.upsert_topic_inner(
                 TopicConfig::new(retry_topic, retry_queues, retry_queues),
                 emit_hook,
-            );
+            )?;
         }
         Ok(())
     }
@@ -1722,17 +1876,15 @@ impl RocketMqBroker {
             msgs.push(msg);
         }
 
-        // Synchronous Multi-Raft replication hook (before local durable append).
+        // Synchronous Multi-Raft replication hook (single atomic batch command before local durable append).
         let sync_hook = self.sync_data_commit_hook.read().clone();
         if let Some(hook) = sync_hook {
-            for encoded in &encoded_payloads {
-                let cmd = RocketReplicatedCommand::ReplicateMessage {
-                    topic: req.topic.clone(),
-                    queue_id: target_qid,
-                    wire_bytes: encoded.to_vec(),
-                };
-                hook(cmd).await?;
-            }
+            let cmd = RocketReplicatedCommand::ReplicateBatch {
+                topic: req.topic.clone(),
+                queue_id: target_qid,
+                wire_messages: encoded_payloads.iter().map(|b| b.to_vec()).collect(),
+            };
+            hook(cmd).await?;
         }
 
         let wire_sizes: Vec<i32> = encoded_payloads.iter().map(|b| b.len() as i32).collect();
@@ -4213,6 +4365,19 @@ impl RocketMqBroker {
             }
         }
 
+        for (k, v) in self.meta_kv.scan_prefix(
+            KvNamespace::RocketMqMeta,
+            KV_PREFIX_TOPIC_TOMBSTONE.as_bytes(),
+        )? {
+            if v.len() == 8
+                && let Ok(ks) = std::str::from_utf8(&k)
+                && let Some(topic) = ks.strip_prefix(KV_PREFIX_TOPIC_TOMBSTONE)
+            {
+                let cut = u64::from_be_bytes(v.try_into().unwrap());
+                self.topic_tombstones.insert(topic.to_string(), cut);
+            }
+        }
+
         for (_, v) in self
             .meta_kv
             .scan_prefix(KvNamespace::RocketMqMeta, KV_PREFIX_SUB_GROUP.as_bytes())?
@@ -4436,8 +4601,15 @@ impl RocketMqBroker {
                 let phys_off = rec.offset as i64;
                 msg.physical_offset = phys_off;
 
-                // Never resurrect ConsumeQueue / HashIndex / LMQ entries for deleted topics.
+                // Never resurrect ConsumeQueue / HashIndex / LMQ entries for deleted or recreated topics.
                 if !self.topics.contains_key(&msg.topic) && !is_system_topic(&msg.topic) {
+                    continue;
+                }
+                if self
+                    .topic_tombstones
+                    .get(&msg.topic)
+                    .is_some_and(|cut| rec.offset < *cut)
+                {
                     continue;
                 }
 
@@ -4451,7 +4623,7 @@ impl RocketMqBroker {
                     .get_or_open_consume_queue(&msg.topic, msg.queue_id)
                     .map_err(|e| RustMqError::Io(std::io::Error::other(e.to_string())))?;
 
-                if !consume_queue_contains_offset(&cq.log, phys_off) {
+                if consume_queue_accepts_append(&cq.log, phys_off) {
                     cq.log.append(&entry.to_bytes())?;
                     cq.last_update_ms
                         .store(msg.store_timestamp as u64, Ordering::Release);
@@ -4470,11 +4642,15 @@ impl RocketMqBroker {
                             || lmq_name == msg.topic
                             || !seen.insert(lmq_name)
                             || validate_topic_name(lmq_name).is_err()
+                            || self
+                                .topic_tombstones
+                                .get(lmq_name)
+                                .is_some_and(|cut| rec.offset < *cut)
                         {
                             continue;
                         }
                         if let Ok(lmq_cq) = self.get_or_open_consume_queue(lmq_name, 0)
-                            && !consume_queue_contains_offset(&lmq_cq.log, phys_off)
+                            && consume_queue_accepts_append(&lmq_cq.log, phys_off)
                         {
                             lmq_cq.log.append(&entry.to_bytes())?;
                             lmq_cq
@@ -5265,7 +5441,14 @@ impl CompiledFilter {
 }
 
 fn validate_topic_name(topic: &str) -> BrokerResult<()> {
-    if topic.is_empty() || topic.len() > 127 {
+    let max_len = if topic.starts_with(RETRY_GROUP_TOPIC_PREFIX) {
+        RETRY_GROUP_TOPIC_PREFIX.len() + 127
+    } else if topic.starts_with(DLQ_GROUP_TOPIC_PREFIX) {
+        DLQ_GROUP_TOPIC_PREFIX.len() + 127
+    } else {
+        127
+    };
+    if topic.is_empty() || topic.len() > max_len {
         return Err(BrokerError::InvalidArgument(format!(
             "invalid topic name length: '{}'",
             topic
@@ -5338,52 +5521,22 @@ fn broker_err_to_common(err: BrokerError) -> RustMqError {
     }
 }
 
-fn consume_queue_contains_offset(
+/// Returns true iff appending `commit_log_offset` preserves strict monotonic ordering
+/// in `cq` (i.e. `cq` is empty or `commit_log_offset > last_entry.commit_log_offset`).
+fn consume_queue_accepts_append(
     cq: &FixedIndexLog<CONSUME_QUEUE_ENTRY_SIZE>,
     commit_log_offset: i64,
 ) -> bool {
     let min_idx = cq.min_index();
     let max_idx = cq.next_index();
     if min_idx >= max_idx {
-        return false;
-    }
-    let last_idx = max_idx - 1;
-    let Ok(last_raw) = cq.read(last_idx) else {
-        return false;
-    };
-    let last_entry = ConsumeQueueEntry::from_bytes(&last_raw);
-    if commit_log_offset > last_entry.commit_log_offset {
-        return false;
-    }
-    if commit_log_offset == last_entry.commit_log_offset {
         return true;
     }
-    // O(log N) binary search over monotonically ordered CommitLog offsets in this ConsumeQueue.
-    let mut lo = min_idx;
-    let mut hi = last_idx;
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        let Ok(raw) = cq.read(mid) else {
-            break;
-        };
-        let off = ConsumeQueueEntry::from_bytes(&raw).commit_log_offset;
-        match off.cmp(&commit_log_offset) {
-            std::cmp::Ordering::Equal => return true,
-            std::cmp::Ordering::Less => {
-                if mid == hi {
-                    break;
-                }
-                lo = mid + 1;
-            }
-            std::cmp::Ordering::Greater => {
-                if mid == lo {
-                    break;
-                }
-                hi = mid - 1;
-            }
-        }
+    let last_idx = max_idx - 1;
+    match cq.read(last_idx) {
+        Ok(last_raw) => commit_log_offset > ConsumeQueueEntry::from_bytes(&last_raw).commit_log_offset,
+        Err(_) => true,
     }
-    false
 }
 
 #[cfg(test)]
@@ -5565,10 +5718,10 @@ mod tests {
         assert!(parse_offset_key("offset/g1/t1/notint", "offset/").is_none());
         assert!(parse_offset_key("offset/noslash", "offset/").is_none());
 
-        // consume_queue_contains_offset binary search across all boundary cases.
+        // consume_queue_accepts_append enforces strict CommitLog offset monotonicity.
         let dir = tempfile::tempdir().unwrap();
         let cq = FixedIndexLog::<CONSUME_QUEUE_ENTRY_SIZE>::open(dir.path(), 64).unwrap();
-        assert!(!consume_queue_contains_offset(&cq, 100));
+        assert!(consume_queue_accepts_append(&cq, 100));
 
         for off in [100i64, 200, 300, 400, 500] {
             let entry = ConsumeQueueEntry {
@@ -5578,12 +5731,9 @@ mod tests {
             };
             cq.append(&entry.to_bytes()).unwrap();
         }
-        assert!(!consume_queue_contains_offset(&cq, 600)); // > last
-        assert!(consume_queue_contains_offset(&cq, 500)); // == last
-        assert!(consume_queue_contains_offset(&cq, 100)); // == first
-        assert!(consume_queue_contains_offset(&cq, 300)); // == mid
-        assert!(!consume_queue_contains_offset(&cq, 50)); // < first (mid == lo)
-        assert!(!consume_queue_contains_offset(&cq, 250)); // gap between 200 and 300
-        assert!(!consume_queue_contains_offset(&cq, 450)); // gap between 400 and 500 (mid == hi)
+        assert!(consume_queue_accepts_append(&cq, 600)); // > last
+        assert!(!consume_queue_accepts_append(&cq, 500)); // == last
+        assert!(!consume_queue_accepts_append(&cq, 100)); // < last
+        assert!(!consume_queue_accepts_append(&cq, 50)); // < first
     }
 }

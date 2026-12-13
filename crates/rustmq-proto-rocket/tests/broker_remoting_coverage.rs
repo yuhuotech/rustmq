@@ -1768,3 +1768,56 @@ async fn remoting_acl_blocks_view_half_tx_forged_retry_prop_and_unscoped_consume
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn update_topic_preserves_existing_attributes() {
+    let dir = tempdir().unwrap();
+    let mut cfg = RustMqConfig::default();
+    cfg.node.data_dir = dir.path().to_path_buf();
+    cfg.rabbitmq.enabled = false;
+    cfg.rocketmq.acl_enabled = false;
+    cfg.validate().unwrap();
+
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    let mut topic_cfg = TopicConfig::new("attr-keep-t", 4, 4);
+    topic_cfg
+        .attributes
+        .insert("message.type".into(), "FIFO".into());
+    broker.upsert_topic(topic_cfg).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let br_task = tokio::spawn(start_broker_remoting(
+        listener,
+        Arc::clone(&broker),
+        shutdown_rx,
+    ));
+
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    let upd = RemotingCommand::new_request(
+        request_code::UPDATE_AND_CREATE_TOPIC,
+        1,
+        SerializeType::Json,
+    )
+    .with_ext("topic", "attr-keep-t")
+    .with_ext("readQueueNums", "8")
+    .with_ext("writeQueueNums", "8");
+    let resp = rpc(&mut conn, &upd).await;
+    assert_eq!(resp.code, response_code::SUCCESS);
+
+    let updated = broker.get_topic("attr-keep-t").unwrap();
+    assert_eq!(updated.read_queue_nums, 8);
+    assert_eq!(
+        updated.attributes.get("message.type").map(String::as_str),
+        Some("FIFO"),
+        "UPDATE_AND_CREATE_TOPIC must preserve existing topic attributes"
+    );
+
+    let _ = shutdown_tx.send(true);
+    br_task.await.unwrap().unwrap();
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
