@@ -3602,3 +3602,69 @@ async fn group_leader_steps_down_on_higher_term_snapshot_and_timeout_now_replies
         srv2.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn inbound_raft_tls_handshake_cancels_promptly_on_shutdown() {
+    let dir = TempDir::new().unwrap();
+    let cert = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_path = dir.path().join("raft.crt");
+    let key_path = dir.path().join("raft.key");
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+
+    let acceptor =
+        rustmq_common::tls::build_tls_acceptor(&rustmq_common::tls::TlsServerOptions {
+            cert_path: cert_path.clone(),
+            key_path,
+            client_ca_path: None,
+            alpn_protocols: Vec::new(),
+        })
+        .unwrap();
+    let connector =
+        rustmq_common::tls::build_tls_connector(&rustmq_common::tls::TlsClientOptions {
+            ca_cert_path: Some(cert_path),
+            client_cert_path: None,
+            client_key_path: None,
+            alpn_protocols: Vec::new(),
+        })
+        .unwrap();
+    let tls_cfg = rustmq_raft::RaftTlsConfig {
+        acceptor,
+        connector,
+        server_name: rustmq_common::tls::server_name_from_host("localhost").unwrap(),
+    };
+
+    let (transport, listener) = RaftTransport::bind_with_tls(
+        1,
+        "127.0.0.1:0".parse().unwrap(),
+        &[],
+        Some(tls_cfg),
+    )
+    .await
+    .unwrap();
+    let addr = transport.local_addr();
+    let disp = Arc::new(ScriptedDispatcher::new(
+        Vec::new(),
+        WireResponse::TimeoutNow(TimeoutNowResp {
+            term: 1,
+            accepted: false,
+        }),
+    ));
+    transport.start_server(listener, disp);
+
+    // Connect raw TCP clients that NEVER send a TLS ClientHello (stalling handshake).
+    let mut stalled = Vec::new();
+    for _ in 0..4 {
+        stalled.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let start = std::time::Instant::now();
+    transport.shutdown().await;
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "RaftTransport shutdown with stalled TLS handshakes took {elapsed:?} (must cancel promptly)"
+    );
+    drop(stalled);
+}

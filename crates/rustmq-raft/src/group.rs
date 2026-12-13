@@ -1191,8 +1191,12 @@ impl GroupDriver {
             return;
         };
 
-        // Raft Section 4.1 single-server safety: allow at most one uncommitted config change in flight.
-        if self.storage.has_uncommitted_config_change(self.commit_index) {
+        // Raft Section 4.1 single-server safety: allow at most one uncommitted or unapplied
+        // config change in flight so `current_peers()` reflects every prior committed change.
+        if self
+            .storage
+            .has_uncommitted_config_change(self.last_applied.min(self.commit_index))
+        {
             let _ = reply.send(Err(ProposeError::ConfigChangeInProgress));
             return;
         }

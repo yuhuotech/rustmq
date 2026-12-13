@@ -504,19 +504,31 @@ impl ClusterNode {
                 });
 
                 let raft_root = cfg.raft_dir();
-                let mut groups = HashMap::with_capacity(usize::from(data_shard_count) + 1);
-                let mut shard_groups = HashMap::with_capacity(usize::from(data_shard_count));
+                let mut groups: HashMap<u32, Arc<RaftGroupHandle>> =
+                    HashMap::with_capacity(usize::from(data_shard_count) + 1);
+                let mut shard_groups: HashMap<u32, Arc<RaftGroupHandle>> =
+                    HashMap::with_capacity(usize::from(data_shard_count));
 
                 // Spawn data shard groups first so Metadata Group's MembershipApplier can update
-                // every shard group directly without any Arc cycles.
+                // every shard group directly without any Arc cycles. On any open failure, roll
+                // back already-started shard actors and transport cleanly before returning Err.
                 for shard_id in 1..=u32::from(data_shard_count) {
                     let wal_dir = raft_root.join(format!("group-{shard_id}"));
-                    let storage = RaftGroupStorage::open(
+                    let storage = match RaftGroupStorage::open(
                         shard_id,
                         &wal_dir,
                         &cfg.storage,
                         Arc::clone(&meta_kv),
-                    )?;
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            for (_, g) in groups.drain() {
+                                let _ = g.shutdown().await;
+                            }
+                            transport.shutdown().await;
+                            return Err(e);
+                        }
+                    };
                     let handle = RaftGroupHandle::spawn(
                         shard_id,
                         node_id,
@@ -539,12 +551,21 @@ impl ClusterNode {
                 });
 
                 let meta_wal_dir = raft_root.join(format!("group-{METADATA_GROUP_ID}"));
-                let meta_storage = RaftGroupStorage::open(
+                let meta_storage = match RaftGroupStorage::open(
                     METADATA_GROUP_ID,
                     &meta_wal_dir,
                     &cfg.storage,
                     Arc::clone(&meta_kv),
-                )?;
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        for (_, g) in groups.drain() {
+                            let _ = g.shutdown().await;
+                        }
+                        transport.shutdown().await;
+                        return Err(e);
+                    }
+                };
                 let meta_handle = RaftGroupHandle::spawn_with_membership(
                     METADATA_GROUP_ID,
                     node_id,
@@ -1495,6 +1516,47 @@ mod tests {
             .propose_group_or_forward(99, b"x".to_vec())
             .await
             .is_err());
+        cluster.transfer_leadership_and_shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cluster_node_start_rolls_back_started_shards_on_meta_group_open_failure() {
+        let dir = TempDir::new().unwrap();
+        let lis = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = lis.local_addr().unwrap();
+        drop(lis);
+
+        let mut cfg = RustMqConfig::default();
+        cfg.node.node_id = 1;
+        cfg.node.data_dir = dir.path().to_path_buf();
+        cfg.cluster.mode = ClusterMode::Cluster;
+        cfg.cluster.raft_listen_addr = addr;
+        cfg.cluster.peers = vec![PeerConfig { id: 1, addr }];
+        cfg.cluster.data_shard_count = 2;
+
+        // Place a regular file at raft/group-0 so shard 1 & 2 spawn cleanly but group-0 open fails!
+        std::fs::create_dir_all(cfg.raft_dir()).unwrap();
+        let blocker = cfg.raft_dir().join("group-0");
+        std::fs::write(&blocker, b"not-a-directory").unwrap();
+
+        let kv = Arc::new(RedbKvStore::open(cfg.meta_dir().join("meta.redb")).unwrap());
+        let start_res = ClusterNode::start(&cfg, Arc::clone(&kv)).await;
+        assert!(
+            start_res.is_err(),
+            "start must fail when metadata group-0 path is a regular file"
+        );
+
+        // Remove the blocker and start again on the exact same directory & raft port.
+        // If shards 1..2 leaked running actor tasks, they would race on shard WAL or port!
+        std::fs::remove_file(&blocker).unwrap();
+        let cluster = ClusterNode::start(&cfg, kv)
+            .await
+            .expect("retry after rolled-back partial start must succeed cleanly");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !cluster.is_metadata_leader() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         cluster.transfer_leadership_and_shutdown().await.unwrap();
     }
 }

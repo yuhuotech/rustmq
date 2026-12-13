@@ -447,11 +447,12 @@ impl RaftTransport {
 
         let handle = tokio::spawn(async move {
             let conn_limiter = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
-            let mut conn_handles: Vec<JoinHandle<()>> = Vec::new();
+            let mut conn_handles: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
             loop {
                 if *shutdown_rx.borrow() {
                     break;
                 }
+                while conn_handles.try_join_next().is_some() {}
                 let accepted = tokio::select! {
                     biased;
                     _ = shutdown_rx.changed() => break,
@@ -471,11 +472,9 @@ impl RaftTransport {
                         };
                         let _ = stream.set_nodelay(true);
                         let disp = Arc::clone(&dispatcher);
-                        let conn_shutdown = shutdown_tx_for_conns.subscribe();
+                        let mut conn_shutdown = shutdown_tx_for_conns.subscribe();
                         let acceptor_opt = tls_acceptor.clone();
-                        // Prune finished connection handles periodically.
-                        conn_handles.retain(|h| !h.is_finished());
-                        conn_handles.push(tokio::spawn(async move {
+                        conn_handles.spawn(async move {
                             let _permit = conn_permit;
                             match acceptor_opt {
                                 None => {
@@ -490,12 +489,15 @@ impl RaftTransport {
                                     .await;
                                 }
                                 Some(acceptor) => {
-                                    match tokio::time::timeout(
-                                        TLS_HANDSHAKE_TIMEOUT,
-                                        acceptor.accept(stream),
-                                    )
-                                    .await
-                                    {
+                                    let handshake = tokio::select! {
+                                        biased;
+                                        _ = conn_shutdown.changed() => return,
+                                        res = tokio::time::timeout(
+                                            TLS_HANDSHAKE_TIMEOUT,
+                                            acceptor.accept(stream),
+                                        ) => res,
+                                    };
+                                    match handshake {
                                         Ok(Ok(tls_stream)) => {
                                             let (reader, writer) = tokio::io::split(tls_stream);
                                             serve_connection(
@@ -525,7 +527,7 @@ impl RaftTransport {
                                     }
                                 }
                             }
-                        }));
+                        });
                     }
                     Err(e) => {
                         if *shutdown_rx.borrow() {
@@ -536,10 +538,16 @@ impl RaftTransport {
                     }
                 }
             }
-            // Drop listener before waiting for active connection tasks to wind down.
+            // Drop listener before draining active connection tasks with a bounded aggregate
+            // deadline, aborting any stalled handlers so shutdown never leaks tasks or blocks.
             drop(listener);
-            for h in conn_handles {
-                let _ = tokio::time::timeout(Duration::from_millis(500), h).await;
+            let drain = async { while conn_handles.join_next().await.is_some() {} };
+            if tokio::time::timeout(Duration::from_millis(500), drain)
+                .await
+                .is_err()
+            {
+                conn_handles.abort_all();
+                while conn_handles.join_next().await.is_some() {}
             }
         });
 
