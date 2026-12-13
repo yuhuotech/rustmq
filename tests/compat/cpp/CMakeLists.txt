@@ -6,7 +6,13 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(RABBITMQ REQUIRED IMPORTED_TARGET librabbitmq)
-pkg_check_modules(PROTON REQUIRED IMPORTED_TARGET libqpid-proton-proactor libqpid-proton-core)
+pkg_check_modules(PROTON IMPORTED_TARGET libqpid-proton-proactor libqpid-proton-core)
+if(PROTON_FOUND)
+    set(PROTON_LINK_TARGETS PkgConfig::PROTON)
+else()
+    find_package(Proton REQUIRED COMPONENTS Core Proactor)
+    set(PROTON_LINK_TARGETS Proton::proactor Proton::core)
+endif()
 pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
 
 find_path(PAHO_MQTT_INCLUDE_DIR MQTTClient.h
@@ -30,7 +36,7 @@ target_compile_options(rustmq_compat_cpp PRIVATE -Wall -Wextra)
 target_include_directories(rustmq_compat_cpp PRIVATE ${PAHO_MQTT_INCLUDE_DIR})
 target_link_libraries(rustmq_compat_cpp PRIVATE
     PkgConfig::RABBITMQ
-    PkgConfig::PROTON
+    ${PROTON_LINK_TARGETS}
     PkgConfig::CURL
     ${PAHO_MQTT_LIB}
 )

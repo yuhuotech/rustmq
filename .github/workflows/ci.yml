@@ -100,13 +100,13 @@ jobs:
 
       - name: Install C/C++ Official MQ Client Libraries
         if: matrix.lang == 'cpp'
-        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config librabbitmq-dev libpaho-mqtt-dev libqpid-proton11-dev libqpid-proton-proactor1 libcurl4-openssl-dev
+        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config librabbitmq-dev libpaho-mqtt-dev libqpid-proton11-dev libcurl4-openssl-dev
 
       - uses: shivammathur/setup-php@v2
         if: matrix.lang == 'php'
         with:
-          php-version: '8.3'
-          extensions: sockets, bcmath, curl, mbstring, openssl
+          php-version: '8.4'
+          extensions: sockets, bcmath, curl, dom, mbstring, openssl, xml, xmlwriter
           tools: composer
 
       - name: Run Official ${{ matrix.lang }} SDK Compatibility Suite
