@@ -31,6 +31,7 @@ pub mod descriptor {
     // Termini
     pub const SOURCE: u64 = 0x28;
     pub const TARGET: u64 = 0x29;
+    pub const COORDINATOR: u64 = 0x30;
 
     // SASL performatives
     pub const SASL_MECHANISMS: u64 = 0x40;
@@ -67,7 +68,9 @@ pub mod error_condition {
     pub const ILLEGAL_STATE: &str = "amqp:illegal-state";
     pub const FRAME_SIZE_TOO_SMALL: &str = "amqp:frame-size-too-small";
     pub const CONNECTION_FORCED: &str = "amqp:connection:forced";
+    pub const FRAMING_ERROR: &str = "amqp:connection:framing-error";
     pub const HANDLE_IN_USE: &str = "amqp:session:handle-in-use";
+    pub const ERRANT_LINK: &str = "amqp:session:errant-link";
 }
 
 fn trim_trailing_nulls(fields: &mut Vec<Value>) {
@@ -514,6 +517,13 @@ impl Target {
                 .unwrap_or_default(),
         })
     }
+
+    /// Returns `true` if `val` carries an AMQP 1.0 transaction `Coordinator` (`0x30`) descriptor.
+    pub fn is_coordinator_value(val: &Value) -> bool {
+        expect_described(val).is_ok_and(|(desc, _)| {
+            match_descriptor(desc, descriptor::COORDINATOR, "amqp:coordinator:list")
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -654,6 +664,8 @@ pub struct Attach {
     pub rcv_settle_mode: Option<u8>,
     pub source: Option<Source>,
     pub target: Option<Target>,
+    /// True when the peer's `Attach.target` carried an AMQP 1.0 `Coordinator` (`0x30`) descriptor.
+    pub target_is_coordinator: bool,
     pub incomplete_unsettled: bool,
     pub initial_delivery_count: Option<u32>,
     pub max_message_size: Option<u64>,
@@ -957,7 +969,11 @@ impl Performative {
                 .and_then(Value::as_bool)
                 .ok_or_else(|| RustMqError::Protocol("AMQP 1.0 Attach missing role".into()))?;
             let source = field_at(fields, 5).map(Source::from_value).transpose()?;
-            let target = field_at(fields, 6).map(Target::from_value).transpose()?;
+            let (target, target_is_coordinator) = match field_at(fields, 6) {
+                Some(v) if Target::is_coordinator_value(v) => (None, true),
+                Some(v) => (Some(Target::from_value(v)?), false),
+                None => (None, false),
+            };
             Ok(Self::Attach(Attach {
                 name,
                 handle,
@@ -966,6 +982,7 @@ impl Performative {
                 rcv_settle_mode: field_at(fields, 4).and_then(Value::as_u8),
                 source,
                 target,
+                target_is_coordinator,
                 incomplete_unsettled: field_at(fields, 8)
                     .and_then(Value::as_bool)
                     .unwrap_or(false),

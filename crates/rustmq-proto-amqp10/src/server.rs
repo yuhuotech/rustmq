@@ -1,13 +1,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use rustmq_common::{Result, RustMqError};
 use rustmq_core_rmq::{
     ChannelEvent, ConnectionRegistration, ConsumeOptions, DeliveredMessage, FieldTable, FieldValue,
-    PublishRequest, QueueDeclareOptions, RabbitMqBroker, UserMeta,
+    PermissionKind, PublishRequest, QueueDeclareOptions, RabbitMqBroker, UserMeta,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::net::TcpListener;
@@ -26,14 +28,82 @@ use crate::types::{
 };
 
 const DEFAULT_CHANNEL_MAX: u16 = 2047;
+const DEFAULT_HANDLE_MAX: u32 = 4095;
 const DEFAULT_SESSION_WINDOW: u32 = 65_535;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PRE_OPEN_EMPTY_FRAMES: usize = 16;
 const DEFAULT_INCOMING_LINK_CREDIT: u32 = 1000;
 const INCOMING_CREDIT_REPLENISH_THRESHOLD: u32 = 500;
 const INITIAL_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PENDING_TRANSFER_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EVENTS_PER_TICK: usize = 64;
+
+/// Thin `AsyncWrite` wrapper that counts written bytes so the event loop only resets
+/// `last_outbound` and flushes when a performative or event actually emitted wire bytes.
+struct TrackedWriter<W> {
+    inner: W,
+    bytes_written: u64,
+}
+
+impl<W> TrackedWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            bytes_written: 0,
+        }
+    }
+
+    fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for TrackedWriter<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &res {
+            self.bytes_written = self.bytes_written.saturating_add(*n as u64);
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn write_all_timed<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) -> Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(bytes))
+        .await
+        .map_err(|_| {
+            RustMqError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "AMQP 1.0 socket write timed out",
+            ))
+        })??;
+    Ok(())
+}
+
+async fn flush_timed<W: AsyncWrite + Unpin>(writer: &mut W) -> Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, writer.flush())
+        .await
+        .map_err(|_| {
+            RustMqError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "AMQP 1.0 socket flush timed out",
+            ))
+        })??;
+    Ok(())
+}
 
 struct ConnCleanupGuard {
     broker: Arc<RabbitMqBroker>,
@@ -476,7 +546,7 @@ where
     let handshake_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
 
     let (mut reader, raw_writer) = tokio::io::split(stream);
-    let mut writer = BufWriter::new(raw_writer);
+    let mut writer = TrackedWriter::new(BufWriter::new(raw_writer));
 
     let local_max_frame_size = broker.config().frame_max.max(MIN_MAX_FRAME_SIZE);
     let sasl_max_frame_size = local_max_frame_size.max(65_536);
@@ -800,7 +870,7 @@ where
     let mut force_close_rx = broker.subscribe_connection_close(conn_id);
 
     send_performative(&mut writer, 0, &Performative::Open(server_open)).await?;
-    writer.flush().await?;
+    flush_timed(&mut writer).await?;
 
     debug!(
         conn_id,
@@ -861,7 +931,7 @@ where
     loop {
         // Process all already-buffered complete frames before waiting.
         let mut closed_cleanly = false;
-        let mut wrote_any = false;
+        let bytes_before_inbound = writer.bytes_written();
         while let Some(frame) = try_decode_frame(&mut read_buf, local_max_frame_size)? {
             last_inbound = Instant::now();
             if frame.is_empty_heartbeat() {
@@ -901,14 +971,13 @@ where
                 &mut event_rx,
             )
             .await?;
-            wrote_any = true;
             if should_close {
                 closed_cleanly = true;
                 break;
             }
         }
-        if wrote_any {
-            writer.flush().await?;
+        if writer.bytes_written() > bytes_before_inbound {
+            flush_timed(&mut writer).await?;
             last_outbound = Instant::now();
         }
         if closed_cleanly {
@@ -925,6 +994,7 @@ where
             }
             maybe_ev = event_rx.recv() => {
                 if let Some((broker_ch_id, broker_ch_gen, ev)) = maybe_ev {
+                    let bytes_before_ev = writer.bytes_written();
                     handle_broker_event(&mut conn, broker_ch_id, broker_ch_gen, ev, &mut writer).await?;
                     for _ in 0..MAX_EVENTS_PER_TICK {
                         match event_rx.try_recv() {
@@ -934,8 +1004,10 @@ where
                             Err(_) => break,
                         }
                     }
-                    writer.flush().await?;
-                    last_outbound = Instant::now();
+                    if writer.bytes_written() > bytes_before_ev {
+                        flush_timed(&mut writer).await?;
+                        last_outbound = Instant::now();
+                    }
                 }
             }
             _ = tick_interval.tick() => {
@@ -956,8 +1028,8 @@ where
                     && last_outbound.elapsed() >= interval
                 {
                     let hb = Amqp10Frame::heartbeat().to_bytes()?;
-                    writer.write_all(&hb).await?;
-                    writer.flush().await?;
+                    write_all_timed(&mut writer, &hb).await?;
+                    flush_timed(&mut writer).await?;
                     last_outbound = Instant::now();
                 }
             }
@@ -974,15 +1046,17 @@ where
                     break;
                 }
             }
-            _ = wait_force_close(&mut force_close_rx) => {
-                send_close_error(
-                    &mut writer,
-                    Amqp10Error::new(
-                        error_condition::CONNECTION_FORCED,
-                        "connection closed via management API",
-                    ),
-                )
-                .await?;
+            forced = wait_force_close(&mut force_close_rx) => {
+                if forced {
+                    send_close_error(
+                        &mut writer,
+                        Amqp10Error::new(
+                            error_condition::CONNECTION_FORCED,
+                            "connection closed via management API",
+                        ),
+                    )
+                    .await?;
+                }
                 break;
             }
         }
@@ -991,15 +1065,18 @@ where
     Ok(())
 }
 
-async fn wait_force_close(rx: &mut Option<watch::Receiver<bool>>) {
+async fn wait_force_close(rx: &mut Option<watch::Receiver<bool>>) -> bool {
     match rx {
         Some(r) => {
             if *r.borrow() {
-                return;
+                return true;
             }
-            let _ = r.changed().await;
+            match r.changed().await {
+                Ok(()) => *r.borrow(),
+                Err(_) => false,
+            }
         }
-        None => std::future::pending::<()>().await,
+        None => std::future::pending::<bool>().await,
     }
 }
 
@@ -1082,8 +1159,7 @@ async fn send_performative<W: AsyncWrite + Unpin>(
         body: perf.encode()?,
     };
     let raw = frame.to_bytes()?;
-    writer.write_all(&raw).await?;
-    Ok(())
+    write_all_timed(writer, &raw).await
 }
 
 async fn send_close_error<W: AsyncWrite + Unpin>(
@@ -1096,7 +1172,7 @@ async fn send_close_error<W: AsyncWrite + Unpin>(
         &Performative::Close(Close { error: Some(error) }),
     )
     .await?;
-    writer.flush().await?;
+    flush_timed(writer).await?;
     Ok(())
 }
 
@@ -1119,6 +1195,19 @@ async fn handle_performative<W: AsyncWrite + Unpin>(
             return Ok(true);
         }
         Performative::Begin(begin) => {
+            if remote_channel > DEFAULT_CHANNEL_MAX {
+                send_close_error(
+                    writer,
+                    Amqp10Error::new(
+                        error_condition::FRAMING_ERROR,
+                        format!(
+                            "channel {remote_channel} exceeds server channel-max {DEFAULT_CHANNEL_MAX}"
+                        ),
+                    ),
+                )
+                .await?;
+                return Ok(true);
+            }
             if conn.sessions.contains_key(&remote_channel) {
                 send_close_error(
                     writer,
@@ -1155,7 +1244,7 @@ async fn handle_performative<W: AsyncWrite + Unpin>(
                 next_outgoing_id: session.next_outgoing_id,
                 incoming_window: session.incoming_window,
                 outgoing_window: session.outgoing_window,
-                handle_max: Some(u32::MAX),
+                handle_max: Some(DEFAULT_HANDLE_MAX),
             };
             conn.sessions.insert(remote_channel, session);
             send_performative(writer, local_ch, &Performative::Begin(reply)).await?;
@@ -1205,6 +1294,25 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
                 "AMQP 1.0 Attach on unknown session channel {remote_channel}"
             )));
         };
+        if attach.handle > DEFAULT_HANDLE_MAX {
+            let lch = session.local_channel;
+            conn.close_session_resources(remote_channel);
+            send_performative(
+                writer,
+                lch,
+                &Performative::End(End {
+                    error: Some(Amqp10Error::new(
+                        error_condition::ERRANT_LINK,
+                        format!(
+                            "remote link handle {} exceeds handle-max {DEFAULT_HANDLE_MAX}",
+                            attach.handle
+                        ),
+                    )),
+                }),
+            )
+            .await?;
+            return Ok(());
+        }
         if session.links_by_remote_handle.contains_key(&attach.handle) {
             let lch = session.local_channel;
             conn.close_session_resources(remote_channel);
@@ -1229,7 +1337,13 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
         // Client is Sender -> publishing into RabbitMqBroker. Server role is Receiver (true).
         let mut reply_target = attach.target.clone().unwrap_or_default();
         let mut created_dynamic_queue: Option<String> = None;
-        let resolved: std::result::Result<TargetDest, Amqp10Error> = if reply_target.dynamic {
+        let resolved: std::result::Result<TargetDest, Amqp10Error> = if attach.target_is_coordinator
+        {
+            Err(Amqp10Error::new(
+                error_condition::NOT_IMPLEMENTED,
+                "AMQP 1.0 transactional Coordinator links are not supported",
+            ))
+        } else if reply_target.dynamic {
             conn.declare_dynamic_queue().map(|q| {
                 created_dynamic_queue = Some(q.clone());
                 reply_target.address = Some(format!("/queues/{q}"));
@@ -1239,23 +1353,47 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
             match parse_amqp10_address(addr) {
                 Ok(Amqp10Address::Queue(q)) => conn
                     .ensure_queue(&q, reply_target.durable > 0)
+                    .and_then(|()| {
+                        conn.broker
+                            .check_connection_permission(
+                                Some(conn.conn_id),
+                                Some(&conn.user),
+                                &conn.vhost,
+                                &q,
+                                PermissionKind::Write,
+                                (60, 40),
+                            )
+                            .map_err(|e| Amqp10Error::from_rmq_error(&e))
+                    })
                     .map(|()| TargetDest::Queue(q)),
                 Ok(Amqp10Address::Exchange {
                     exchange,
                     routing_key,
-                }) => {
-                    if conn.broker.get_exchange(&conn.vhost, &exchange).is_none() {
-                        Err(Amqp10Error::new(
-                            error_condition::NOT_FOUND,
-                            format!("exchange '{exchange}' not found in vhost '{}'", conn.vhost),
-                        ))
-                    } else {
-                        Ok(TargetDest::Exchange {
+                }) => match conn.broker.get_exchange(&conn.vhost, &exchange) {
+                    None => Err(Amqp10Error::new(
+                        error_condition::NOT_FOUND,
+                        format!("exchange '{exchange}' not found in vhost '{}'", conn.vhost),
+                    )),
+                    Some(ex_meta) if ex_meta.internal => Err(Amqp10Error::new(
+                        error_condition::NOT_ALLOWED,
+                        format!("cannot publish to internal exchange '{exchange}'"),
+                    )),
+                    Some(_) => conn
+                        .broker
+                        .check_connection_permission(
+                            Some(conn.conn_id),
+                            Some(&conn.user),
+                            &conn.vhost,
+                            &exchange,
+                            PermissionKind::Write,
+                            (60, 40),
+                        )
+                        .map(|()| TargetDest::Exchange {
                             exchange,
                             routing_key,
                         })
-                    }
-                }
+                        .map_err(|e| Amqp10Error::from_rmq_error(&e)),
+                },
                 Err(e) => Err(Amqp10Error::new(
                     error_condition::INVALID_FIELD,
                     e.to_string(),
@@ -1276,6 +1414,7 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
                     rcv_settle_mode: Some(0),
                     source: attach.source,
                     target: Some(reply_target),
+                    target_is_coordinator: false,
                     incomplete_unsettled: false,
                     initial_delivery_count: None,
                     max_message_size: None,
@@ -1332,6 +1471,7 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
                     rcv_settle_mode: Some(0),
                     source: attach.source,
                     target: None,
+                    target_is_coordinator: false,
                     incomplete_unsettled: false,
                     initial_delivery_count: None,
                     max_message_size: None,
@@ -1354,7 +1494,16 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
         // Client is Receiver -> consuming from RabbitMqBroker. Server role is Sender (false).
         let mut reply_source = attach.source.clone().unwrap_or_default();
         let mut created_dynamic_queue: Option<String> = None;
-        let resolved_queue: std::result::Result<String, Amqp10Error> = if reply_source.dynamic {
+        let resolved_queue: std::result::Result<String, Amqp10Error> = if reply_source
+            .distribution_mode
+            .as_deref()
+            == Some("copy")
+        {
+            Err(Amqp10Error::new(
+                error_condition::NOT_IMPLEMENTED,
+                "AMQP 1.0 distribution-mode 'copy' (non-destructive browsing) is not supported",
+            ))
+        } else if reply_source.dynamic {
             conn.declare_dynamic_queue().map(|q| {
                 created_dynamic_queue = Some(q.clone());
                 reply_source.address = Some(format!("/queues/{q}"));
@@ -1463,6 +1612,7 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
                     rcv_settle_mode: attach.rcv_settle_mode.or(Some(0)),
                     source: Some(reply_source),
                     target: attach.target,
+                    target_is_coordinator: false,
                     incomplete_unsettled: false,
                     initial_delivery_count: Some(0),
                     max_message_size: None,
@@ -1515,6 +1665,7 @@ async fn handle_attach<W: AsyncWrite + Unpin>(
                     rcv_settle_mode: attach.rcv_settle_mode,
                     source: None,
                     target: attach.target,
+                    target_is_coordinator: false,
                     incomplete_unsettled: false,
                     initial_delivery_count: Some(0),
                     max_message_size: None,
@@ -1685,14 +1836,12 @@ async fn handle_flow<W: AsyncWrite + Unpin>(
             return Ok(());
         };
         session.remote_outgoing_window = flow.outgoing_window;
-        session.remote_incoming_window = match flow.next_incoming_id {
-            Some(next_in) => {
-                // RFC 1982 wrap-safe delta so lag clamps to 0 while u32::MAX windows remain intact.
-                let delta = i64::from(next_in.wrapping_sub(session.next_outgoing_id) as i32);
-                (delta + i64::from(flow.incoming_window)).clamp(0, i64::from(u32::MAX)) as u32
-            }
-            None => flow.incoming_window,
-        };
+        // Per AMQP 1.0 §2.7.4, when Flow arrives before our Begin (next_incoming_id = None),
+        // the peer has processed 0 of our outgoing transfers (effective next_incoming_id = 0).
+        let next_in = flow.next_incoming_id.unwrap_or(0);
+        let delta = i64::from(next_in.wrapping_sub(session.next_outgoing_id) as i32);
+        session.remote_incoming_window =
+            (delta + i64::from(flow.incoming_window)).clamp(0, i64::from(u32::MAX)) as u32;
         flow.handle
             .and_then(|rh| session.links_by_remote_handle.get(&rh).copied())
     };
@@ -2004,8 +2153,38 @@ async fn handle_transfer<W: AsyncWrite + Unpin>(
                     .pending_transfer_bytes
                     .saturating_sub(removed.payload.len());
             }
-            let win_flow = session.maybe_build_session_window_flow();
-            if let Some((local_ch, flow)) = win_flow {
+            // Per AMQP 1.0 §2.7.5, an aborted delivery terminates the delivery and consumes 1 link credit.
+            let local_ch = session.local_channel;
+            let replenish = if let Some(LinkState::Incoming(in_link)) =
+                session.links.get_mut(&local_handle)
+            {
+                in_link.delivery_count = in_link.delivery_count.wrapping_add(1);
+                in_link.credit = in_link.credit.saturating_sub(1);
+                if in_link.credit <= INCOMING_CREDIT_REPLENISH_THRESHOLD {
+                    in_link.credit = DEFAULT_INCOMING_LINK_CREDIT;
+                    let lh = in_link.local_handle;
+                    let dc = in_link.delivery_count;
+                    let credit = in_link.credit;
+                    session.incoming_window_consumed = 0;
+                    Some(Flow {
+                        next_incoming_id: Some(session.next_incoming_id),
+                        incoming_window: session.incoming_window,
+                        next_outgoing_id: session.next_outgoing_id,
+                        outgoing_window: session.outgoing_window,
+                        handle: Some(lh),
+                        delivery_count: Some(dc),
+                        link_credit: Some(credit),
+                        available: None,
+                        drain: false,
+                        echo: false,
+                    })
+                } else {
+                    session.maybe_build_session_window_flow().map(|(_, f)| f)
+                }
+            } else {
+                session.maybe_build_session_window_flow().map(|(_, f)| f)
+            };
+            if let Some(flow) = replenish {
                 send_performative(writer, local_ch, &Performative::Flow(flow)).await?;
             }
             return Ok(());
@@ -2134,7 +2313,8 @@ async fn handle_transfer<W: AsyncWrite + Unpin>(
 
     if !settled {
         let state = match outcome {
-            Ok(()) => DeliveryState::Accepted,
+            Ok(true) => DeliveryState::Accepted,
+            Ok(false) => DeliveryState::Released,
             Err(err) => DeliveryState::Rejected { error: Some(err) },
         };
         let disp = Disposition {
@@ -2155,12 +2335,15 @@ async fn handle_transfer<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Publishes an AMQP 1.0 message into `RabbitMqBroker`.
+/// Returns `Ok(true)` when routed (Accepted), `Ok(false)` when an exchange had no matching
+/// bindings (Released), or `Err(Amqp10Error)` (Rejected).
 async fn publish_amqp10_message(
     conn: &ConnectionState,
     publish_broker_ch: u16,
     dest: &TargetDest,
     raw_payload: &[u8],
-) -> std::result::Result<(), Amqp10Error> {
+) -> std::result::Result<bool, Amqp10Error> {
     let msg = Amqp10Message::decode(raw_payload)
         .map_err(|e| Amqp10Error::new(error_condition::DECODE_ERROR, e.to_string()))?;
 
@@ -2239,7 +2422,7 @@ async fn publish_amqp10_message(
             format!("queue '{qname}' not found in vhost '{}'", conn.vhost),
         ));
     }
-    Ok(())
+    Ok(outcome.routed)
 }
 
 async fn handle_broker_event<W: AsyncWrite + Unpin>(
@@ -2691,14 +2874,14 @@ async fn handle_detach<W: AsyncWrite + Unpin>(
                     &out_link.consumer_tag,
                 );
                 conn.release_broker_channel(out_link.broker_ch_id);
-                if detach.closed {
-                    conn.cleanup_dynamic_queue(&out_link.dynamic_queue);
-                }
+                // Link state is discarded on detach (resume is unsupported), so always clean up
+                // the link's dynamic queue to prevent leaked broker queues on closed=false.
+                conn.cleanup_dynamic_queue(&out_link.dynamic_queue);
             }
-            Some(LinkState::Incoming(in_link)) if detach.closed => {
+            Some(LinkState::Incoming(in_link)) => {
                 conn.cleanup_dynamic_queue(&in_link.dynamic_queue);
             }
-            Some(LinkState::Incoming(_)) | None => {}
+            None => {}
         }
         send_performative(
             writer,

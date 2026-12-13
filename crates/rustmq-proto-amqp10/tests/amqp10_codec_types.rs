@@ -620,6 +620,7 @@ fn types_error_sasl_termini_delivery_states_and_performatives() {
             rcv_settle_mode: Some(1),
             source: Some(full_source),
             target: Some(full_target),
+            target_is_coordinator: false,
             incomplete_unsettled: true,
             initial_delivery_count: Some(5),
             max_message_size: Some(1_048_576),

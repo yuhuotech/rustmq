@@ -953,7 +953,16 @@ fn decode_body_for_code(
         0x53 => Ok(Value::Ulong(u64::from(take_u8(input)?))),
         0x54 => Ok(Value::Int(i32::from(take_u8(input)? as i8))),
         0x55 => Ok(Value::Long(i64::from(take_u8(input)? as i8))),
-        0x56 => Ok(Value::Bool(take_u8(input)? != 0)),
+        0x56 => {
+            let b = take_u8(input)?;
+            match b {
+                0 => Ok(Value::Bool(false)),
+                1 => Ok(Value::Bool(true)),
+                other => Err(RustMqError::Protocol(format!(
+                    "AMQP 1.0 invalid boolean byte 0x{other:02x}; expected 0x00 or 0x01"
+                ))),
+            }
+        }
 
         // Fixed 2-byte
         0x60 => Ok(Value::Ushort(take_u16(input)?)),
@@ -1124,6 +1133,12 @@ fn decode_list_items(
     for _ in 0..count {
         items.push(decode_value_depth(sub, depth, budget)?);
     }
+    if !sub.is_empty() {
+        return Err(RustMqError::Protocol(format!(
+            "AMQP 1.0 list has {} unexpected trailing bytes",
+            sub.len()
+        )));
+    }
     Ok(Value::List(items))
 }
 
@@ -1150,6 +1165,12 @@ fn decode_map_entries(
         let k = decode_value_depth(sub, depth, budget)?;
         let v = decode_value_depth(sub, depth, budget)?;
         entries.push((k, v));
+    }
+    if !sub.is_empty() {
+        return Err(RustMqError::Protocol(format!(
+            "AMQP 1.0 map has {} unexpected trailing bytes",
+            sub.len()
+        )));
     }
     Ok(Value::Map(entries))
 }
@@ -1179,6 +1200,12 @@ fn decode_array_items(
     let mut items = Vec::with_capacity(count);
     for _ in 0..count {
         items.push(decode_array_element(&ctor, sub, depth, budget)?);
+    }
+    if !sub.is_empty() {
+        return Err(RustMqError::Protocol(format!(
+            "AMQP 1.0 array has {} unexpected trailing bytes",
+            sub.len()
+        )));
     }
     Ok(Value::Array(items))
 }
@@ -1274,6 +1301,39 @@ mod tests {
         assert!(
             decode_value(&mut multi_cur).is_err(),
             "multi-array cumulative descriptor clone bomb must be rejected by shared clone budget"
+        );
+    }
+
+    #[test]
+    fn codec_rejects_invalid_bool_byte_and_trailing_composite_bytes() {
+        // 0x56 boolean byte must be 0x00 or 0x01 only (AMQP 1.0 §1.6.2).
+        let mut bad_bool: &[u8] = &[0x56, 0x02];
+        assert!(
+            decode_value(&mut bad_bool).is_err(),
+            "0x56 boolean with value 2 must be rejected"
+        );
+        let mut ok_true: &[u8] = &[0x56, 0x01];
+        assert_eq!(decode_value(&mut ok_true).unwrap(), Value::Bool(true));
+
+        // list8(size=3, count=1, item=0x41, trailing=0x99)
+        let mut bad_list: &[u8] = &[0xc0, 0x03, 0x01, 0x41, 0x99];
+        assert!(
+            decode_value(&mut bad_list).is_err(),
+            "list8 with trailing garbage byte inside size must be rejected"
+        );
+
+        // map8(size=4, count=2, k=0x41, v=0x42, trailing=0x99)
+        let mut bad_map: &[u8] = &[0xc1, 0x04, 0x02, 0x41, 0x42, 0x99];
+        assert!(
+            decode_value(&mut bad_map).is_err(),
+            "map8 with trailing garbage byte inside size must be rejected"
+        );
+
+        // array8(size=3, count=1, ctor=0x41 (zero-width true), trailing=0x99)
+        let mut bad_arr: &[u8] = &[0xe0, 0x03, 0x01, 0x41, 0x99];
+        assert!(
+            decode_value(&mut bad_arr).is_err(),
+            "array8 with trailing garbage byte inside size must be rejected"
         );
     }
 }

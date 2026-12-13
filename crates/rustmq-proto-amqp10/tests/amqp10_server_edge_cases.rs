@@ -1067,7 +1067,9 @@ async fn server_attach_variants_dynamic_exchange_presettled_and_refusals() {
         recv_perf(&mut client).await.1,
         Performative::Detach(d) if !d.closed
     ));
-    assert!(broker.get_queue_stats("/", &dyn_snd_q).is_some());
+    // Link resume is unsupported, so dynamic queues are cleaned up on Detach even when closed=false
+    // to prevent unbounded queue leaks on long-lived connections.
+    assert!(broker.get_queue_stats("/", &dyn_snd_q).is_none());
 
     // 5) Receiver Attach subscribing directly to /exchanges/amq.topic/live.* -> dynamic bound queue!
     send_perf(
@@ -2711,6 +2713,500 @@ async fn server_rbac_exclusive_queue_mid_handshake_shutdown_batch_events_and_pau
     }
 
     broker.close_connection(owner_conn);
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn amqp10_fixes_heartbeat_window_aborted_credit_write_acl_coordinator_copy_released_and_detach()
+{
+    use rustmq_core_rmq::{ExchangeDeclareOptions, ExchangeType};
+    use rustmq_proto_amqp10::encode_value;
+
+    let dir = tempdir().unwrap();
+    let (broker, storage) = open_broker(dir.path(), 0);
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "ro.existing.q",
+            QueueDeclareOptions::default(),
+        )
+        .unwrap();
+    broker
+        .declare_exchange(
+            Some("guest"),
+            "/",
+            "ex.internal",
+            ExchangeDeclareOptions {
+                exchange_type: ExchangeType::Direct.as_str().into(),
+                durable: false,
+                auto_delete: false,
+                internal: true,
+                passive: false,
+                arguments: FieldTable::new(),
+            },
+        )
+        .unwrap();
+    broker
+        .put_user("readonly", Some("pass"), None, vec![])
+        .unwrap();
+    broker
+        .set_permission(PermissionMeta {
+            user: "readonly".into(),
+            vhost: "/".into(),
+            configure: "^$".into(),
+            write: "^$".into(),
+            read: ".*".into(),
+        })
+        .unwrap();
+
+    // 1. Sender Attach Write ACL on existing queue & exchange (must fail at Attach, not accept link).
+    {
+        let (mut client, server) = tokio::io::duplex(256 * 1024);
+        let (_stx, srx) = watch::channel(false);
+        let task = tokio::spawn(handle_amqp10_stream(
+            server,
+            AMQP10_SASL_HEADER,
+            dummy_peer(),
+            None,
+            Arc::clone(&broker),
+            srx,
+        ));
+        complete_sasl_plain_to_transport(&mut client, "readonly", "pass").await;
+        send_perf(
+            &mut client,
+            0,
+            &Performative::Open(Open {
+                container_id: "ro-cli".into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(matches!(recv_perf(&mut client).await.1, Performative::Open(_)));
+        send_perf(
+            &mut client,
+            0,
+            &Performative::Begin(Begin {
+                incoming_window: 100,
+                outgoing_window: 100,
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(matches!(recv_perf(&mut client).await.1, Performative::Begin(_)));
+
+        // Sender attach to existing queue without Write permission -> refused!
+        send_perf(
+            &mut client,
+            0,
+            &Performative::Attach(Attach {
+                name: "ro-send-q".into(),
+                handle: 0,
+                role: false,
+                target: Some(Target {
+                    address: Some("/queues/ro.existing.q".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(
+            matches!(recv_perf(&mut client).await.1, Performative::Attach(a) if a.target.is_none()),
+            "Sender Attach to existing queue without Write perm must refuse target"
+        );
+        assert!(matches!(
+            recv_perf(&mut client).await.1,
+            Performative::Detach(d)
+                if d.error.as_ref().is_some_and(|e| e.condition == error_condition::UNAUTHORIZED_ACCESS)
+        ));
+
+        // Sender attach to existing exchange without Write permission -> refused!
+        send_perf(
+            &mut client,
+            0,
+            &Performative::Attach(Attach {
+                name: "ro-send-ex".into(),
+                handle: 1,
+                role: false,
+                target: Some(Target {
+                    address: Some("/exchanges/amq.topic/k".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(matches!(
+            recv_perf(&mut client).await.1,
+            Performative::Attach(a) if a.target.is_none()
+        ));
+        assert!(matches!(
+            recv_perf(&mut client).await.1,
+            Performative::Detach(d)
+                if d.error.as_ref().is_some_and(|e| e.condition == error_condition::UNAUTHORIZED_ACCESS)
+        ));
+
+        send_perf(&mut client, 0, &Performative::Close(Close::default())).await;
+        assert!(matches!(recv_perf(&mut client).await.1, Performative::Close(_)));
+        task.await.unwrap().unwrap();
+    }
+
+    // 2. Internal exchange, Coordinator (0x30), Source.distribution_mode="copy",
+    //    unroutable exchange Released, Detach(closed=false) dynamic queue cleanup,
+    //    Transfer(aborted=true) credit accounting, and remote_channel > channel_max.
+    {
+        let (mut client, _stx, task) = spawn_opened_duplex(
+            Arc::clone(&broker),
+            Open {
+                container_id: "hardening-cli".into(),
+                channel_max: Some(10),
+                ..Default::default()
+            },
+        )
+        .await;
+        send_perf(
+            &mut client,
+            0,
+            &Performative::Begin(Begin {
+                incoming_window: 100,
+                outgoing_window: 100,
+                ..Default::default()
+            }),
+        )
+        .await;
+        let (_, begin_reply, _) = recv_perf(&mut client).await;
+        match begin_reply {
+            Performative::Begin(b) => {
+                assert!(
+                    b.handle_max.is_some_and(|h| h <= 65_535),
+                    "Begin handle_max must be bounded, got {:?}",
+                    b.handle_max
+                );
+            }
+            other => panic!("expected Begin, got {other:?}"),
+        }
+
+        // 2a. Internal exchange sender attach -> refused with NOT_ALLOWED.
+        send_perf(
+            &mut client,
+            0,
+            &Performative::Attach(Attach {
+                name: "send-internal".into(),
+                handle: 0,
+                role: false,
+                target: Some(Target {
+                    address: Some("/exchanges/ex.internal/rk".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(matches!(
+            recv_perf(&mut client).await.1,
+            Performative::Attach(a) if a.target.is_none()
+        ));
+        assert!(matches!(
+            recv_perf(&mut client).await.1,
+            Performative::Detach(d)
+                if d.error.as_ref().is_some_and(|e| e.condition == error_condition::NOT_ALLOWED)
+        ));
+
+        // 2b. Coordinator (0x30) Attach must refuse at link level (NOT tear down connection with decode-error!).
+        let coord_target = Value::described_ulong(0x30, Value::List(vec![]));
+        let raw_coord_attach = Value::described_ulong(
+            0x12,
+            Value::List(vec![
+                Value::String("txn-coord".into()),
+                Value::Uint(1),
+                Value::Bool(false),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                coord_target,
+            ]),
+        );
+        let mut coord_buf = BytesMut::new();
+        encode_value(&raw_coord_attach, &mut coord_buf).unwrap();
+        write_frame(
+            &mut client,
+            &Amqp10Frame {
+                frame_type: FRAME_TYPE_AMQP,
+                channel: 0,
+                body: coord_buf.freeze(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(recv_perf(&mut client).await.1, Performative::Attach(a) if a.target.is_none()),
+            "Coordinator (0x30) must be refused at link level, not connection Close"
+        );
+        assert!(matches!(
+            recv_perf(&mut client).await.1,
+            Performative::Detach(d)
+                if d.error.as_ref().is_some_and(|e| e.condition == error_condition::NOT_IMPLEMENTED)
+        ));
+
+        // 2c. Source.distribution_mode = "copy" -> refused with NOT_IMPLEMENTED.
+        send_perf(
+            &mut client,
+            0,
+            &Performative::Attach(Attach {
+                name: "copy-recv".into(),
+                handle: 2,
+                role: true,
+                source: Some(Source {
+                    address: Some("/queues/ro.existing.q".into()),
+                    distribution_mode: Some("copy".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(matches!(
+            recv_perf(&mut client).await.1,
+            Performative::Attach(a) if a.source.is_none()
+        ));
+        assert!(matches!(
+            recv_perf(&mut client).await.1,
+            Performative::Detach(d)
+                if d.error.as_ref().is_some_and(|e| e.condition == error_condition::NOT_IMPLEMENTED)
+        ));
+
+        // 2d. Unroutable exchange publish -> Released (NOT Accepted!) + aborted Transfer updates credit.
+        send_perf(
+            &mut client,
+            0,
+            &Performative::Attach(Attach {
+                name: "unroutable-ex".into(),
+                handle: 3,
+                role: false,
+                initial_delivery_count: Some(0),
+                target: Some(Target {
+                    address: Some("/exchanges/amq.direct/no.binding.rk".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(matches!(recv_perf(&mut client).await.1, Performative::Attach(_)));
+        assert!(matches!(recv_perf(&mut client).await.1, Performative::Flow(_)));
+
+        let msg_bytes = Amqp10Message {
+            body: MessageBody::Data(vec![Bytes::from_static(b"unroutable")]),
+            ..Default::default()
+        }
+        .encode()
+        .unwrap();
+        send_transfer(
+            &mut client,
+            0,
+            &Transfer {
+                handle: 3,
+                delivery_id: Some(0),
+                settled: Some(false),
+                ..Default::default()
+            },
+            &msg_bytes,
+        )
+        .await;
+        assert!(
+            matches!(
+                recv_perf(&mut client).await.1,
+                Performative::Disposition(d) if d.state == Some(DeliveryState::Released)
+            ),
+            "unroutable exchange publish must settle as DeliveryState::Released"
+        );
+
+        // Send aborted Transfer and check via Flow(echo=true) that delivery_count incremented to 2.
+        send_transfer(
+            &mut client,
+            0,
+            &Transfer {
+                handle: 3,
+                delivery_id: Some(1),
+                settled: Some(true),
+                aborted: true,
+                ..Default::default()
+            },
+            &[],
+        )
+        .await;
+        send_perf(
+            &mut client,
+            0,
+            &Performative::Flow(Flow {
+                next_incoming_id: Some(0),
+                incoming_window: 100,
+                next_outgoing_id: 2,
+                outgoing_window: 100,
+                handle: Some(3),
+                echo: true,
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(
+            matches!(
+                recv_perf(&mut client).await.1,
+                Performative::Flow(f) if f.delivery_count == Some(2) && f.link_credit == Some(998)
+            ),
+            "Transfer(aborted=true) must advance delivery_count and decrement credit"
+        );
+
+        // 2e. Dynamic queue created by Attach must be cleaned up even on Detach(closed=false).
+        send_perf(
+            &mut client,
+            0,
+            &Performative::Attach(Attach {
+                name: "dyn-detach-false".into(),
+                handle: 4,
+                role: false,
+                target: Some(Target {
+                    dynamic: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+        let dyn_q = match recv_perf(&mut client).await.1 {
+            Performative::Attach(a) => a
+                .target
+                .unwrap()
+                .address
+                .unwrap()
+                .strip_prefix("/queues/")
+                .unwrap()
+                .to_owned(),
+            other => panic!("expected Attach, got {other:?}"),
+        };
+        assert!(matches!(recv_perf(&mut client).await.1, Performative::Flow(_)));
+        assert!(broker.get_queue_stats("/", &dyn_q).is_some());
+        send_perf(
+            &mut client,
+            0,
+            &Performative::Detach(Detach {
+                handle: 4,
+                closed: false,
+                error: None,
+            }),
+        )
+        .await;
+        assert!(matches!(recv_perf(&mut client).await.1, Performative::Detach(_)));
+        assert!(
+            broker.get_queue_stats("/", &dyn_q).is_none(),
+            "Detach(closed=false) must still clean up dynamic queue since resume is unsupported"
+        );
+
+        // 2f. Begin on remote_channel > server channel_max (2047) -> Close(framing-error).
+        send_perf(
+            &mut client,
+            2048,
+            &Performative::Begin(Begin {
+                incoming_window: 10,
+                outgoing_window: 10,
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(
+            matches!(
+                recv_perf(&mut client).await.1,
+                Performative::Close(c)
+                    if c.error.as_ref().is_some_and(|e| e.condition == error_condition::FRAMING_ERROR)
+            ),
+            "Begin on remote_channel > channel_max must Close with framing-error"
+        );
+        task.await.unwrap().unwrap();
+    }
+
+    // 3. Heartbeat suppression fix: continuous pre-settled Transfers (no server outbound reply)
+    //    must NOT suppress server heartbeat frames!
+    {
+        let (mut client, _stx, task) = spawn_opened_duplex(
+            Arc::clone(&broker),
+            Open {
+                container_id: "hb-cli".into(),
+                idle_time_out: Some(300), // server sends heartbeat every 150ms
+                ..Default::default()
+            },
+        )
+        .await;
+        send_perf(
+            &mut client,
+            0,
+            &Performative::Begin(Begin {
+                incoming_window: 100,
+                outgoing_window: 100,
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(matches!(recv_perf(&mut client).await.1, Performative::Begin(_)));
+        send_perf(
+            &mut client,
+            0,
+            &Performative::Attach(Attach {
+                name: "hb-send".into(),
+                handle: 0,
+                role: false,
+                target: Some(Target {
+                    address: Some("/queues/ro.existing.q".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(matches!(recv_perf(&mut client).await.1, Performative::Attach(_)));
+        assert!(matches!(recv_perf(&mut client).await.1, Performative::Flow(_)));
+
+        let msg_bytes = Amqp10Message {
+            body: MessageBody::Data(vec![Bytes::from_static(b"tick")]),
+            ..Default::default()
+        }
+        .encode()
+        .unwrap();
+        let mut saw_heartbeat = false;
+        for i in 0..8u32 {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            send_transfer(
+                &mut client,
+                0,
+                &Transfer {
+                    handle: 0,
+                    delivery_id: Some(i),
+                    settled: Some(true),
+                    ..Default::default()
+                },
+                &msg_bytes,
+            )
+            .await;
+            if let Ok(Ok(Some(f))) =
+                tokio::time::timeout(Duration::from_millis(10), read_frame(&mut client, 131_072))
+                    .await
+                && f.is_empty_heartbeat()
+            {
+                saw_heartbeat = true;
+                break;
+            }
+        }
+        assert!(
+            saw_heartbeat,
+            "server must still emit heartbeat frames while receiving pre-settled Transfers that produce no server reply"
+        );
+        send_perf(&mut client, 0, &Performative::Close(Close::default())).await;
+        assert!(matches!(recv_perf(&mut client).await.1, Performative::Close(_)));
+        task.await.unwrap().unwrap();
+    }
+
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
