@@ -254,14 +254,23 @@ impl ClusterBridge {
                                     && let Some(broker) = &rmq_apply
                                     && let Err(e) = broker.apply_replicated_command(cmd).await
                                 {
-                                    ok = false;
-                                    failed_groups.insert(group_id);
-                                    tracing::error!(
-                                        group_id,
-                                        index,
-                                        error = %e,
-                                        "halting Raft group apply after RabbitMQ replicated command failure"
-                                    );
+                                    if is_fatal_apply_error(&e) {
+                                        ok = false;
+                                        failed_groups.insert(group_id);
+                                        tracing::error!(
+                                            group_id,
+                                            index,
+                                            error = %e,
+                                            "halting Raft group apply after fatal RabbitMQ storage/corruption failure"
+                                        );
+                                    } else {
+                                        tracing::warn!(
+                                            group_id,
+                                            index,
+                                            error = %e,
+                                            "skipping non-fatal concurrent/cross-group RabbitMQ replicated conflict"
+                                        );
+                                    }
                                 }
                                 if ok {
                                     applied_indices.insert(group_id, index);
@@ -278,14 +287,23 @@ impl ClusterBridge {
                                     && let Some(broker) = &rocket_apply
                                     && let Err(e) = broker.apply_replicated_command(cmd).await
                                 {
-                                    ok = false;
-                                    failed_groups.insert(group_id);
-                                    tracing::error!(
-                                        group_id,
-                                        index,
-                                        error = %e,
-                                        "halting Raft group apply after RocketMQ replicated command failure"
-                                    );
+                                    if is_fatal_apply_error(&e) {
+                                        ok = false;
+                                        failed_groups.insert(group_id);
+                                        tracing::error!(
+                                            group_id,
+                                            index,
+                                            error = %e,
+                                            "halting Raft group apply after fatal RocketMQ storage/corruption failure"
+                                        );
+                                    } else {
+                                        tracing::warn!(
+                                            group_id,
+                                            index,
+                                            error = %e,
+                                            "skipping non-fatal concurrent/cross-group RocketMQ replicated conflict"
+                                        );
+                                    }
                                 }
                                 if ok {
                                     applied_indices.insert(group_id, index);
@@ -301,14 +319,23 @@ impl ClusterBridge {
                                     && let Some(broker) = &rocket_apply
                                     && let Err(e) = broker.upsert_topic(topic)
                                 {
-                                    ok = false;
-                                    failed_groups.insert(group_id);
-                                    tracing::error!(
-                                        group_id,
-                                        index,
-                                        error = %e,
-                                        "halting Raft group apply after RocketMQ topic config failure"
-                                    );
+                                    if is_fatal_broker_error(&e) {
+                                        ok = false;
+                                        failed_groups.insert(group_id);
+                                        tracing::error!(
+                                            group_id,
+                                            index,
+                                            error = %e,
+                                            "halting Raft group apply after fatal RocketMQ topic storage failure"
+                                        );
+                                    } else {
+                                        tracing::warn!(
+                                            group_id,
+                                            index,
+                                            error = %e,
+                                            "skipping non-fatal RocketMQ topic sync conflict"
+                                        );
+                                    }
                                 }
                                 if ok {
                                     applied_indices.insert(group_id, index);
@@ -324,14 +351,23 @@ impl ClusterBridge {
                                     && let Some(broker) = &rocket_apply
                                     && let Err(e) = broker.upsert_subscription_group(group)
                                 {
-                                    ok = false;
-                                    failed_groups.insert(group_id);
-                                    tracing::error!(
-                                        group_id,
-                                        index,
-                                        error = %e,
-                                        "halting Raft group apply after RocketMQ subscription group failure"
-                                    );
+                                    if is_fatal_broker_error(&e) {
+                                        ok = false;
+                                        failed_groups.insert(group_id);
+                                        tracing::error!(
+                                            group_id,
+                                            index,
+                                            error = %e,
+                                            "halting Raft group apply after fatal RocketMQ subscription group storage failure"
+                                        );
+                                    } else {
+                                        tracing::warn!(
+                                            group_id,
+                                            index,
+                                            error = %e,
+                                            "skipping non-fatal RocketMQ subscription group sync conflict"
+                                        );
+                                    }
                                 }
                                 if ok {
                                     applied_indices.insert(group_id, index);
@@ -553,6 +589,35 @@ impl ClusterBridge {
             }
         }
     }
+}
+
+/// Distinguishes fatal storage/corruption/resource failures (which MUST halt the Raft group so
+/// higher indices never advance past a lost write) from expected concurrent or cross-group
+/// idempotency conflicts (e.g. a data-shard `PurgeQueue` racing with metadata-group `DeleteQueue`).
+fn is_fatal_apply_error(err: &rustmq_common::RustMqError) -> bool {
+    use rustmq_common::RustMqError;
+    match err {
+        RustMqError::Io(_)
+        | RustMqError::StorageCorrupt(_)
+        | RustMqError::Kv(_)
+        | RustMqError::Capacity(_)
+        | RustMqError::Shutdown(_)
+        | RustMqError::OffsetOutOfRange { .. }
+        | RustMqError::RecordTooLarge { .. } => true,
+        RustMqError::Protocol(msg) => {
+            msg.starts_with("AMQP 541 ") || msg.starts_with("AMQP 506 ")
+        }
+        RustMqError::Config(_) => false,
+    }
+}
+
+fn is_fatal_broker_error(err: &rustmq_core_rocket::BrokerError) -> bool {
+    matches!(
+        err,
+        rustmq_core_rocket::BrokerError::Internal(_)
+            | rustmq_core_rocket::BrokerError::SystemBusy(_)
+            | rustmq_core_rocket::BrokerError::MessageTooLarge(_)
+    )
 }
 
 #[cfg(test)]
@@ -1122,7 +1187,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cluster_bridge_halts_group_on_apply_error_without_advancing_applied_index() {
+    async fn cluster_bridge_halts_group_on_fatal_error_but_survives_benign_cross_group_conflict() {
         let dir = tempfile::tempdir().unwrap();
         let lis = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let raft_addr = lis.local_addr().unwrap();
@@ -1142,13 +1207,14 @@ mod tests {
         let storage = Arc::new(StorageHub::open(&cfg).unwrap());
         let cluster = ClusterNode::start(&cfg, storage.meta_kv()).await.unwrap();
         let rmq = RabbitMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+        let rocket = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
 
         let (shut_tx, shut_rx) = watch::channel(false);
         let bridge = ClusterBridge::attach(
             Arc::clone(&cluster),
             storage.meta_kv(),
             Some(Arc::clone(&rmq)),
-            None,
+            Some(Arc::clone(&rocket)),
             None,
             shut_rx,
         );
@@ -1159,12 +1225,25 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        // Propose entry 1 from remote origin_node_id=2 that MUST fail on apply (missing vhost).
-        let bad_env = ClusterEnvelope::RmqMeta {
+        // 1. Benign cross-group/concurrent conflict (e.g. PurgeQueue on already-deleted queue):
+        //    must log a warning and advance applied_indices WITHOUT halting the Raft group!
+        let benign_env = ClusterEnvelope::RmqMeta {
+            origin_node_id: 2,
+            cmd: RmqCommand::PurgeQueue {
+                vhost: "/".into(),
+                name: "already-deleted-queue".into(),
+            },
+        };
+        let benign_idx = cluster
+            .propose_metadata_or_forward(serde_json::to_vec(&benign_env).unwrap())
+            .await
+            .unwrap();
+
+        let after_benign_env = ClusterEnvelope::RmqMeta {
             origin_node_id: 2,
             cmd: RmqCommand::DeclareQueue(rustmq_core_rmq::QueueMeta {
-                vhost: "nonexistent-vhost".into(),
-                name: "bad-q".into(),
+                vhost: "/".into(),
+                name: "survives-benign-conflict".into(),
                 durable: true,
                 exclusive: false,
                 auto_delete: false,
@@ -1173,13 +1252,37 @@ mod tests {
                 queue_type: rustmq_core_rmq::QueueType::Classic,
             }),
         };
+        let ok_idx = cluster
+            .propose_metadata_or_forward(serde_json::to_vec(&after_benign_env).unwrap())
+            .await
+            .unwrap();
+        assert!(ok_idx > benign_idx);
+
+        let wait_ok = tokio::time::Instant::now() + Duration::from_secs(3);
+        while rmq.get_queue_stats("/", "survives-benign-conflict").is_none() {
+            assert!(
+                tokio::time::Instant::now() < wait_ok,
+                "benign cross-group conflict must NOT halt group 0"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // 2. Fatal storage/corruption failure (corrupt replicated RocketMQ MessageExt wire bytes):
+        //    MUST halt group 0 immediately so subsequent entries never skip past the failed index.
+        let fatal_env = ClusterEnvelope::RocketMeta {
+            origin_node_id: 2,
+            cmd: RocketReplicatedCommand::ReplicateMessage {
+                topic: "t-corrupt".into(),
+                queue_id: 0,
+                wire_bytes: vec![0xDE, 0xAD],
+            },
+        };
         let bad_idx = cluster
-            .propose_metadata_or_forward(serde_json::to_vec(&bad_env).unwrap())
+            .propose_metadata_or_forward(serde_json::to_vec(&fatal_env).unwrap())
             .await
             .unwrap();
 
-        // Propose entry 2 from remote origin_node_id=2 that WOULD succeed if group 0 were not halted.
-        let good_env = ClusterEnvelope::RmqMeta {
+        let skipped_env = ClusterEnvelope::RmqMeta {
             origin_node_id: 2,
             cmd: RmqCommand::DeclareQueue(rustmq_core_rmq::QueueMeta {
                 vhost: "/".into(),
@@ -1193,7 +1296,7 @@ mod tests {
             }),
         };
         let good_idx = cluster
-            .propose_metadata_or_forward(serde_json::to_vec(&good_env).unwrap())
+            .propose_metadata_or_forward(serde_json::to_vec(&skipped_env).unwrap())
             .await
             .unwrap();
         assert!(good_idx > bad_idx);
@@ -1203,19 +1306,20 @@ mod tests {
         assert!(
             rmq.get_queue_stats("/", "must-not-skip-failed-index")
                 .is_none(),
-            "group 0 must halt after failed apply at index {bad_idx} and NEVER apply index {good_idx}"
+            "group 0 must halt after fatal corruption error at index {bad_idx} and NEVER apply index {good_idx}"
         );
         let persisted = load_applied_indices(&storage.meta_kv());
         let g0_applied = persisted.get(&0).copied().unwrap_or(0);
         assert!(
-            g0_applied < bad_idx,
-            "persisted applied index for group 0 ({g0_applied}) must NOT advance past failed index {bad_idx}"
+            g0_applied >= ok_idx && g0_applied < bad_idx,
+            "persisted applied index for group 0 ({g0_applied}) must advance past benign conflict ({ok_idx}) and halt before fatal index ({bad_idx})"
         );
 
         let _ = shut_tx.send(true);
         bridge.shutdown().await;
         cluster.transfer_leadership_and_shutdown().await.unwrap();
         rmq.shutdown().await.unwrap();
+        rocket.shutdown().await.unwrap();
         storage.shutdown().await.unwrap();
     }
 }

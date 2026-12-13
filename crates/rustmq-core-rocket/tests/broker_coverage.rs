@@ -453,7 +453,27 @@ async fn batch_lmq_reply_push_sync_hook_wipe_perm_and_delay_sec_paths() {
                 topic: AUTO_CREATE_TOPIC_KEY_TOPIC.into(),
             })
             .await,
+        Err(RustMqError::Protocol(_))
+    ));
+    assert!(matches!(
+        broker
+            .apply_replicated_command(RocketReplicatedCommand::ReplicateBatch {
+                topic: "corrupt.batch".into(),
+                queue_id: 0,
+                wire_messages: vec![vec![0xDE, 0xAD]],
+            })
+            .await,
         Err(RustMqError::Io(_))
+    ));
+    assert!(matches!(
+        broker
+            .apply_replicated_command(RocketReplicatedCommand::ReplicateMessage {
+                topic: "corrupt.msg".into(),
+                queue_id: 0,
+                wire_bytes: vec![0xDE, 0xAD],
+            })
+            .await,
+        Err(RustMqError::StorageCorrupt(_))
     ));
 
     // put_batch_messages validation errors: system_busy & empty items.

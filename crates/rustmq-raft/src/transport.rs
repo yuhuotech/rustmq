@@ -489,6 +489,9 @@ impl RaftTransport {
                                     .await;
                                 }
                                 Some(acceptor) => {
+                                    if *conn_shutdown.borrow() {
+                                        return;
+                                    }
                                     let handshake = tokio::select! {
                                         biased;
                                         _ = conn_shutdown.changed() => return,

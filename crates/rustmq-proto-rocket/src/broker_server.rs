@@ -1376,23 +1376,26 @@ fn handle_heartbeat(
         }
     };
 
+    let mut has_authorized_group = false;
     let access_key = if broker.acl_enabled() {
         let cred = match broker.authenticate_acl_cred(&cmd.ext_fields, &cmd.body) {
             Ok(c) => c,
             Err(e) => return error_response(cmd, e),
         };
         for p in &parsed.producer_data_set {
-            if !p.group_name.is_empty()
-                && let Err(e) = cred.check_permissions(None, Some(&p.group_name), true, false)
-            {
-                return error_response(cmd, e);
+            if !p.group_name.is_empty() {
+                if let Err(e) = cred.check_permissions(None, Some(&p.group_name), true, false) {
+                    return error_response(cmd, e);
+                }
+                has_authorized_group = true;
             }
         }
         for c in &parsed.consumer_data_set {
-            if !c.group_name.is_empty()
-                && let Err(e) = cred.check_permissions(None, Some(&c.group_name), false, true)
-            {
-                return error_response(cmd, e);
+            if !c.group_name.is_empty() {
+                if let Err(e) = cred.check_permissions(None, Some(&c.group_name), false, true) {
+                    return error_response(cmd, e);
+                }
+                has_authorized_group = true;
             }
             for sub in &c.subscription_data_set {
                 if !sub.topic.is_empty()
@@ -1407,8 +1410,6 @@ fn handle_heartbeat(
         None
     };
 
-    let has_authorized_group =
-        !parsed.producer_data_set.is_empty() || !parsed.consumer_data_set.is_empty();
     if !parsed.client_id.is_empty() && (!broker.acl_enabled() || has_authorized_group) {
         tx_ctx.ensure_client_push(
             broker,
@@ -1422,6 +1423,7 @@ fn handle_heartbeat(
         .producer_data_set
         .into_iter()
         .map(|p| p.group_name)
+        .filter(|g| !g.is_empty())
         .collect();
     for pg in &producer_groups {
         tx_ctx.ensure_tx_listener(broker, pg, cmd.serialize_type, access_key.clone());

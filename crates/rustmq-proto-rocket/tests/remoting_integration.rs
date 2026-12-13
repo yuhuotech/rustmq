@@ -1977,3 +1977,135 @@ async fn query_consume_time_span_enforces_group_acl_permission() {
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn heartbeat_empty_group_name_does_not_claim_acl_client_push_route() {
+    use rustmq_core_rocket::constants::{
+        MESSAGE_TYPE_REPLY, PROPERTY_CORRELATION_ID, PROPERTY_MESSAGE_REPLY_TO_CLIENT,
+        PROPERTY_MESSAGE_TYPE,
+    };
+    use rustmq_core_rocket::{PutMessageRequest, TopicConfig};
+
+    let dir = tempdir().unwrap();
+    let mut cfg = make_cfg(dir.path());
+    cfg.rocketmq.acl_enabled = true;
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    broker
+        .upsert_topic(TopicConfig::new("acl.push.topic", 1, 1))
+        .unwrap();
+    broker
+        .upsert_acl_account(AclCredential {
+            access_key: "victim-ak".into(),
+            secret_key: "victim-sk".into(),
+            admin: false,
+            default_topic_perm: "PUB|SUB".into(),
+            default_group_perm: "PUB|SUB".into(),
+            topic_perms: std::collections::BTreeMap::new(),
+            group_perms: std::collections::BTreeMap::new(),
+        })
+        .unwrap();
+    // Attacker has topic SUB permission but NO group permission at all: sending empty groupName
+    // in HEART_BEAT must NOT let them register a push route for victim's client_id.
+    broker
+        .upsert_acl_account(AclCredential {
+            access_key: "no-group-ak".into(),
+            secret_key: "no-group-sk".into(),
+            admin: false,
+            default_topic_perm: "SUB".into(),
+            default_group_perm: "DENY".into(),
+            topic_perms: std::collections::BTreeMap::new(),
+            group_perms: std::collections::BTreeMap::new(),
+        })
+        .unwrap();
+
+    let br_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let br_addr = br_listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let br_task = tokio::spawn(start_broker_remoting(
+        br_listener,
+        Arc::clone(&broker),
+        shutdown_rx,
+    ));
+
+    let sign = |ak: &str, sk: &str, mut cmd: RemotingCommand| -> RemotingCommand {
+        cmd.ext_fields.insert(ACL_ACCESS_KEY.into(), ak.into());
+        let sig = compute_signature(sk, &cmd.ext_fields, &cmd.body);
+        cmd.ext_fields.insert(ACL_SIGNATURE.into(), sig);
+        cmd
+    };
+
+    // 1. Authorized victim registers `shared-cid` with a real authorized group.
+    let mut victim = TcpStream::connect(br_addr).await.unwrap();
+    let victim_hb = sign(
+        "victim-ak",
+        "victim-sk",
+        RemotingCommand::new_request(request_code::HEART_BEAT, 1, SerializeType::Json).with_body(
+            Bytes::from_static(
+                br#"{"clientID":"shared-cid","producerDataSet":[{"groupName":"pg-victim"}],"consumerDataSet":[]}"#,
+            ),
+        ),
+    );
+    assert_eq!(rpc(&mut victim, &victim_hb).await.code, response_code::SUCCESS);
+
+    // 2. Attacker sends HEART_BEAT with empty groupName: "" trying to hijack `shared-cid` push route.
+    let mut attacker = TcpStream::connect(br_addr).await.unwrap();
+    let attacker_hb = sign(
+        "no-group-ak",
+        "no-group-sk",
+        RemotingCommand::new_request(request_code::HEART_BEAT, 2, SerializeType::Json).with_body(
+            Bytes::from_static(
+                br#"{"clientID":"shared-cid","producerDataSet":[{"groupName":""}],"consumerDataSet":[{"groupName":"","subscriptionDataSet":[]}]}"#,
+            ),
+        ),
+    );
+    assert_eq!(
+        rpc(&mut attacker, &attacker_hb).await.code,
+        response_code::SUCCESS
+    );
+
+    // 3. Publish a reply message targeting `shared-cid`: victim must receive PUSH_REPLY_MESSAGE_TO_CLIENT
+    //    and attacker must NOT hijack it!
+    let mut props = std::collections::BTreeMap::new();
+    props.insert(PROPERTY_MESSAGE_TYPE.into(), MESSAGE_TYPE_REPLY.into());
+    props.insert(PROPERTY_CORRELATION_ID.into(), "corr-empty-group".into());
+    props.insert(PROPERTY_MESSAGE_REPLY_TO_CLIENT.into(), "shared-cid".into());
+    broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-replier".into(),
+            topic: "acl.push.topic".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: br_addr,
+            reconsume_times: 0,
+            body: Bytes::from_static(b"reply-secret"),
+            properties: props,
+        })
+        .await
+        .unwrap();
+
+    let victim_push = tokio::time::timeout(Duration::from_secs(2), read_command(&mut victim))
+        .await
+        .expect("victim must receive reply push")
+        .unwrap()
+        .expect("victim stream stayed open");
+    assert_eq!(victim_push.code, request_code::PUSH_REPLY_MESSAGE_TO_CLIENT);
+    assert_eq!(victim_push.body.as_ref(), b"reply-secret");
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), read_command(&mut attacker))
+            .await
+            .is_err(),
+        "empty-groupName HEART_BEAT must NOT hijack client push route"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = br_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

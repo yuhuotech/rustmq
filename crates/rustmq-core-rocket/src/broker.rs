@@ -1164,7 +1164,9 @@ impl RocketMqBroker {
                 queue_id,
                 wire_bytes,
             } => {
-                let (msg, _) = MessageExt::decode(&wire_bytes)?;
+                let (msg, _) = MessageExt::decode(&wire_bytes).map_err(|e| {
+                    RustMqError::StorageCorrupt(format!("corrupt replicated MessageExt payload: {e}"))
+                })?;
                 self.put_direct_message_inner(
                     &topic,
                     queue_id,
@@ -1206,24 +1208,28 @@ impl RocketMqBroker {
         validate_topic_name(topic)?;
         let mut msgs = Vec::with_capacity(wire_messages.len());
         let mut tags_codes = Vec::with_capacity(wire_messages.len());
-        let mut encoded_payloads = Vec::with_capacity(wire_messages.len());
         for raw in wire_messages {
-            let (msg, _) = MessageExt::decode(&raw)?;
+            let (msg, _) = MessageExt::decode(&raw).map_err(|e| {
+                BrokerError::Internal(format!("corrupt replicated MessageExt payload: {e}"))
+            })?;
             tags_codes.push(msg.tags_code());
-            encoded_payloads.push(Bytes::from(raw));
             msgs.push(msg);
         }
 
         let cq = self.get_or_open_consume_queue(topic, queue_id)?;
         let _guard = cq.write_lock.lock().await;
         let base_q_offset = cq.log.next_index() as i64;
+        let mut encoded_payloads = Vec::with_capacity(msgs.len());
+        let mut wire_sizes = Vec::with_capacity(msgs.len());
         for (idx, msg) in msgs.iter_mut().enumerate() {
             msg.topic = topic.to_string();
             msg.queue_id = queue_id;
             msg.queue_offset = base_q_offset + idx as i64;
             msg.store_host = self.store_host;
+            let encoded = msg.encode()?;
+            wire_sizes.push(encoded.len() as i32);
+            encoded_payloads.push(encoded);
         }
-        let wire_sizes: Vec<i32> = encoded_payloads.iter().map(|b| b.len() as i32).collect();
         let locs = self.commit_log.append_batch(encoded_payloads).await?;
         let mut cq_entries = Vec::with_capacity(msgs.len());
         let mut cq_raw_entries = Vec::with_capacity(msgs.len());
@@ -1296,32 +1302,47 @@ impl RocketMqBroker {
         let cl_min_offset = self.commit_log.min_offset() as i64;
         let mut cq_deleted = 0usize;
 
-        let cqs: Vec<Arc<ConsumeQueueHandle>> = self
+        let cqs: Vec<(String, Arc<ConsumeQueueHandle>)> = self
             .consume_queues
             .iter()
-            .map(|e| Arc::clone(e.value()))
+            .map(|e| (e.key().0.clone(), Arc::clone(e.value())))
             .collect();
-        for cq in cqs {
+        for (topic, cq) in cqs {
             let min_idx = cq.log.min_index();
             let max_idx = cq.log.next_index();
             if min_idx >= max_idx {
                 continue;
             }
-            // ConsumeQueue `commit_log_offset` is strictly monotonic; binary-search [min_idx, max_idx)
-            // in O(log N) for the first live entry instead of linearly scanning 256-entry batches.
-            let mut lo = min_idx;
-            let mut hi = max_idx;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let raw = cq.log.read(mid)?;
-                let entry = ConsumeQueueEntry::from_bytes(&raw);
-                if entry.commit_log_offset < cl_min_offset {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
+            let first_valid = if is_lmq(&topic) {
+                // `%LMQ%` ConsumeQueues fan in messages from multiple source topics concurrently,
+                // so `commit_log_offset` is not guaranteed monotonic; truncate only the expired prefix.
+                let mut cur = min_idx;
+                while cur < max_idx {
+                    let raw = cq.log.read(cur)?;
+                    let entry = ConsumeQueueEntry::from_bytes(&raw);
+                    if entry.commit_log_offset >= cl_min_offset {
+                        break;
+                    }
+                    cur += 1;
                 }
-            }
-            let first_valid = lo;
+                cur
+            } else {
+                // Regular topic ConsumeQueue `commit_log_offset` is strictly monotonic; binary-search
+                // [min_idx, max_idx) in O(log N) for the first live entry.
+                let mut lo = min_idx;
+                let mut hi = max_idx;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let raw = cq.log.read(mid)?;
+                    let entry = ConsumeQueueEntry::from_bytes(&raw);
+                    if entry.commit_log_offset < cl_min_offset {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo
+            };
             if first_valid > min_idx {
                 cq_deleted += cq.log.truncate_before(first_valid)?;
             }
@@ -1606,9 +1627,20 @@ impl RocketMqBroker {
         cfg: SubscriptionGroupConfig,
         emit_hook: bool,
     ) -> BrokerResult<()> {
+        const MAX_TOPIC_QUEUE_NUMS: u32 = 1024;
         validate_group_name(&cfg.group_name)?;
-        let group_name = cfg.group_name.clone();
         let retry_queues = cfg.retry_queue_nums.max(1);
+        if !(1..=MAX_TOPIC_QUEUE_NUMS).contains(&retry_queues) {
+            return Err(BrokerError::InvalidArgument(format!(
+                "retry_queue_nums ({retry_queues}) must be in 1..={MAX_TOPIC_QUEUE_NUMS}"
+            )));
+        }
+        let group_name = cfg.group_name.clone();
+        let group_retry_topic = retry_topic(&group_name);
+        let group_dlq_topic = dlq_topic(&group_name);
+        validate_topic_name(&group_retry_topic)?;
+        validate_topic_name(&group_dlq_topic)?;
+
         let key = format!("{KV_PREFIX_SUB_GROUP}{group_name}");
         let raw = serde_json::to_vec(&cfg).map_err(|e| BrokerError::Internal(e.to_string()))?;
         self.meta_kv
@@ -1619,10 +1651,9 @@ impl RocketMqBroker {
         }
 
         // Automatically ensure the group's `%RETRY%` topic exists so consumers can rebalance immediately.
-        let retry_topic = retry_topic(&group_name);
-        if !self.topics.contains_key(&retry_topic) {
+        if !self.topics.contains_key(&group_retry_topic) {
             self.upsert_topic_inner(
-                TopicConfig::new(retry_topic, retry_queues, retry_queues),
+                TopicConfig::new(group_retry_topic, retry_queues, retry_queues),
                 emit_hook,
             )?;
         }
@@ -3285,15 +3316,9 @@ impl RocketMqBroker {
             self.pop_checkpoints.restore_claimed(orig_ck);
             return Err(e.into());
         }
-        if !self.pop_checkpoints.complete_rotation(receipt_handle, ck.clone()) {
-            // Concurrently invalidated by topic/group delete or offset reset; do not resurrect.
-            let _ = self
-                .meta_kv
-                .delete(KvNamespace::RocketMqMeta, new_key.as_bytes());
-            return Err(BrokerError::InvalidReceiptHandle(format!(
-                "receipt handle invalidated concurrently during rotation: '{receipt_handle}'"
-            )));
-        }
+        // Update FIFO lock BEFORE publishing `new_handle` via `complete_rotation` so neither
+        // an immediate `ack_message(new_handle)` nor the revive worker can ever observe the old
+        // receipt handle in `pop_fifo_locks` and leave the message group permanently locked.
         if let Some(ref mg) = ck.message_group {
             let lock_key = (ck.group.clone(), ck.topic.clone(), mg.clone());
             if let Some(mut held) = self.pop_fifo_locks.get_mut(&lock_key)
@@ -3301,6 +3326,21 @@ impl RocketMqBroker {
             {
                 *held = new_handle.clone();
             }
+        }
+        if !self.pop_checkpoints.complete_rotation(receipt_handle, ck.clone()) {
+            // Concurrently invalidated by topic/group delete or offset reset; do not resurrect
+            // and clean up any FIFO lock entry pointing at the aborted `new_handle`.
+            if let Some(ref mg) = ck.message_group {
+                let lock_key = (ck.group.clone(), ck.topic.clone(), mg.clone());
+                self.pop_fifo_locks
+                    .remove_if(&lock_key, |_, held| *held == new_handle);
+            }
+            let _ = self
+                .meta_kv
+                .delete(KvNamespace::RocketMqMeta, new_key.as_bytes());
+            return Err(BrokerError::InvalidReceiptHandle(format!(
+                "receipt handle invalidated concurrently during rotation: '{receipt_handle}'"
+            )));
         }
         Ok(new_handle)
     }
@@ -4808,6 +4848,10 @@ impl RocketMqBroker {
         let mut scan_cursor = clean_offset.unwrap_or(min_commit).max(min_commit);
         let mut rebuilt_count = 0usize;
         let lmq_enabled = self.enable_lmq();
+        // `%LMQ%` ConsumeQueues fan in messages from multiple topics concurrently so their
+        // `commit_log_offset` sequence is not monotonic; deduplicate recovered LMQ entries via
+        // an exact per-LMQ offset set instead of assuming monotonic tail comparison.
+        let mut lmq_existing_offsets: HashMap<String, HashSet<i64>> = HashMap::new();
 
         while scan_cursor < committed {
             let batch = self.commit_log.scan_from(scan_cursor, 256)?;
@@ -4875,14 +4919,17 @@ impl RocketMqBroker {
                         {
                             continue;
                         }
-                        if let Ok(lmq_cq) = self.get_or_open_consume_queue(lmq_name, 0)
-                            && consume_queue_accepts_append(&lmq_cq.log, phys_off)
-                        {
-                            lmq_cq.log.append(&entry.to_bytes())?;
-                            lmq_cq
-                                .last_update_ms
-                                .store(msg.store_timestamp as u64, Ordering::Release);
-                            rebuilt_count += 1;
+                        if let Ok(lmq_cq) = self.get_or_open_consume_queue(lmq_name, 0) {
+                            let existing = lmq_existing_offsets
+                                .entry(lmq_name.to_owned())
+                                .or_insert_with(|| collect_consume_queue_offsets(&lmq_cq.log));
+                            if existing.insert(phys_off) {
+                                lmq_cq.log.append(&entry.to_bytes())?;
+                                lmq_cq
+                                    .last_update_ms
+                                    .store(msg.store_timestamp as u64, Ordering::Release);
+                                rebuilt_count += 1;
+                            }
                         }
                     }
                 }
@@ -5765,11 +5812,26 @@ fn dir_has_hidx_files(dir: &Path) -> bool {
 
 fn broker_err_to_common(err: BrokerError) -> RustMqError {
     match err {
-        BrokerError::InvalidArgument(msg) | BrokerError::InvalidReceiptHandle(msg) => {
-            RustMqError::Protocol(msg)
-        }
+        BrokerError::InvalidArgument(msg)
+        | BrokerError::InvalidReceiptHandle(msg)
+        | BrokerError::TopicNotExist(msg)
+        | BrokerError::NoPermission(msg) => RustMqError::Protocol(msg),
         other => RustMqError::Io(std::io::Error::other(other.to_string())),
     }
+}
+
+/// Collects all `commit_log_offset` values currently present in `cq` (used for non-monotonic
+/// `%LMQ%` ConsumeQueues during crash recovery).
+fn collect_consume_queue_offsets(cq: &FixedIndexLog<CONSUME_QUEUE_ENTRY_SIZE>) -> HashSet<i64> {
+    let min_idx = cq.min_index();
+    let max_idx = cq.next_index();
+    let mut offsets = HashSet::with_capacity(max_idx.saturating_sub(min_idx) as usize);
+    for idx in min_idx..max_idx {
+        if let Ok(raw) = cq.read(idx) {
+            offsets.insert(ConsumeQueueEntry::from_bytes(&raw).commit_log_offset);
+        }
+    }
+    offsets
 }
 
 /// Returns true iff appending `commit_log_offset` preserves strict monotonic ordering
@@ -5957,7 +6019,7 @@ mod tests {
         assert!(validate_topic_name("valid-topic_1").is_ok());
         assert!(validate_group_name("valid-group_1").is_ok());
 
-        // broker_err_to_common mapping.
+        // broker_err_to_common mapping (non-fatal semantic conflicts -> Protocol; storage -> Io).
         assert!(matches!(
             broker_err_to_common(BrokerError::InvalidArgument("a".into())),
             RustMqError::Protocol(_)
@@ -5968,6 +6030,14 @@ mod tests {
         ));
         assert!(matches!(
             broker_err_to_common(BrokerError::NoPermission("c".into())),
+            RustMqError::Protocol(_)
+        ));
+        assert!(matches!(
+            broker_err_to_common(BrokerError::TopicNotExist("d".into())),
+            RustMqError::Protocol(_)
+        ));
+        assert!(matches!(
+            broker_err_to_common(BrokerError::Internal("disk failure".into())),
             RustMqError::Io(_)
         ));
 
@@ -5980,7 +6050,8 @@ mod tests {
         assert!(parse_offset_key("offset/g1/t1/notint", "offset/").is_none());
         assert!(parse_offset_key("offset/noslash", "offset/").is_none());
 
-        // consume_queue_accepts_append enforces strict CommitLog offset monotonicity.
+        // consume_queue_accepts_append enforces strict CommitLog offset monotonicity, while
+        // collect_consume_queue_offsets tracks arbitrary non-monotonic `%LMQ%` offset sets.
         let dir = tempfile::tempdir().unwrap();
         let cq = FixedIndexLog::<CONSUME_QUEUE_ENTRY_SIZE>::open(dir.path(), 64).unwrap();
         assert!(consume_queue_accepts_append(&cq, 100));
@@ -5997,5 +6068,8 @@ mod tests {
         assert!(!consume_queue_accepts_append(&cq, 500)); // == last
         assert!(!consume_queue_accepts_append(&cq, 100)); // < last
         assert!(!consume_queue_accepts_append(&cq, 50)); // < first
+        let seen = collect_consume_queue_offsets(&cq);
+        assert_eq!(seen.len(), 5);
+        assert!(seen.contains(&100) && seen.contains(&500) && !seen.contains(&250));
     }
 }

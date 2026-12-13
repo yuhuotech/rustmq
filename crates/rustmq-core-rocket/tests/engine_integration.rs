@@ -2798,3 +2798,218 @@ async fn unchanged_consumer_offset_skips_redundant_replication_hook() {
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn r3_self_review_rocket_group_validation_batch_reencode_and_lmq_recovery() {
+    use rustmq_core_rocket::MessageExt;
+    use rustmq_core_rocket::constants::PROPERTY_INNER_MULTI_DISPATCH;
+    use rustmq_storage::{CONSUME_QUEUE_ENTRY_SIZE, ConsumeQueueEntry, FixedIndexLog};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = tempdir().unwrap();
+    let mut cfg = make_test_config(dir.path());
+    cfg.rocketmq.enable_lmq = true;
+    cfg.rocketmq.broker_listen_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19911);
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    // 1) upsert_subscription_group must reject out-of-range retry_queue_nums BEFORE persisting
+    //    to meta_kv, inserting into sub_groups, or emitting a replication command.
+    let repl_count = Arc::new(AtomicUsize::new(0));
+    let repl_counter = Arc::clone(&repl_count);
+    broker.set_meta_replication_hook(Some(Arc::new(move |_| {
+        repl_counter.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })));
+    let mut bad_group = SubscriptionGroupConfig::default_for_group("cg-invalid-retry");
+    bad_group.retry_queue_nums = 2000;
+    assert!(
+        matches!(
+            broker.upsert_subscription_group(bad_group),
+            Err(BrokerError::InvalidArgument(_))
+        ),
+        "retry_queue_nums > 1024 must be rejected up front"
+    );
+    assert!(
+        broker.get_subscription_group("cg-invalid-retry").is_none(),
+        "invalid subscription group must not be inserted into sub_groups"
+    );
+    assert_eq!(
+        repl_count.load(Ordering::SeqCst),
+        0,
+        "invalid subscription group must not emit replication commands"
+    );
+    broker.set_meta_replication_hook(None);
+
+    // 2) apply_replicated_command(ReplicateBatch) must re-encode mutated follower store_host &
+    //    local queue_offset into the follower CommitLog rather than writing unmodified leader bytes.
+    broker
+        .upsert_topic(TopicConfig::new("batch.repl.t", 1, 1))
+        .unwrap();
+    let leader_host = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99)), 10911);
+    let make_leader_wire = |body: &[u8], qoff: i64| -> Vec<u8> {
+        let msg = MessageExt {
+            topic: "batch.repl.t".into(),
+            queue_id: 0,
+            flag: 0,
+            queue_offset: qoff,
+            physical_offset: 9999,
+            sys_flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            store_timestamp: now_millis() as i64,
+            store_host: leader_host,
+            reconsume_times: 0,
+            prepared_transaction_offset: 0,
+            body: Bytes::copy_from_slice(body),
+            body_crc: 0,
+            properties: BTreeMap::new(),
+        };
+        msg.encode().unwrap().to_vec()
+    };
+    broker
+        .apply_replicated_command(RocketReplicatedCommand::ReplicateBatch {
+            topic: "batch.repl.t".into(),
+            queue_id: 0,
+            wire_messages: vec![
+                make_leader_wire(b"repl-0", 77),
+                make_leader_wire(b"repl-1", 88),
+            ],
+        })
+        .await
+        .unwrap();
+    let pulled = broker
+        .pull_message(PullMessageRequest {
+            consumer_group: "cg-repl".into(),
+            topic: "batch.repl.t".into(),
+            queue_id: 0,
+            queue_offset: 0,
+            max_msg_nums: 4,
+            sys_flag: 0,
+            commit_offset: -1,
+            suspend_timeout_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(pulled.messages.len(), 2);
+    assert_eq!(pulled.messages[0].queue_offset, 0);
+    assert_eq!(pulled.messages[1].queue_offset, 1);
+    assert_eq!(
+        pulled.messages[0].store_host, cfg.rocketmq.broker_listen_addr,
+        "replicated batch must persist follower store_host on disk"
+    );
+    assert_eq!(
+        pulled.messages[1].store_host, cfg.rocketmq.broker_listen_addr,
+        "replicated batch must persist follower store_host on disk"
+    );
+
+    // 3) Out-of-order `%LMQ%` ConsumeQueue entries must survive both retention GC and crash recovery.
+    broker
+        .upsert_topic(TopicConfig::new("lmq.src", 1, 1))
+        .unwrap();
+    let mut lmq_props = BTreeMap::new();
+    lmq_props.insert(PROPERTY_INNER_MULTI_DISPATCH.into(), "%LMQ%fanin".into());
+    let r1 = broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-lmq".into(),
+            topic: "lmq.src".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"lmq-m1"),
+            properties: lmq_props.clone(),
+        })
+        .await
+        .unwrap();
+    let r2 = broker
+        .put_message(PutMessageRequest {
+            producer_group: "pg-lmq".into(),
+            topic: "lmq.src".into(),
+            default_topic: None,
+            default_topic_queue_nums: None,
+            queue_id: Some(0),
+            sys_flag: 0,
+            flag: 0,
+            born_timestamp: now_millis() as i64,
+            born_host: born_addr(),
+            reconsume_times: 0,
+            body: Bytes::from_static(b"lmq-m2"),
+            properties: lmq_props,
+        })
+        .await
+        .unwrap();
+    assert!(r1.commit_log_offset < r2.commit_log_offset);
+
+    // Shut down, simulate a crash where `%LMQ%fanin` CQ only has the LATER physical offset (r2)
+    // written while the EARLIER physical offset (r1) was lost before CQ flush, and clear the clean
+    // shutdown marker so recovery scans CommitLog.
+    broker.shutdown().await.unwrap();
+    let lmq_cq_dir = dir
+        .path()
+        .join("rocketmq")
+        .join("consumequeue")
+        .join("%LMQ%fanin")
+        .join("0");
+    std::fs::remove_dir_all(&lmq_cq_dir).unwrap();
+    {
+        let cq = FixedIndexLog::<CONSUME_QUEUE_ENTRY_SIZE>::open(&lmq_cq_dir, 64).unwrap();
+        let entry_r2 = ConsumeQueueEntry {
+            commit_log_offset: r2.commit_log_offset,
+            size: 128,
+            tags_code: 0,
+        };
+        cq.append(&entry_r2.to_bytes()).unwrap();
+    }
+    storage
+        .meta_kv()
+        .delete(
+            rustmq_storage::KvNamespace::RocketMqMeta,
+            b"meta/clean_commit_offset",
+        )
+        .unwrap();
+    storage.shutdown().await.unwrap();
+    drop(broker);
+    drop(storage);
+
+    // Reopen broker: recovery MUST restore r1 into `%LMQ%fanin` even though r2 (higher offset)
+    // was already at the tail of `%LMQ%fanin`, and must NOT duplicate r2.
+    let storage2 = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker2 = RocketMqBroker::open(&cfg, Arc::clone(&storage2)).unwrap();
+    let _ = broker2
+        .run_retention_gc(Duration::from_secs(3600))
+        .await
+        .unwrap();
+
+    let lmq_pull = broker2
+        .pull_message(PullMessageRequest {
+            consumer_group: "cg-lmq".into(),
+            topic: "%LMQ%fanin".into(),
+            queue_id: 0,
+            queue_offset: 0,
+            max_msg_nums: 8,
+            sys_flag: 0,
+            commit_offset: -1,
+            suspend_timeout_ms: 0,
+            filter: SubscriptionFilter::Tag("*".into()),
+        })
+        .await
+        .unwrap();
+    let bodies: Vec<&[u8]> = lmq_pull.messages.iter().map(|m| m.body.as_ref()).collect();
+    assert_eq!(
+        bodies.len(),
+        2,
+        "non-monotonic %LMQ% recovery must restore r1 without duplicating r2; got {bodies:?}"
+    );
+    assert!(bodies.contains(&b"lmq-m1".as_slice()));
+    assert!(bodies.contains(&b"lmq-m2".as_slice()));
+
+    broker2.shutdown().await.unwrap();
+    storage2.shutdown().await.unwrap();
+}
