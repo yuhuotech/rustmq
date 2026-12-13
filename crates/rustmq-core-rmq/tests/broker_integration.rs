@@ -2504,3 +2504,135 @@ async fn o1_prefetch_counters_and_versioned_policy_cache_invalidation() {
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn r3_self_review_rmq_cyclic_e2e_linear_time_and_quorum_zero_ttl_slow_commit() {
+    use rustmq_core_rmq::{ChannelEvent, ConsumeOptions};
+
+    let dir = tempdir().unwrap();
+    let (storage, broker) = open_test_broker(dir.path());
+
+    // 1) K_13 complete directed cyclic E2E graph (13 mutually bound exchanges) MUST resolve in O(V+E),
+    //    NOT O(N!) factorial time!
+    for i in 0..13 {
+        broker
+            .declare_exchange(
+                Some("guest"),
+                "/",
+                &format!("k13-{i}"),
+                ExchangeDeclareOptions {
+                    exchange_type: "fanout".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    for i in 0..13 {
+        for j in 0..13 {
+            if i != j {
+                broker
+                    .bind_exchange(
+                        Some("guest"),
+                        "/",
+                        &format!("k13-{j}"),
+                        &format!("k13-{i}"),
+                        "",
+                        FieldTable::new(),
+                    )
+                    .unwrap();
+            }
+        }
+    }
+    let start = std::time::Instant::now();
+    let out = broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: "k13-0".into(),
+                routing_key: String::new(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"cycle-test"),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!out.routed);
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(200),
+        "K_13 cyclic E2E routing must run in linear time, took {:?}",
+        start.elapsed()
+    );
+
+    // 2) Quorum queue with x-message-ttl=0 and slow quorum_commit_hook (>=15ms) must still deliver
+    //    immediately to a waiting consumer without expiring before Phase 3 dispatch!
+    let mut qq_args = FieldTable::new();
+    qq_args.insert("x-queue-type".into(), FieldValue::LongString("quorum".into()));
+    qq_args.insert("x-message-ttl".into(), FieldValue::LongInt(0));
+    broker
+        .declare_queue(
+            None,
+            Some("guest"),
+            "/",
+            "qq-zero-ttl",
+            QueueDeclareOptions {
+                durable: true,
+                arguments: qq_args,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker.set_quorum_commit_hook(Some(Arc::new(|_cmd| {
+        Box::pin(async {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            Ok(())
+        })
+    })));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let conn = broker.register_connection(ConnectionRegistration {
+        vhost: "/".into(),
+        user: "guest".into(),
+        peer_host: "127.0.0.1".into(),
+        peer_port: 50003,
+        client_properties: FieldTable::new(),
+        frame_max: 131072,
+        heartbeat: 60,
+    });
+    broker.open_channel(conn, 1, tx).unwrap();
+    broker
+        .basic_consume(
+            conn,
+            1,
+            ConsumeOptions {
+                queue: "qq-zero-ttl".into(),
+                consumer_tag: "ctag-z".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "qq-zero-ttl".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"instant"),
+            },
+        )
+        .await
+        .unwrap();
+    match rx.try_recv() {
+        Ok((_, _, ChannelEvent::Deliver(d))) => assert_eq!(d.body, Bytes::from_static(b"instant")),
+        other => panic!("quorum TTL=0 message must deliver immediately despite slow quorum_hook, got {other:?}"),
+    }
+    broker.set_quorum_commit_hook(None);
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

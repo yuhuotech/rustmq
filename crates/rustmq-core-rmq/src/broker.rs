@@ -634,15 +634,16 @@ impl BrokerState {
         memo: &mut HashMap<String, bool>,
         target_set: &mut HashSet<String>,
         target_queues: &mut Vec<String>,
-    ) -> (bool, bool) {
+    ) -> bool {
         if let Some(&cached_matched) = memo.get(exchange_name) {
-            // Already fully explored via another branch of a diamond E2E graph: reuse its match
-            // outcome so the sibling branch does not spuriously fire its alternate-exchange.
-            return (cached_matched, false);
+            // Already fully explored (including via another branch of a diamond E2E graph):
+            // reuse its match outcome in O(1) so sibling branches do not spuriously fire
+            // alternate-exchange AND cyclic graphs stay strictly O(V + E).
+            return cached_matched;
         }
         if !visiting.insert(exchange_name.to_owned()) {
             // True cycle in Exchange-to-Exchange bindings or alternate-exchange chain.
-            return (false, true);
+            return false;
         }
         let Some(ex_meta) = self
             .exchanges
@@ -650,11 +651,11 @@ impl BrokerState {
             .map(|e| e.meta.clone())
         else {
             visiting.remove(exchange_name);
-            return (false, false);
+            memo.insert(exchange_name.to_owned(), false);
+            return false;
         };
 
         let mut matched_any = false;
-        let mut hit_cycle = false;
 
         // Default exchange "" routes directly to the queue whose name equals any routing key.
         if exchange_name.is_empty() {
@@ -788,7 +789,7 @@ impl BrokerState {
             }
 
             for next_ex in matched_exchanges {
-                let (child_matched, child_cycle) = self.traverse_exchange(
+                if self.traverse_exchange(
                     vhost,
                     &next_ex,
                     routing_keys,
@@ -797,12 +798,8 @@ impl BrokerState {
                     memo,
                     target_set,
                     target_queues,
-                );
-                if child_matched {
+                ) {
                     matched_any = true;
-                }
-                if child_cycle {
-                    hit_cycle = true;
                 }
             }
         }
@@ -810,8 +807,7 @@ impl BrokerState {
         // Alternate exchange fallback ONLY if this exchange matched zero queues (even deduplicated ones).
         if !matched_any
             && let Some(ae) = self.alternate_exchange(vhost, &ex_meta)
-        {
-            let (ae_matched, ae_cycle) = self.traverse_exchange(
+            && self.traverse_exchange(
                 vhost,
                 &ae,
                 routing_keys,
@@ -820,19 +816,15 @@ impl BrokerState {
                 memo,
                 target_set,
                 target_queues,
-            );
-            if ae_matched {
-                matched_any = true;
-            }
-            if ae_cycle {
-                hit_cycle = true;
-            }
+            )
+        {
+            matched_any = true;
         }
         visiting.remove(exchange_name);
-        if !hit_cycle {
-            memo.insert(exchange_name.to_owned(), matched_any);
-        }
-        (matched_any, hit_cycle)
+        // Unconditionally memoize each completed exchange so every exchange is expanded at most
+        // once (strict O(V + E), immune to exponential/factorial blowup on cyclic E2E graphs).
+        memo.insert(exchange_name.to_owned(), matched_any);
+        matched_any
     }
 }
 
@@ -1993,6 +1985,9 @@ impl RabbitMqBroker {
                 conn.exclusive_queues.retain(|(v, _)| v != name);
             }
             state.pending_dead_letters.retain(|dl| dl.vhost != name);
+            state
+                .pending_replicated_cmds
+                .retain(|cmd| rmq_command_vhost(cmd) != Some(name));
 
             let perm_keys: Vec<_> = state
                 .permissions
@@ -2881,7 +2876,14 @@ impl RabbitMqBroker {
         }
 
         for qname in affected_queues {
-            self.dispatch_queue_locked(state, &ch.vhost, &qname, events);
+            self.dispatch_queue_locked_inner(
+                state,
+                &ch.vhost,
+                &qname,
+                now_millis(),
+                replicate,
+                events,
+            );
         }
     }
 
@@ -3879,6 +3881,19 @@ impl RabbitMqBroker {
         let mut events = Vec::new();
         let repl_cmds = {
             let mut state = self.state.lock();
+            let still_live = !stream.is_deleted()
+                && self
+                    .streams
+                    .read()
+                    .get(&(vhost.to_owned(), queue.to_owned()))
+                    .is_some_and(|cur| cur.instance_id() == stream.instance_id());
+            if !still_live {
+                return Err(AmqpError::not_found(
+                    60,
+                    40,
+                    format!("NOT_FOUND - stream queue '{queue}' in vhost '{vhost}' was deleted"),
+                ));
+            }
             if let Some(q) = state.queues.get_mut(&(vhost.to_owned(), queue.to_owned())) {
                 q.messages_published += 1;
                 q.touch();
@@ -4023,6 +4038,22 @@ impl RabbitMqBroker {
         let stream = self.get_stream_log(vhost, queue, 60, 40)?;
         let _dedup_guard = stream.pub_dedup_lock().lock().await;
 
+        // Verify this stream instance is still live BEFORE reading KV sequence state so a
+        // deleted stream can never observe a recreated stream's newer sequence and return Ok(false).
+        let still_live_pre = !stream.is_deleted()
+            && self
+                .streams
+                .read()
+                .get(&(vhost.to_owned(), queue.to_owned()))
+                .is_some_and(|cur| cur.instance_id() == stream.instance_id());
+        if !still_live_pre {
+            return Err(AmqpError::not_found(
+                60,
+                40,
+                format!("NOT_FOUND - stream queue '{queue}' in vhost '{vhost}' was deleted"),
+            ));
+        }
+
         let key = key_stream_pub_seq(vhost, queue, publisher_ref);
         let prev_seq = self
             .kv
@@ -4098,6 +4129,19 @@ impl RabbitMqBroker {
     pub fn stream_subscribe_notify(&self, vhost: &str, queue: &str) -> RmqResult<Arc<Notify>> {
         let stream = self.get_stream_log(vhost, queue, 60, 20)?;
         Ok(stream.notify_handle())
+    }
+
+    /// Atomically resolves `spec` and returns `(resolved_offset, notify, instance_id)` from the
+    /// exact same `Arc<StreamQueueLog>` instance, preventing subscribe-time delete-and-recreate races.
+    pub fn stream_subscribe_snapshot(
+        &self,
+        vhost: &str,
+        queue: &str,
+        spec: StreamOffsetSpec,
+    ) -> RmqResult<(u64, Arc<Notify>, u64)> {
+        let stream = self.get_stream_log(vhost, queue, 60, 20)?;
+        let offset = stream.resolve_offset(spec)?;
+        Ok((offset, stream.notify_handle(), stream.instance_id()))
     }
 
     /// Returns the monotonic instance ID of the currently live `StreamQueueLog` for `(vhost, queue)`,
@@ -5931,6 +5975,19 @@ impl RabbitMqBroker {
                                     ))
                             {
                                 rejected_any = true;
+                                // If Phase 1.5 already committed `pre_id` to Raft followers before
+                                // a concurrent requeue or policy change filled the queue, emit a
+                                // compensating Ack so followers discard the rejected entry too.
+                                if quorum_committed.contains(qname)
+                                    && track_repl
+                                    && let Some(&(pre_id, _)) = quorum_prealloc.get(qname)
+                                {
+                                    state.pending_replicated_cmds.push(RmqCommand::Ack {
+                                        vhost: vhost.to_owned(),
+                                        queue: qname.clone(),
+                                        message_id: pre_id,
+                                    });
+                                }
                                 if limits.overflow == OverflowBehavior::RejectPublishDlx
                                     && let Some(dlx) = &limits.dlx
                                 {
@@ -5961,7 +6018,15 @@ impl RabbitMqBroker {
                             };
                             let (msg_id, expire_at_ms) =
                                 if let Some(&(pre_id, pre_exp)) = quorum_prealloc.get(qname) {
-                                    (pre_id, pre_exp)
+                                    // For TTL=0, anchor expiry to Phase 3 `now_ms` so a >=1ms
+                                    // `quorum_hook` commit never expires the message before
+                                    // immediate delivery to a waiting consumer.
+                                    let exp = if effective_ttl == Some(0) {
+                                        Some(now_ms)
+                                    } else {
+                                        pre_exp
+                                    };
+                                    (pre_id, exp)
                                 } else {
                                     (
                                         self.next_msg_id.fetch_add(1, Ordering::Relaxed),
@@ -6322,7 +6387,14 @@ impl RabbitMqBroker {
                 limits.max_priority,
             );
             q.messages_published += 1;
-            self.dispatch_queue_locked(&mut state, vhost, queue, &mut events);
+            self.dispatch_queue_locked_inner(
+                &mut state,
+                vhost,
+                queue,
+                now_ms,
+                false,
+                &mut events,
+            );
         }
         drop(disk_guard);
         flush_events(events);
@@ -6443,6 +6515,9 @@ impl RabbitMqBroker {
                                 message_id: msg_id,
                             });
                         }
+                        let repl_cmds = std::mem::take(&mut state.pending_replicated_cmds);
+                        drop(state);
+                        self.flush_replicated_cmds(repl_cmds);
                         return Err(e);
                     }
                 };
@@ -6866,6 +6941,9 @@ impl RabbitMqBroker {
                             message_id: msg_id,
                         });
                     }
+                    let repl_cmds = std::mem::take(&mut state.pending_replicated_cmds);
+                    drop(state);
+                    self.flush_replicated_cmds(repl_cmds);
                     return Err(err);
                 }
             }
@@ -7374,7 +7452,7 @@ impl RabbitMqBroker {
         queue_name: &str,
         events: &mut Vec<OutboundEvent>,
     ) {
-        self.dispatch_queue_locked_at(state, vhost, queue_name, now_millis(), events);
+        self.dispatch_queue_locked_inner(state, vhost, queue_name, now_millis(), true, events);
     }
 
     fn dispatch_queue_locked_at(
@@ -7383,6 +7461,18 @@ impl RabbitMqBroker {
         vhost: &str,
         queue_name: &str,
         now_ms: u64,
+        events: &mut Vec<OutboundEvent>,
+    ) {
+        self.dispatch_queue_locked_inner(state, vhost, queue_name, now_ms, true, events);
+    }
+
+    fn dispatch_queue_locked_inner(
+        &self,
+        state: &mut BrokerState,
+        vhost: &str,
+        queue_name: &str,
+        now_ms: u64,
+        replicate: bool,
         events: &mut Vec<OutboundEvent>,
     ) {
         let is_stream = state
@@ -7405,7 +7495,7 @@ impl RabbitMqBroker {
         let Some(limits) = state.effective_queue_limits(vhost, queue_name) else {
             return;
         };
-        let track_repl = self.has_replication_hook();
+        let track_repl = replicate && self.has_replication_hook();
         let mut kv_deletes = Vec::new();
         let mut repl_acks = Vec::new();
 
@@ -8449,13 +8539,33 @@ fn stage_stream_log_tombstone(
 ) -> Arc<StreamQueueLog> {
     let dir = slog.dir().to_path_buf();
     let tombstone = streams_dir.join(format!(".deleting-{}", Uuid::new_v4().simple()));
-    let target = if fs::rename(&dir, &tombstone).is_ok() {
-        tombstone
-    } else {
-        dir
-    };
-    slog.mark_deleted(Some(target));
+    // Only schedule recursive cleanup for a uniquely renamed tombstone path — NEVER fall back to
+    // removing the live `dir`, which could wipe a newly recreated stream of the same name.
+    let target = fs::rename(&dir, &tombstone).ok().map(|()| tombstone);
+    slog.mark_deleted(target);
     slog
+}
+
+fn rmq_command_vhost(cmd: &RmqCommand) -> Option<&str> {
+    match cmd {
+        RmqCommand::CreateVHost(m) => Some(m.name.as_str()),
+        RmqCommand::DeleteVHost { name } => Some(name.as_str()),
+        RmqCommand::PutUser(_) | RmqCommand::DeleteUser { .. } => None,
+        RmqCommand::SetPermission(m) => Some(m.vhost.as_str()),
+        RmqCommand::DeletePermission { vhost, .. } => Some(vhost.as_str()),
+        RmqCommand::PutPolicy(m) => Some(m.vhost.as_str()),
+        RmqCommand::DeletePolicy { vhost, .. } => Some(vhost.as_str()),
+        RmqCommand::DeclareExchange(m) => Some(m.vhost.as_str()),
+        RmqCommand::DeleteExchange { vhost, .. } => Some(vhost.as_str()),
+        RmqCommand::DeclareQueue(m) => Some(m.vhost.as_str()),
+        RmqCommand::DeleteQueue { vhost, .. } => Some(vhost.as_str()),
+        RmqCommand::PurgeQueue { vhost, .. } => Some(vhost.as_str()),
+        RmqCommand::Bind(m) => Some(m.vhost.as_str()),
+        RmqCommand::Unbind { vhost, .. } => Some(vhost.as_str()),
+        RmqCommand::Enqueue { vhost, .. } => Some(vhost.as_str()),
+        RmqCommand::Ack { vhost, .. } => Some(vhost.as_str()),
+        RmqCommand::Nack { vhost, .. } => Some(vhost.as_str()),
+    }
 }
 
 /// Releases the broker's `StreamQueueLog` references off the global broker mutex so `Drop`
