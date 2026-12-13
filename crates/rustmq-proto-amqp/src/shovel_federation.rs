@@ -19,7 +19,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::codec::{
-    BASIC_CLASS_ID, ContentHeader, decode_content_header, encode_content_header,
+    BASIC_CLASS_ID, ContentHeader, decode_content_header, encode_content_header_parts,
 };
 use crate::frame::{
     AMQP_PROTOCOL_HEADER, FRAME_BODY, FRAME_HEADER, FRAME_HEARTBEAT, FRAME_METHOD, FrameReadError,
@@ -682,12 +682,12 @@ impl AmqpClient {
             &RawFrame::method(LINK_CHANNEL_ID, method.encode()),
         )
         .await?;
-        let hdr = encode_content_header(&ContentHeader {
-            class_id: BASIC_CLASS_ID,
-            weight: 0,
-            body_size: body.len() as u64,
-            properties: properties.clone(),
-        });
+        let hdr = encode_content_header_parts(
+            BASIC_CLASS_ID,
+            0,
+            body.len() as u64,
+            properties,
+        );
         Self::write_frame_timed(&mut self.writer, &RawFrame::header(LINK_CHANNEL_ID, hdr)).await?;
         for bf in split_body_frames(LINK_CHANNEL_ID, body, self.frame_max) {
             Self::write_frame_timed(&mut self.writer, &bf).await?;

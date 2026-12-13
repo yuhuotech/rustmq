@@ -129,9 +129,51 @@ struct ChannelRuntime {
     tx_bytes: usize,
     next_delivery_tag: u64,
     unacked: BTreeMap<u64, UnackedEntry>,
+    /// O(1) total unacked payload bytes across all deliveries on this channel.
+    unacked_bytes: usize,
+    /// O(1) per-consumer `(unacked_count, unacked_bytes)` replacing O(P) scans during dispatch.
+    consumer_unacked: HashMap<String, (usize, usize)>,
     consumers: HashMap<String, String>,
     direct_reply_queue: Option<String>,
     event_tx: mpsc::UnboundedSender<(u16, u64, ChannelEvent)>,
+}
+
+impl ChannelRuntime {
+    fn insert_unacked(&mut self, delivery_tag: u64, entry: UnackedEntry) {
+        let bytes = entry.item.storage.body_len();
+        self.unacked_bytes = self.unacked_bytes.saturating_add(bytes);
+        if !entry.consumer_tag.is_empty() {
+            let slot = self
+                .consumer_unacked
+                .entry(entry.consumer_tag.clone())
+                .or_insert((0, 0));
+            slot.0 += 1;
+            slot.1 = slot.1.saturating_add(bytes);
+        }
+        if let Some(prev) = self.unacked.insert(delivery_tag, entry) {
+            self.dec_unacked_stats(&prev);
+        }
+    }
+
+    fn dec_unacked_stats(&mut self, entry: &UnackedEntry) {
+        let bytes = entry.item.storage.body_len();
+        self.unacked_bytes = self.unacked_bytes.saturating_sub(bytes);
+        if !entry.consumer_tag.is_empty()
+            && let Some(slot) = self.consumer_unacked.get_mut(&entry.consumer_tag)
+        {
+            slot.0 = slot.0.saturating_sub(1);
+            slot.1 = slot.1.saturating_sub(bytes);
+            if slot.0 == 0 {
+                self.consumer_unacked.remove(&entry.consumer_tag);
+            }
+        }
+    }
+
+    fn take_all_unacked(&mut self) -> BTreeMap<u64, UnackedEntry> {
+        self.unacked_bytes = 0;
+        self.consumer_unacked.clear();
+        std::mem::take(&mut self.unacked)
+    }
 }
 
 struct DelayedItem {
@@ -178,6 +220,8 @@ struct BrokerState {
     jwt_grants: HashMap<String, VerifiedJwt>,
     /// Key: `(vhost, policy_name)`
     policies: BTreeMap<(String, String), PolicyMeta>,
+    /// Monotonic version incremented whenever `policies` changes, invalidating per-queue limit caches.
+    policy_version: u64,
     /// Key: `(component, vhost, name)`
     parameters: BTreeMap<(String, String, String), RuntimeParameter>,
     /// Key: `(vhost, exchange_name)`
@@ -207,6 +251,7 @@ impl BrokerState {
             permissions: BTreeMap::new(),
             jwt_grants: HashMap::new(),
             policies: BTreeMap::new(),
+            policy_version: 1,
             parameters: BTreeMap::new(),
             exchanges: BTreeMap::new(),
             queues: BTreeMap::new(),
@@ -286,10 +331,26 @@ impl BrokerState {
         best
     }
 
-    fn effective_queue_limits(&self, vhost: &str, queue_name: &str) -> Option<EffectiveQueueLimits> {
-        let q = self.queues.get(&(vhost.to_owned(), queue_name.to_owned()))?;
-        let policy = self.matching_policy(vhost, queue_name, "queues", Some(q.meta.queue_type));
-        Some(EffectiveQueueLimits::compute(&q.meta, policy))
+    fn effective_queue_limits(
+        &mut self,
+        vhost: &str,
+        queue_name: &str,
+    ) -> Option<EffectiveQueueLimits> {
+        let key = (vhost.to_owned(), queue_name.to_owned());
+        let policy_ver = self.policy_version;
+        if let Some(q) = self.queues.get(&key)
+            && let Some((ver, ref limits)) = q.cached_limits
+            && ver == policy_ver
+        {
+            return Some(limits.clone());
+        }
+        let q_meta = self.queues.get(&key)?.meta.clone();
+        let policy = self.matching_policy(vhost, queue_name, "queues", Some(q_meta.queue_type));
+        let computed = EffectiveQueueLimits::compute(&q_meta, policy);
+        if let Some(q) = self.queues.get_mut(&key) {
+            q.cached_limits = Some((policy_ver, computed.clone()));
+        }
+        Some(computed)
     }
 
     fn alternate_exchange(&self, vhost: &str, exchange: &ExchangeMeta) -> Option<String> {
@@ -1950,9 +2011,13 @@ impl RabbitMqBroker {
                 .filter(|(v, _)| v == name)
                 .cloned()
                 .collect();
+            let removed_policies = !pol_keys.is_empty();
             for (v, p) in pol_keys {
                 state.policies.remove(&(v.clone(), p.clone()));
                 kv_ops.push(del_meta_op(key_policy(&v, &p)));
+            }
+            if removed_policies {
+                state.policy_version = state.policy_version.wrapping_add(1);
             }
 
             let param_keys: Vec<_> = state
@@ -2310,6 +2375,7 @@ impl RabbitMqBroker {
             state
                 .policies
                 .insert((policy.vhost.clone(), policy.name.clone()), policy.clone());
+            state.policy_version = state.policy_version.wrapping_add(1);
         }
         if replicate {
             self.emit_replication(RmqCommand::PutPolicy(policy))?;
@@ -2333,6 +2399,7 @@ impl RabbitMqBroker {
             }
             self.kv
                 .write_batch(&[del_meta_op(key_policy(vhost, name))])?;
+            state.policy_version = state.policy_version.wrapping_add(1);
             true
         };
         if replicate && existed {
@@ -2582,6 +2649,8 @@ impl RabbitMqBroker {
                 tx_bytes: 0,
                 next_delivery_tag: 1,
                 unacked: BTreeMap::new(),
+                unacked_bytes: 0,
+                consumer_unacked: HashMap::new(),
                 consumers: HashMap::new(),
                 direct_reply_queue: None,
                 event_tx,
@@ -6407,7 +6476,7 @@ impl RabbitMqBroker {
                         repl_acks.push(item.msg_id);
                     }
                 } else {
-                    ch.unacked.insert(
+                    ch.insert_unacked(
                         delivery_tag,
                         UnackedEntry {
                             queue_name: queue.to_owned(),
@@ -7193,7 +7262,7 @@ impl RabbitMqBroker {
                 let Some(ch) = state.channels.get_mut(&(conn_id, channel_id)) else {
                     return Err(AmqpError::channel_error(60, 110, "channel not open"));
                 };
-                (ch.vhost.clone(), std::mem::take(&mut ch.unacked))
+                (ch.vhost.clone(), ch.take_all_unacked())
             };
 
             let track_repl = self.has_replication_hook();
@@ -7357,25 +7426,42 @@ impl RabbitMqBroker {
                 )
             };
 
-            // Collect all consumers currently eligible to accept a delivery (respecting QoS + SAC).
-            let mut ready_consumers: Vec<(usize, ConsumerEntry)> = Vec::new();
+            // Collect lightweight Copy descriptors of consumers currently eligible to accept a
+            // delivery (avoiding per-message deep clones of ConsumerEntry + FieldTable).
+            #[derive(Clone, Copy)]
+            struct ReadyConsumer {
+                idx: usize,
+                connection_id: u64,
+                channel_id: u16,
+                no_local: bool,
+                no_ack: bool,
+                priority: i32,
+            }
+            let mut ready_consumers: Vec<ReadyConsumer> = Vec::new();
             {
                 let q = &state.queues[&(vhost.to_owned(), queue_name.to_owned())];
                 for step in 0..consumer_count {
                     let idx = (start_idx + step) % consumer_count;
                     let consumer = &q.consumers[idx];
                     if limits.single_active_consumer {
-                        let key = (
-                            consumer.connection_id,
-                            consumer.channel_id,
-                            consumer.consumer_tag.clone(),
-                        );
-                        if active_key.as_ref() != Some(&key) {
+                        let matches_active = active_key.as_ref().is_some_and(|(cid, chid, tag)| {
+                            *cid == consumer.connection_id
+                                && *chid == consumer.channel_id
+                                && tag == &consumer.consumer_tag
+                        });
+                        if !matches_active {
                             continue;
                         }
                     }
                     if consumer_can_accept(state, consumer) {
-                        ready_consumers.push((idx, consumer.clone()));
+                        ready_consumers.push(ReadyConsumer {
+                            idx,
+                            connection_id: consumer.connection_id,
+                            channel_id: consumer.channel_id,
+                            no_local: consumer.no_local,
+                            no_ack: consumer.no_ack,
+                            priority: consumer.priority,
+                        });
                     }
                 }
             }
@@ -7384,7 +7470,7 @@ impl RabbitMqBroker {
                 break;
             }
 
-            let any_no_local = ready_consumers.iter().any(|(_, c)| c.no_local);
+            let any_no_local = ready_consumers.iter().any(|c| c.no_local);
 
             // Pop highest-priority non-expired message deliverable to at least one ready consumer.
             // Queue expired DLX items into `pending_dead_letters` instead of pushing back to front
@@ -7473,7 +7559,7 @@ impl RabbitMqBroker {
                     if candidate.expire_at_ms.is_some_and(|exp| exp <= now_ms) {
                         return false;
                     }
-                    ready_consumers.iter().any(|(_, c)| {
+                    ready_consumers.iter().any(|c| {
                         !(c.no_local && candidate.origin_connection_id == Some(c.connection_id))
                     })
                 })
@@ -7485,17 +7571,17 @@ impl RabbitMqBroker {
 
             // Choose highest x-priority eligible consumer for this item; round-robin order is
             // already preserved in `ready_consumers` starting at `start_idx`.
-            let Some((chosen_idx, consumer)) = ready_consumers
+            let Some(chosen) = ready_consumers
                 .iter()
-                .filter(|(_, c)| !(c.no_local && item.origin_connection_id == Some(c.connection_id)))
-                .max_by(|(idx_a, ca), (idx_b, cb)| {
+                .filter(|c| !(c.no_local && item.origin_connection_id == Some(c.connection_id)))
+                .max_by(|ca, cb| {
                     ca.priority.cmp(&cb.priority).then_with(|| {
-                        let dist_a = (*idx_a + consumer_count - start_idx) % consumer_count;
-                        let dist_b = (*idx_b + consumer_count - start_idx) % consumer_count;
+                        let dist_a = (ca.idx + consumer_count - start_idx) % consumer_count;
+                        let dist_b = (cb.idx + consumer_count - start_idx) % consumer_count;
                         dist_b.cmp(&dist_a)
                     })
                 })
-                .cloned()
+                .copied()
             else {
                 if let Some(q) = state
                     .queues
@@ -7505,6 +7591,13 @@ impl RabbitMqBroker {
                 }
                 break;
             };
+            let chosen_idx = chosen.idx;
+            let chosen_tag = state
+                .queues
+                .get(&(vhost.to_owned(), queue_name.to_owned()))
+                .and_then(|q| q.consumers.get(chosen_idx))
+                .map(|c| c.consumer_tag.clone())
+                .unwrap_or_default();
 
             let Ok((mut properties, body)) = self.load_storage_payload(&item.storage) else {
                 warn!(
@@ -7535,7 +7628,7 @@ impl RabbitMqBroker {
             let delivery_tag = {
                 let Some(ch) = state
                     .channels
-                    .get_mut(&(consumer.connection_id, consumer.channel_id))
+                    .get_mut(&(chosen.connection_id, chosen.channel_id))
                 else {
                     if let Some(q) = state
                         .queues
@@ -7550,7 +7643,7 @@ impl RabbitMqBroker {
                 ch.next_delivery_tag += 1;
 
                 let delivered = DeliveredMessage {
-                    consumer_tag: consumer.consumer_tag.clone(),
+                    consumer_tag: chosen_tag.clone(),
                     delivery_tag: dtag,
                     redelivered: item.redelivered,
                     exchange: item.exchange.clone(),
@@ -7561,7 +7654,7 @@ impl RabbitMqBroker {
                     message_id: item.msg_id,
                 };
 
-                if consumer.no_ack {
+                if chosen.no_ack {
                     if item.persisted_in_kv {
                         kv_deletes.push(del_qmsg_op(vhost, queue_name, item.msg_id));
                     }
@@ -7569,12 +7662,12 @@ impl RabbitMqBroker {
                         repl_acks.push(item.msg_id);
                     }
                 } else {
-                    ch.unacked.insert(
+                    ch.insert_unacked(
                         dtag,
                         UnackedEntry {
                             queue_name: queue_name.to_owned(),
                             queue_instance_id,
-                            consumer_tag: consumer.consumer_tag.clone(),
+                            consumer_tag: chosen_tag,
                             item,
                         },
                     );
@@ -7583,7 +7676,7 @@ impl RabbitMqBroker {
                 events.push((
                     ch.event_tx.clone(),
                     (
-                        consumer.channel_id,
+                        chosen.channel_id,
                         ch.generation,
                         ChannelEvent::Deliver(delivered),
                     ),
@@ -7597,7 +7690,7 @@ impl RabbitMqBroker {
                 .get_mut(&(vhost.to_owned(), queue_name.to_owned()))
             {
                 q.messages_delivered += 1;
-                if !consumer.no_ack {
+                if !chosen.no_ack {
                     q.unacked_count += 1;
                 }
                 if !q.consumers.is_empty() {
@@ -7694,7 +7787,7 @@ impl RabbitMqBroker {
                 };
 
                 if !consumer.no_ack {
-                    ch.unacked.insert(
+                    ch.insert_unacked(
                         dtag,
                         UnackedEntry {
                             queue_name: queue_name.to_owned(),
@@ -8470,14 +8563,11 @@ fn consumer_can_accept(state: &BrokerState, consumer: &ConsumerEntry) -> bool {
     }
 
     if consumer.prefetch_count > 0 || consumer.prefetch_size > 0 {
-        let mut c_count = 0usize;
-        let mut c_bytes = 0usize;
-        for u in ch.unacked.values() {
-            if u.consumer_tag == consumer.consumer_tag {
-                c_count += 1;
-                c_bytes += u.item.storage.body_len();
-            }
-        }
+        let (c_count, c_bytes) = ch
+            .consumer_unacked
+            .get(&consumer.consumer_tag)
+            .copied()
+            .unwrap_or((0, 0));
         if consumer.prefetch_count > 0 && c_count >= usize::from(consumer.prefetch_count) {
             return false;
         }
@@ -8489,15 +8579,8 @@ fn consumer_can_accept(state: &BrokerState, consumer: &ConsumerEntry) -> bool {
     if ch.global_prefetch_count > 0 && ch.unacked.len() >= usize::from(ch.global_prefetch_count) {
         return false;
     }
-    if ch.global_prefetch_size > 0 {
-        let total_bytes: usize = ch
-            .unacked
-            .values()
-            .map(|u| u.item.storage.body_len())
-            .sum();
-        if total_bytes >= ch.global_prefetch_size as usize {
-            return false;
-        }
+    if ch.global_prefetch_size > 0 && ch.unacked_bytes >= ch.global_prefetch_size as usize {
+        return false;
     }
 
     true
@@ -8540,12 +8623,16 @@ fn take_unacked_entries(
         let mut out = Vec::with_capacity(keys.len());
         for k in keys {
             if let Some(e) = ch.unacked.remove(&k) {
+                ch.dec_unacked_stats(&e);
                 out.push(e);
             }
         }
         out
+    } else if let Some(e) = ch.unacked.remove(&delivery_tag) {
+        ch.dec_unacked_stats(&e);
+        vec![e]
     } else {
-        ch.unacked.remove(&delivery_tag).into_iter().collect()
+        Vec::new()
     }
 }
 

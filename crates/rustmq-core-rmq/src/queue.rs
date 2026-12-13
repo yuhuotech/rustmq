@@ -470,6 +470,9 @@ pub struct QueueRuntime {
     /// `x-overflow: reject-publish` limits to eliminate concurrent TOCTOU split-brain.
     pub pending_quorum_enqueues: usize,
     pub pending_quorum_bytes: usize,
+    /// Cached `(policy_version, EffectiveQueueLimits)` so hot-path publish/dispatch/GC ticks
+    /// avoid re-running policy regex matching until a policy mutation bumps `policy_version`.
+    pub cached_limits: Option<(u64, EffectiveQueueLimits)>,
     pub consumers: Vec<ConsumerEntry>,
     pub next_consumer_idx: usize,
     pub had_consumers: bool,
@@ -493,6 +496,7 @@ impl QueueRuntime {
             unacked_count: 0,
             pending_quorum_enqueues: 0,
             pending_quorum_bytes: 0,
+            cached_limits: None,
             consumers: Vec::new(),
             next_consumer_idx: 0,
             had_consumers: false,

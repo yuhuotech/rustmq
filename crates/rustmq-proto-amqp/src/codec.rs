@@ -441,12 +441,23 @@ pub struct ContentHeader {
 }
 
 pub fn encode_content_header(header: &ContentHeader) -> Bytes {
-    let mut w = WireWriter::with_capacity(64);
-    w.write_u16(header.class_id);
-    w.write_u16(header.weight);
-    w.write_u64(header.body_size);
+    encode_content_header_parts(header.class_id, header.weight, header.body_size, &header.properties)
+}
 
-    let p = &header.properties;
+/// Encodes an AMQP 0-9-1 Content Header frame payload by borrowing `properties` directly,
+/// avoiding deep cloning `BasicProperties` and its `FieldTable` headers on the delivery hot path.
+pub fn encode_content_header_parts(
+    class_id: u16,
+    weight: u16,
+    body_size: u64,
+    properties: &BasicProperties,
+) -> Bytes {
+    let mut w = WireWriter::with_capacity(64);
+    w.write_u16(class_id);
+    w.write_u16(weight);
+    w.write_u64(body_size);
+
+    let p = properties;
     let mut flags: u16 = 0;
     if p.content_type.is_some() {
         flags |= FLAG_CONTENT_TYPE;

@@ -246,6 +246,30 @@ impl RemotingCommand {
 
     /// Decodes a Remoting frame given the payload AFTER the 4-byte `total_len` prefix.
     pub fn decode_payload(payload: &[u8]) -> Result<Self> {
+        let (serialize_type, header_len) = Self::parse_payload_header_prefix(payload)?;
+        let header_slice = &payload[4..4 + header_len];
+        let body = Bytes::copy_from_slice(&payload[4 + header_len..]);
+
+        match serialize_type {
+            SerializeType::Json => Self::decode_json_header(header_slice, body),
+            SerializeType::RocketMq => Self::decode_rocketmq_header(header_slice, body),
+        }
+    }
+
+    /// Zero-copy variant of `decode_payload` that slices the message `body` directly out of
+    /// owned `Bytes` without an extra allocation or memcpy on the Remoting read hot path.
+    pub fn decode_payload_bytes(payload: Bytes) -> Result<Self> {
+        let (serialize_type, header_len) = Self::parse_payload_header_prefix(&payload)?;
+        let body = payload.slice(4 + header_len..);
+        let header_slice = &payload[4..4 + header_len];
+
+        match serialize_type {
+            SerializeType::Json => Self::decode_json_header(header_slice, body),
+            SerializeType::RocketMq => Self::decode_rocketmq_header(header_slice, body),
+        }
+    }
+
+    fn parse_payload_header_prefix(payload: &[u8]) -> Result<(SerializeType, usize)> {
         if payload.len() < 4 {
             return Err(RustMqError::Protocol(
                 "truncated RocketMQ Remoting frame: missing header length".into(),
@@ -262,14 +286,7 @@ impl RemotingCommand {
                 payload.len()
             )));
         }
-
-        let header_slice = &payload[4..4 + header_len];
-        let body = Bytes::copy_from_slice(&payload[4 + header_len..]);
-
-        match serialize_type {
-            SerializeType::Json => Self::decode_json_header(header_slice, body),
-            SerializeType::RocketMq => Self::decode_rocketmq_header(header_slice, body),
-        }
+        Ok((serialize_type, header_len))
     }
 
     /// Decodes a full wire frame including the leading 4-byte `total_len` prefix.
@@ -511,7 +528,7 @@ pub async fn read_command<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option
             "truncated RocketMQ Remoting frame payload",
         )));
     }
-    let cmd = RemotingCommand::decode_payload(&payload)?;
+    let cmd = RemotingCommand::decode_payload_bytes(Bytes::from(payload))?;
     Ok(Some(cmd))
 }
 
@@ -648,11 +665,16 @@ mod tests {
             let decoded = RemotingCommand::decode_frame(&wire).unwrap();
             assert_eq!(decoded, cmd);
 
+            // Zero-copy decode_payload_bytes must match decode_frame identically.
+            let zero_copy = RemotingCommand::decode_payload_bytes(wire.slice(4..)).unwrap();
+            assert_eq!(zero_copy, cmd);
+
             // Response preserves SerializeType
             let resp = RemotingCommand::create_response(&decoded, 0, None);
             assert_eq!(resp.serialize_type, serialize_type);
             assert_eq!(resp.opaque, 42);
             assert!(resp.is_response());
         }
+        assert!(RemotingCommand::decode_payload_bytes(Bytes::from_static(&[0, 1])).is_err());
     }
 }

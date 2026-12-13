@@ -7,7 +7,8 @@ pub mod shovel_federation;
 
 pub use codec::{
     BASIC_CLASS_ID, ContentHeader, WireReader, WireWriter, decode_content_header,
-    decode_field_table_entries, encode_content_header, pack_bits, unpack_bit,
+    decode_field_table_entries, encode_content_header, encode_content_header_parts, pack_bits,
+    unpack_bit,
 };
 pub use frame::{
     AMQP_PROTOCOL_HEADER, FRAME_BODY, FRAME_END, FRAME_HEADER, FRAME_HEARTBEAT, FRAME_METHOD,

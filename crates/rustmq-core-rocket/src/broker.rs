@@ -1245,7 +1245,10 @@ impl RocketMqBroker {
         }
         let _ = cq.log.append_batch(&cq_raw_entries)?;
         cq.last_update_ms.store(latest_store_ts, Ordering::Release);
+        drop(_guard);
 
+        // Index keys AFTER releasing `cq.write_lock` so HashIndex I/O never stalls concurrent
+        // CommitLog/ConsumeQueue appends on the same queue (HashIndexLog is independently locked).
         let staging_topic = is_internal_staging_topic(topic);
         if !staging_topic {
             for msg in &msgs {
@@ -1257,7 +1260,6 @@ impl RocketMqBroker {
                 )?;
             }
         }
-        drop(_guard);
 
         if !staging_topic && self.enable_lmq() {
             for (msg, cq_entry) in msgs.iter().zip(cq_entries) {
@@ -1305,25 +1307,21 @@ impl RocketMqBroker {
             if min_idx >= max_idx {
                 continue;
             }
-            let mut first_valid = min_idx;
-            while first_valid < max_idx {
-                let batch = cq.log.read_batch(first_valid, 256)?;
-                if batch.is_empty() {
-                    break;
-                }
-                let mut hit_live = false;
-                for raw in batch {
-                    let entry = ConsumeQueueEntry::from_bytes(&raw);
-                    if entry.commit_log_offset >= cl_min_offset {
-                        hit_live = true;
-                        break;
-                    }
-                    first_valid += 1;
-                }
-                if hit_live {
-                    break;
+            // ConsumeQueue `commit_log_offset` is strictly monotonic; binary-search [min_idx, max_idx)
+            // in O(log N) for the first live entry instead of linearly scanning 256-entry batches.
+            let mut lo = min_idx;
+            let mut hi = max_idx;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let raw = cq.log.read(mid)?;
+                let entry = ConsumeQueueEntry::from_bytes(&raw);
+                if entry.commit_log_offset < cl_min_offset {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
                 }
             }
+            let first_valid = lo;
             if first_valid > min_idx {
                 cq_deleted += cq.log.truncate_before(first_valid)?;
             }
@@ -2014,6 +2012,7 @@ impl RocketMqBroker {
         debug_assert_eq!(first_assigned as i64, base_q_offset);
         cq.last_update_ms
             .store(store_timestamp as u64, Ordering::Release);
+        drop(_guard);
 
         let staging_topic = is_internal_staging_topic(&req.topic);
         if !staging_topic {
@@ -2026,8 +2025,6 @@ impl RocketMqBroker {
                 )?;
             }
         }
-
-        drop(_guard);
 
         if !staging_topic && self.enable_lmq() {
             for (msg, cq_entry) in msgs.iter().zip(cq_entries) {
@@ -2171,16 +2168,15 @@ impl RocketMqBroker {
         debug_assert_eq!(assigned_index as i64, queue_offset);
         cq.last_update_ms
             .store(store_timestamp as u64, Ordering::Release);
+        drop(_guard);
 
         let staging_topic = is_internal_staging_topic(topic);
 
-        // Index UNIQ_KEY and space-separated KEYS into segmented HashIndexLog only for
-        // user-visible topics (never half-tx, timer/schedule staging, retry, or DLQ copies).
+        // Index UNIQ_KEY and space-separated KEYS into segmented HashIndexLog AFTER releasing
+        // `cq.write_lock`, and only for user-visible topics (never half-tx/staging/retry/DLQ).
         if !staging_topic {
             self.index_message_keys(topic, &msg.properties, physical_offset, store_timestamp)?;
         }
-
-        drop(_guard);
 
         // Lightweight Message Queue (LMQ) multi-dispatch: single CommitLog append -> multiple %LMQ% queue 0 entries.
         if !staging_topic
@@ -3892,14 +3888,23 @@ impl RocketMqBroker {
                 "subscription group '{group}' does not exist"
             )));
         }
+        // Skip redundant redb write transactions and Raft replication proposals when periodic
+        // client offset heartbeats report an already-persisted identical offset.
+        let mem_key = (group.to_string(), topic.to_string(), queue_id);
+        let offset_unchanged = self.offsets.get(&mem_key).is_some_and(|v| *v == offset);
+        if offset_unchanged
+            && (emit_hook || self.pop_offsets.get(&mem_key).is_some_and(|v| *v == offset))
+        {
+            return Ok(());
+        }
+
         let key = format!("{KV_PREFIX_OFFSET}{group}/{topic}/{queue_id}");
         self.meta_kv.put(
             KvNamespace::RocketMqOffsets,
             key.as_bytes(),
             &offset.to_be_bytes(),
         )?;
-        self.offsets
-            .insert((group.to_string(), topic.to_string(), queue_id), offset);
+        self.offsets.insert(mem_key.clone(), offset);
         if !emit_hook {
             // Keep Pop cursors in sync on replicated follower updates so leader failover
             // resumes Pop consumers from the replicated offset.
@@ -3909,8 +3914,7 @@ impl RocketMqBroker {
                 pop_key.as_bytes(),
                 &offset.to_be_bytes(),
             )?;
-            self.pop_offsets
-                .insert((group.to_string(), topic.to_string(), queue_id), offset);
+            self.pop_offsets.insert(mem_key, offset);
         }
         if emit_hook {
             self.emit_meta_replication(RocketReplicatedCommand::UpdateOffset {

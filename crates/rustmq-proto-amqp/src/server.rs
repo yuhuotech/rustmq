@@ -18,8 +18,8 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 use crate::codec::{
-    BASIC_CLASS_ID, ContentHeader, decode_content_header, decode_field_table_entries,
-    encode_content_header,
+    BASIC_CLASS_ID, decode_content_header, decode_field_table_entries,
+    encode_content_header_parts,
 };
 use crate::frame::{
     AMQP_PROTOCOL_HEADER, FRAME_BODY, FRAME_HEADER, FRAME_HEARTBEAT, FRAME_METHOD, FrameReadError,
@@ -1812,12 +1812,12 @@ async fn send_content_frames<W: AsyncWrite + Unpin>(
     frame_max: u32,
 ) -> std::io::Result<()> {
     write_frame_timed(writer, &RawFrame::method(channel, method.encode())).await?;
-    let header_payload = encode_content_header(&ContentHeader {
-        class_id: BASIC_CLASS_ID,
-        weight: 0,
-        body_size: body.len() as u64,
-        properties: properties.clone(),
-    });
+    let header_payload = encode_content_header_parts(
+        BASIC_CLASS_ID,
+        0,
+        body.len() as u64,
+        properties,
+    );
     write_frame_timed(writer, &RawFrame::header(channel, header_payload)).await?;
     for body_frame in split_body_frames(channel, body, frame_max) {
         write_frame_timed(writer, &body_frame).await?;

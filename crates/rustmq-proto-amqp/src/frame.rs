@@ -225,7 +225,7 @@ pub async fn read_frame_buffered<R: AsyncRead + Unpin>(
             if buf.len() >= total {
                 buf.advance(7);
                 let payload = buf.split_to(size).freeze();
-                let end = buf.split_to(1)[0];
+                let end = buf.get_u8();
                 if end != FRAME_END {
                     return Err(FrameReadError::Protocol(AmqpError::frame_error(format!(
                         "FRAME_ERROR - expected frame end 0xCE, got 0x{end:02X}"

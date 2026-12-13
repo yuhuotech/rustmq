@@ -2345,3 +2345,162 @@ async fn r3_rmq_core_replication_quorum_toctou_instance_isolation_and_edge_cases
     storage_a.shutdown().await.unwrap();
     storage_b.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn o1_prefetch_counters_and_versioned_policy_cache_invalidation() {
+    use rustmq_core_rmq::{ChannelEvent, ConsumeOptions, PolicyMeta};
+    use std::collections::BTreeMap;
+
+    let dir = tempdir().unwrap();
+    let (storage, broker) = open_test_broker(dir.path());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let conn = broker.register_connection(ConnectionRegistration {
+        vhost: "/".into(),
+        user: "guest".into(),
+        peer_host: "127.0.0.1".into(),
+        peer_port: 50002,
+        client_properties: FieldTable::new(),
+        frame_max: 131072,
+        heartbeat: 60,
+    });
+    broker.open_channel(conn, 1, tx).unwrap();
+
+    // 1) Per-consumer prefetch_size (10 bytes) + multiple ack + recover O(1) counter accuracy.
+    broker
+        .declare_queue(None, Some("guest"), "/", "qos-o1-q", QueueDeclareOptions::default())
+        .unwrap();
+    broker.set_qos(conn, 1, 10, 0, false).unwrap();
+    broker
+        .basic_consume(
+            conn,
+            1,
+            ConsumeOptions {
+                queue: "qos-o1-q".into(),
+                consumer_tag: "ctag-size".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Publish 3 messages of 6 bytes each: 2 messages (12 >= 10) hit prefetch_size cap; 3rd waits.
+    for i in 0..3u8 {
+        broker
+            .basic_publish(
+                conn,
+                1,
+                PublishRequest {
+                    exchange: String::new(),
+                    routing_key: "qos-o1-q".into(),
+                    mandatory: false,
+                    immediate: false,
+                    properties: BasicProperties::default(),
+                    body: Bytes::from(vec![b'a' + i; 6]),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let mut tags = Vec::new();
+    while let Ok((_, _, ChannelEvent::Deliver(d))) = rx.try_recv() {
+        tags.push(d.delivery_tag);
+    }
+    assert_eq!(tags.len(), 2, "prefetch_size=10 must stop after 12 bytes (2 msgs)");
+
+    // Multiple-ack both -> counter returns to 0 and 3rd message delivers immediately.
+    broker.basic_ack(conn, 1, tags[1], true).unwrap();
+    let third = match rx.try_recv() {
+        Ok((_, _, ChannelEvent::Deliver(d))) => d,
+        other => panic!("expected 3rd delivery after multiple ack, got {other:?}"),
+    };
+    // basic_recover(requeue=true) resets counters cleanly and redelivers the 3rd message.
+    broker.basic_recover(conn, 1, true).unwrap();
+    let redeliv = match rx.try_recv() {
+        Ok((_, _, ChannelEvent::Deliver(d))) => d,
+        other => panic!("expected redelivery after recover, got {other:?}"),
+    };
+    assert!(redeliv.redelivered);
+    assert_eq!(redeliv.body, third.body);
+    broker.basic_ack(conn, 1, redeliv.delivery_tag, false).unwrap();
+
+    // 2) Policy cache invalidation: warm cache without policy, then apply max-length=1 policy
+    //    and verify the new limit takes effect immediately; delete policy and verify restored.
+    broker
+        .declare_queue(None, Some("guest"), "/", "pol-cache-q", QueueDeclareOptions::default())
+        .unwrap();
+    for i in 0..2 {
+        broker
+            .management_publish(
+                "guest",
+                "/",
+                PublishRequest {
+                    exchange: String::new(),
+                    routing_key: "pol-cache-q".into(),
+                    mandatory: false,
+                    immediate: false,
+                    properties: BasicProperties::default(),
+                    body: Bytes::from(format!("m{i}")),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(broker.get_queue_stats("/", "pol-cache-q").unwrap().messages_ready, 2);
+
+    let mut def = BTreeMap::new();
+    def.insert("max-length".into(), serde_json::json!(1));
+    broker
+        .put_policy(PolicyMeta {
+            vhost: "/".into(),
+            name: "cap-one".into(),
+            pattern: "^pol-cache-q$".into(),
+            apply_to: "queues".into(),
+            priority: 10,
+            definition: def,
+        })
+        .unwrap();
+    broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "pol-cache-q".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"m2"),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        broker.get_queue_stats("/", "pol-cache-q").unwrap().messages_ready,
+        1,
+        "put_policy must invalidate cached EffectiveQueueLimits immediately"
+    );
+
+    assert!(broker.delete_policy("/", "cap-one").unwrap());
+    broker
+        .management_publish(
+            "guest",
+            "/",
+            PublishRequest {
+                exchange: String::new(),
+                routing_key: "pol-cache-q".into(),
+                mandatory: false,
+                immediate: false,
+                properties: BasicProperties::default(),
+                body: Bytes::from_static(b"m3"),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        broker.get_queue_stats("/", "pol-cache-q").unwrap().messages_ready,
+        2,
+        "delete_policy must invalidate cached EffectiveQueueLimits immediately"
+    );
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

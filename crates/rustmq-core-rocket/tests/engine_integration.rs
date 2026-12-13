@@ -2749,3 +2749,52 @@ async fn rocket_core_recovery_2pc_batch_perms_config_cleanup_and_client_registry
         storage.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn unchanged_consumer_offset_skips_redundant_replication_hook() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = tempdir().unwrap();
+    let cfg = make_test_config(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+    broker
+        .upsert_topic(TopicConfig::new("offset.dedup", 2, 2))
+        .unwrap();
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let hook_counter = Arc::clone(&hook_calls);
+    broker.set_meta_replication_hook(Some(Arc::new(move |cmd| {
+        if matches!(cmd, RocketReplicatedCommand::UpdateOffset { .. }) {
+            hook_counter.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    })));
+
+    broker
+        .update_consumer_offset("cg-dedup", "offset.dedup", 0, 10)
+        .unwrap();
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+
+    // Repeating the exact same offset must skip redundant KV write + replication emission.
+    broker
+        .update_consumer_offset("cg-dedup", "offset.dedup", 0, 10)
+        .unwrap();
+    assert_eq!(
+        hook_calls.load(Ordering::SeqCst),
+        1,
+        "unchanged offset must skip redundant persistence and replication"
+    );
+
+    // Advancing to a new offset must persist and emit normally.
+    broker
+        .update_consumer_offset("cg-dedup", "offset.dedup", 0, 11)
+        .unwrap();
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        broker.query_consumer_offset("cg-dedup", "offset.dedup", 0),
+        Some(11)
+    );
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
