@@ -1,0 +1,199 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to build and publish (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            archive: tar.gz
+            bin_ext: ''
+            run_smoke: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            bin_ext: ''
+            run_smoke: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin_ext: ''
+            run_smoke: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin_ext: ''
+            run_smoke: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin_ext: '.exe'
+            run_smoke: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install protoc
+        uses: taiki-e/install-action@v2
+        with:
+          tool: protoc
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --locked --release --target "${{ matrix.target }}" --bin rustmq
+
+      - name: Smoke test binary
+        if: matrix.run_smoke
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/rustmq${{ matrix.bin_ext }}"
+          "${BIN}" --version
+          "${BIN}" check-config --config config/rustmq.example.toml
+
+      - name: Package release archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          TARGET="${{ matrix.target }}"
+          PKG="rustmq-${TAG}-${TARGET}"
+          mkdir -p "dist/${PKG}/config"
+          cp "target/${TARGET}/release/rustmq" "dist/${PKG}/rustmq"
+          chmod +x "dist/${PKG}/rustmq"
+          cp config/rustmq.example.toml "dist/${PKG}/config/rustmq.example.toml"
+          cp README.md README_CN.md LICENSE "dist/${PKG}/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          rm -rf "dist/${PKG}"
+
+      - name: Package release archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = "${{ steps.meta.outputs.tag }}"
+          $Target = "${{ matrix.target }}"
+          $Pkg = "rustmq-$Tag-$Target"
+          $Stage = "dist/$Pkg"
+          New-Item -ItemType Directory -Force -Path "$Stage/config" | Out-Null
+          Copy-Item "target/$Target/release/rustmq.exe" "$Stage/rustmq.exe"
+          Copy-Item "config/rustmq.example.toml" "$Stage/config/rustmq.example.toml"
+          Copy-Item "README.md", "README_CN.md", "LICENSE" "$Stage/"
+          Compress-Archive -Path $Stage -DestinationPath "dist/$Pkg.zip" -Force
+          Remove-Item -Recurse -Force $Stage
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/rustmq-*.${{ matrix.archive }}
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum rustmq-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; updating assets..."
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            PRERELEASE_FLAG=()
+            if [[ "${TAG}" == *-* ]]; then
+              PRERELEASE_FLAG+=(--prerelease)
+            fi
+            gh release create "${TAG}" dist/* \
+              --title "RustMQ ${TAG}" \
+              --generate-notes \
+              "${PRERELEASE_FLAG[@]}"
+          fi
