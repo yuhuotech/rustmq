@@ -656,7 +656,8 @@ impl MessagingService for RocketMqGrpcService {
             .long_polling_timeout
             .as_ref()
             .map(proto_duration_to_millis)
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .min(300_000);
         let filter = match req.filter_expression {
             Some(fe) if fe.r#type == FilterType::Sql as i32 => {
                 SubscriptionFilter::Sql92(fe.expression)
@@ -1395,7 +1396,7 @@ fn message_ext_to_proto(
             queue_id: msg.queue_id,
             queue_offset: Some(msg.queue_offset),
             invisible_duration: invisible_ms.map(millis_to_proto_duration),
-            delivery_attempt: msg.reconsume_times + 1,
+            delivery_attempt: msg.reconsume_times.max(0).saturating_add(1),
             message_group,
             trace_context: None,
             orphaned_transaction_recovery_duration: None,
@@ -1553,5 +1554,38 @@ mod tests {
         let neg = millis_to_proto_timestamp(-1);
         assert_eq!(neg.seconds, -1);
         assert_eq!(neg.nanos, 999_000_000);
+    }
+
+    #[test]
+    fn message_ext_to_proto_saturates_extreme_reconsume_times() {
+        let mut msg = rustmq_core_rocket::MessageExt {
+            topic: "t-reconsume".into(),
+            queue_id: 0,
+            flag: 0,
+            queue_offset: 0,
+            physical_offset: 0,
+            sys_flag: 0,
+            born_timestamp: 0,
+            born_host: "127.0.0.1:1000".parse().unwrap(),
+            store_timestamp: 0,
+            store_host: "127.0.0.1:10911".parse().unwrap(),
+            reconsume_times: i32::MAX,
+            prepared_transaction_offset: 0,
+            body: bytes::Bytes::from_static(b"hi"),
+            body_crc: 0,
+            properties: std::collections::BTreeMap::new(),
+        };
+        let proto_max = super::message_ext_to_proto(&msg, None, None, false);
+        assert_eq!(
+            proto_max.system_properties.as_ref().unwrap().delivery_attempt,
+            i32::MAX
+        );
+
+        msg.reconsume_times = -10;
+        let proto_neg = super::message_ext_to_proto(&msg, None, None, false);
+        assert_eq!(
+            proto_neg.system_properties.as_ref().unwrap().delivery_attempt,
+            1
+        );
     }
 }

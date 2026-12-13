@@ -726,7 +726,8 @@ fn parse_send_header(cmd: &RemotingCommand) -> ParsedSendHeader {
         .unwrap_or_default();
     let reconsume_times = get_field("j", "reconsumeTimes")
         .and_then(|v| v.parse::<i32>().ok())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(0);
     let batch = get_field("m", "batch")
         .is_some_and(|v| v.eq_ignore_ascii_case("true"))
         || cmd.code == request_code::SEND_BATCH_MESSAGE;
@@ -912,7 +913,8 @@ async fn handle_pull_message(broker: &Arc<RocketMqBroker>, cmd: &RemotingCommand
     let suspend_timeout_ms = ext
         .get("suspendTimeoutMillis")
         .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .min(300_000);
     let raw_sub = ext
         .get("subscription")
         .map(String::as_str)
@@ -1555,7 +1557,8 @@ async fn handle_pop_message(broker: &Arc<RocketMqBroker>, cmd: &RemotingCommand)
     let poll_time_ms = ext
         .get("pollTime")
         .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .min(300_000);
     let filter = SubscriptionFilter::from_type_and_expr(
         ext.get("expType").map(String::as_str),
         ext.get("exp").map(String::as_str),
@@ -1662,8 +1665,8 @@ fn handle_update_topic(broker: &RocketMqBroker, cmd: &RemotingCommand) -> Remoti
 
     let cfg = TopicConfig {
         topic_name: topic,
-        read_queue_nums: read_q.max(1),
-        write_queue_nums: write_q.max(1),
+        read_queue_nums: read_q,
+        write_queue_nums: write_q,
         perm,
         topic_filter_type,
         topic_sys_flag,

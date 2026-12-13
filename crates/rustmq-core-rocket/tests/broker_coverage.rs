@@ -1749,3 +1749,112 @@ async fn background_retention_worker_tick_and_corrupt_commitlog_recovery() {
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn uncapped_long_poll_timeouts_never_panic_on_instant_overflow() {
+    let dir = tempdir().unwrap();
+    let cfg = make_cfg(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+    broker
+        .upsert_topic(TopicConfig::new("overflow-poll-t", 1, 1))
+        .unwrap();
+
+    // 1. PULL_MESSAGE with suspend_timeout_ms = u64::MAX must clamp cleanly (not panic on Instant::now() + Duration).
+    let b1 = Arc::clone(&broker);
+    let pull_task = tokio::spawn(async move {
+        b1.pull_message(PullMessageRequest {
+            consumer_group: "cg-ovf".into(),
+            topic: "overflow-poll-t".into(),
+            queue_id: 0,
+            queue_offset: 0,
+            max_msg_nums: 4,
+            sys_flag: PULL_SYS_FLAG_SUSPEND,
+            commit_offset: -1,
+            suspend_timeout_ms: u64::MAX,
+            filter: SubscriptionFilter::Tag("*".into()),
+        })
+        .await
+    });
+
+    // 2. POP_MESSAGE with poll_time_ms = u64::MAX must clamp cleanly (not panic on Instant::now() + Duration).
+    let b2 = Arc::clone(&broker);
+    let pop_task = tokio::spawn(async move {
+        b2.pop_message(PopMessageRequest {
+            consumer_group: "cg-ovf-pop".into(),
+            topic: "overflow-poll-t".into(),
+            queue_id: 0,
+            max_msg_nums: 4,
+            invisible_time_ms: 5_000,
+            poll_time_ms: u64::MAX,
+            filter: SubscriptionFilter::Tag("*".into()),
+            order: false,
+        })
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    broker
+        .put_message(put_req("overflow-poll-t", Some(0), b"wake-ovf"))
+        .await
+        .unwrap();
+
+    let pull_res = tokio::time::timeout(Duration::from_secs(2), pull_task)
+        .await
+        .expect("pull must wake")
+        .expect("pull task must not panic on u64::MAX timeout")
+        .unwrap();
+    assert_eq!(pull_res.status, PullStatus::Found);
+
+    let pop_res = tokio::time::timeout(Duration::from_secs(2), pop_task)
+        .await
+        .expect("pop must wake")
+        .expect("pop task must not panic on u64::MAX poll_time_ms")
+        .unwrap();
+    assert_eq!(pop_res.items.len(), 1);
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn upsert_topic_rejects_out_of_range_queue_counts_and_clamps_negative_reconsume() {
+    let dir = tempdir().unwrap();
+    let cfg = make_cfg(dir.path());
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+
+    // Zero or >1024 queue counts must be rejected fail-fast (preventing OOM and negative i32 wrap).
+    let mut bad_zero_r = TopicConfig::new("bad-zero-r", 1, 4);
+    bad_zero_r.read_queue_nums = 0;
+    assert!(matches!(
+        broker.upsert_topic(bad_zero_r),
+        Err(BrokerError::InvalidArgument(_))
+    ));
+    let mut bad_zero_w = TopicConfig::new("bad-zero-w", 4, 1);
+    bad_zero_w.write_queue_nums = 0;
+    assert!(matches!(
+        broker.upsert_topic(bad_zero_w),
+        Err(BrokerError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        broker.upsert_topic(TopicConfig::new("bad-huge-r", 2_000_000_000, 4)),
+        Err(BrokerError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        broker.upsert_topic(TopicConfig::new("bad-wrap-w", 4, i32::MAX as u32 + 1)),
+        Err(BrokerError::InvalidArgument(_))
+    ));
+
+    // Negative reconsume_times supplied by a producer must be normalized to >= 0.
+    let mut req = put_req("norm-reconsume-t", Some(0), b"payload");
+    req.reconsume_times = -99;
+    let put_res = broker.put_message(req).await.unwrap();
+    let stored = broker
+        .view_message_by_offset(put_res.commit_log_offset)
+        .unwrap();
+    assert_eq!(stored.reconsume_times, 0);
+
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

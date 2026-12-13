@@ -1063,7 +1063,16 @@ impl RocketMqBroker {
     }
 
     fn upsert_topic_inner(&self, config: TopicConfig, emit_hook: bool) -> BrokerResult<()> {
+        const MAX_TOPIC_QUEUE_NUMS: u32 = 1024;
         validate_topic_name(&config.topic_name)?;
+        if !(1..=MAX_TOPIC_QUEUE_NUMS).contains(&config.read_queue_nums)
+            || !(1..=MAX_TOPIC_QUEUE_NUMS).contains(&config.write_queue_nums)
+        {
+            return Err(BrokerError::InvalidArgument(format!(
+                "read_queue_nums ({}) and write_queue_nums ({}) must be in 1..={MAX_TOPIC_QUEUE_NUMS}",
+                config.read_queue_nums, config.write_queue_nums
+            )));
+        }
         let key = format!("{KV_PREFIX_TOPIC}{}", config.topic_name);
         let val = serde_json::to_vec(&config).map_err(|e| BrokerError::Internal(e.to_string()))?;
         self.meta_kv
@@ -1784,7 +1793,7 @@ impl RocketMqBroker {
             born_host,
             store_timestamp,
             store_host: self.store_host,
-            reconsume_times,
+            reconsume_times: reconsume_times.max(0),
             prepared_transaction_offset,
             body,
             body_crc,
@@ -2073,7 +2082,10 @@ impl RocketMqBroker {
             return self.try_pull_once(&req, &compiled_filter);
         }
 
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(req.suspend_timeout_ms);
+        let suspend_ms = req.suspend_timeout_ms.min(300_000);
+        let deadline = tokio::time::Instant::now()
+            .checked_add(Duration::from_millis(suspend_ms))
+            .unwrap_or_else(tokio::time::Instant::now);
         let notifier = self.get_or_create_notifier(&req.topic, req.queue_id);
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
@@ -2283,8 +2295,9 @@ impl RocketMqBroker {
 
         let compiled_filter = CompiledFilter::compile(&req.filter)?;
         let invisible_ms = req.invisible_time_ms.clamp(100, 43_200_000);
-        let deadline = if req.poll_time_ms > 0 {
-            Some(tokio::time::Instant::now() + Duration::from_millis(req.poll_time_ms))
+        let poll_ms = req.poll_time_ms.min(300_000);
+        let deadline = if poll_ms > 0 {
+            tokio::time::Instant::now().checked_add(Duration::from_millis(poll_ms))
         } else {
             None
         };
