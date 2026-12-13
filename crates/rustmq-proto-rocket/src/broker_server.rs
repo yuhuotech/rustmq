@@ -167,6 +167,7 @@ impl ConnectionTxContext {
         broker: &Arc<RocketMqBroker>,
         producer_group: &str,
         serialize_type: SerializeType,
+        access_key: Option<String>,
     ) {
         if producer_group.is_empty() {
             return;
@@ -175,10 +176,35 @@ impl ConnectionTxContext {
         if guard.contains_key(producer_group) || guard.len() >= MAX_TX_LISTENERS_PER_CONN {
             return;
         }
-        let (listener_id, mut rx) = broker.register_tx_check_listener(producer_group);
+        let (listener_id, mut rx) =
+            broker.register_tx_check_listener_with_key(producer_group, access_key.clone());
         let outbound = self.outbound.clone();
+        let broker_ref = Arc::clone(broker);
+        let group_owned = producer_group.to_string();
         let handle = tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
+                if broker_ref.acl_enabled()
+                    && broker_ref
+                        .authorize_access_key(
+                            access_key.as_deref(),
+                            Some(&ev.message.topic),
+                            None,
+                            true,
+                            false,
+                        )
+                        .is_err()
+                {
+                    // Drop revoked or unauthorized listener rather than leaking transaction payload.
+                    if access_key.is_none()
+                        || broker_ref
+                            .authorize_access_key(access_key.as_deref(), None, None, false, false)
+                            .is_err()
+                    {
+                        broker_ref.unregister_tx_check_listener(&group_owned, listener_id);
+                        break;
+                    }
+                    continue;
+                }
                 let opaque = SERVER_OPAQUE.fetch_add(1, Ordering::Relaxed);
                 let body = ev.message.encode().unwrap_or_default();
                 let check_cmd = RemotingCommand::new_oneway_request(
@@ -203,11 +229,20 @@ impl ConnectionTxContext {
         guard.insert(producer_group.to_string(), (listener_id, handle));
     }
 
+    fn unregister_tx_listener(&self, broker: &RocketMqBroker, producer_group: &str) {
+        let removed = self.registered_groups.lock().remove(producer_group);
+        if let Some((id, handle)) = removed {
+            broker.unregister_tx_check_listener(producer_group, id);
+            handle.abort();
+        }
+    }
+
     fn ensure_client_push(
         &self,
         broker: &Arc<RocketMqBroker>,
         client_id: &str,
         serialize_type: SerializeType,
+        access_key: Option<String>,
     ) {
         if client_id.is_empty() {
             return;
@@ -217,10 +252,39 @@ impl ConnectionTxContext {
             return;
         }
         let (tx, mut rx) = mpsc::unbounded_channel::<MessageExt>();
-        let listener_id = broker.register_client_push_channel(client_id.to_string(), tx);
+        let Some(listener_id) = broker.register_client_push_channel_with_key(
+            client_id.to_string(),
+            access_key.clone(),
+            tx,
+        ) else {
+            return;
+        };
         let outbound = self.outbound.clone();
+        let broker_ref = Arc::clone(broker);
+        let client_owned = client_id.to_string();
         let handle = tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
+                if broker_ref.acl_enabled()
+                    && broker_ref
+                        .authorize_access_key(
+                            access_key.as_deref(),
+                            Some(&msg.topic),
+                            None,
+                            false,
+                            true,
+                        )
+                        .is_err()
+                {
+                    if access_key.is_none()
+                        || broker_ref
+                            .authorize_access_key(access_key.as_deref(), None, None, false, false)
+                            .is_err()
+                    {
+                        broker_ref.unregister_client_push_channel(&client_owned, listener_id);
+                        break;
+                    }
+                    continue;
+                }
                 let opaque = SERVER_OPAQUE.fetch_add(1, Ordering::Relaxed);
                 let producer_group = msg
                     .properties
@@ -577,11 +641,7 @@ fn strip_forged_remoting_properties(props: &mut BTreeMap<String, String>, is_rep
     ] {
         props.remove(key);
     }
-    if !is_reply_cmd
-        && props
-            .get(PROPERTY_MESSAGE_TYPE)
-            .is_some_and(|v| v.eq_ignore_ascii_case(MESSAGE_TYPE_REPLY))
-    {
+    if !is_reply_cmd {
         props.remove(PROPERTY_MESSAGE_TYPE);
     }
 }
@@ -778,17 +838,20 @@ async fn handle_send_message(
         );
     }
 
-    if !hdr.producer_group.is_empty() {
-        tx_ctx.ensure_tx_listener(broker, &hdr.producer_group, cmd.serialize_type);
-    }
-    if !is_reply_cmd
-        && let Some(reply_to_client) = hdr
-            .properties
+    let access_key = cmd
+        .ext_fields
+        .get(rustmq_core_rocket::ACL_ACCESS_KEY)
+        .filter(|s| !s.is_empty())
+        .cloned();
+    let producer_group_for_tx = hdr.producer_group.clone();
+    let reply_to_for_push = if !is_reply_cmd {
+        hdr.properties
             .get(PROPERTY_MESSAGE_REPLY_TO_CLIENT)
             .filter(|s| !s.is_empty())
-    {
-        tx_ctx.ensure_client_push(broker, reply_to_client, cmd.serialize_type);
-    }
+            .cloned()
+    } else {
+        None
+    };
 
     let req = PutMessageRequest {
         producer_group: hdr.producer_group,
@@ -807,6 +870,22 @@ async fn handle_send_message(
 
     match broker.put_message(req).await {
         Ok(res) => {
+            if !producer_group_for_tx.is_empty() {
+                tx_ctx.ensure_tx_listener(
+                    broker,
+                    &producer_group_for_tx,
+                    cmd.serialize_type,
+                    access_key.clone(),
+                );
+            }
+            if let Some(reply_to_client) = reply_to_for_push {
+                tx_ctx.ensure_client_push(
+                    broker,
+                    &reply_to_client,
+                    cmd.serialize_type,
+                    access_key,
+                );
+            }
             let mut resp = RemotingCommand::create_response(cmd, response_code::SUCCESS, None)
                 .with_ext("msgId", res.offset_msg_id)
                 .with_ext("queueId", res.queue_id.to_string())
@@ -1220,7 +1299,7 @@ fn handle_heartbeat(
         }
     };
 
-    if broker.acl_enabled() {
+    let access_key = if broker.acl_enabled() {
         let cred = match broker.authenticate_acl_cred(&cmd.ext_fields, &cmd.body) {
             Ok(c) => c,
             Err(e) => return error_response(cmd, e),
@@ -1246,10 +1325,20 @@ fn handle_heartbeat(
                 }
             }
         }
-    }
+        Some(cred.access_key)
+    } else {
+        None
+    };
 
-    if !parsed.client_id.is_empty() {
-        tx_ctx.ensure_client_push(broker, &parsed.client_id, cmd.serialize_type);
+    let has_authorized_group =
+        !parsed.producer_data_set.is_empty() || !parsed.consumer_data_set.is_empty();
+    if !parsed.client_id.is_empty() && (!broker.acl_enabled() || has_authorized_group) {
+        tx_ctx.ensure_client_push(
+            broker,
+            &parsed.client_id,
+            cmd.serialize_type,
+            access_key.clone(),
+        );
     }
 
     let producer_groups: Vec<String> = parsed
@@ -1258,7 +1347,7 @@ fn handle_heartbeat(
         .map(|p| p.group_name)
         .collect();
     for pg in &producer_groups {
-        tx_ctx.ensure_tx_listener(broker, pg, cmd.serialize_type);
+        tx_ctx.ensure_tx_listener(broker, pg, cmd.serialize_type, access_key.clone());
     }
 
     let consumer_groups: Vec<ConsumerGroupHeartbeat> = parsed
@@ -1298,6 +1387,9 @@ fn handle_unregister_client(
     let pg = cmd.ext_fields.get("producerGroup").map(String::as_str);
     let cg = cmd.ext_fields.get("consumerGroup").map(String::as_str);
     broker.unregister_client(client_id, pg, cg);
+    if let Some(group) = pg.filter(|s| !s.is_empty()) {
+        tx_ctx.unregister_tx_listener(broker, group);
+    }
     if pg.is_none() && cg.is_none() && !client_id.is_empty() {
         tx_ctx.unregister_client_push(broker, client_id);
     }

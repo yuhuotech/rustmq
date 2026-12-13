@@ -2204,3 +2204,166 @@ async fn grpc_notify_client_termination_blocks_non_admin_wildcard_and_pub_only_c
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn grpc_revoked_telemetry_listener_does_not_blackhole_healthy_replica_tx_recovery() {
+    use std::collections::BTreeMap;
+
+    use rustmq_config::RocketMqAclAccountConfig;
+    use rustmq_core_rocket::TopicConfig;
+    use rustmq_core_rocket::acl::compute_grpc_v2_authorization;
+    use tonic::metadata::MetadataValue;
+
+    fn signed_req<T>(body: T, ak: &str, sk: &str, client_id: &str) -> tonic::Request<T> {
+        let dt = rustmq_core_rocket::format_grpc_v2_utc_now();
+        let auth = compute_grpc_v2_authorization(ak, sk, &dt);
+        let mut req = tonic::Request::new(body);
+        req.metadata_mut()
+            .insert("x-mq-client-id", MetadataValue::try_from(client_id).unwrap());
+        req.metadata_mut()
+            .insert("x-mq-date-time", MetadataValue::try_from(dt.as_str()).unwrap());
+        req.metadata_mut()
+            .insert("authorization", MetadataValue::try_from(auth.as_str()).unwrap());
+        req
+    }
+
+    let dir = tempdir().unwrap();
+    let mut cfg = make_cfg(dir.path());
+    cfg.rocketmq.acl_enabled = true;
+    cfg.rocketmq.acl_accounts = vec![
+        RocketMqAclAccountConfig {
+            access_key: "revoked-ak".into(),
+            secret_key: "revoked-sk".into(),
+            admin: false,
+            default_topic_perm: "DENY".into(),
+            default_group_perm: "DENY".into(),
+            topic_perms: BTreeMap::from([("tx-failover-topic".into(), "PUB".into())]),
+            group_perms: BTreeMap::new(),
+        },
+        RocketMqAclAccountConfig {
+            access_key: "healthy-ak".into(),
+            secret_key: "healthy-sk".into(),
+            admin: false,
+            default_topic_perm: "DENY".into(),
+            default_group_perm: "DENY".into(),
+            topic_perms: BTreeMap::from([("tx-failover-topic".into(), "PUB".into())]),
+            group_perms: BTreeMap::new(),
+        },
+    ];
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+    broker
+        .upsert_topic(TopicConfig::new("tx-failover-topic", 1, 1))
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(start_grpc_proxy(listener, Arc::clone(&broker), shutdown_rx));
+
+    let make_settings = || TelemetryCommand {
+        status: None,
+        command: Some(telemetry_command::Command::Settings(Settings {
+            client_type: Some(ClientType::Producer as i32),
+            pub_sub: Some(settings::PubSub::Publishing(Publishing {
+                topics: vec![Resource {
+                    resource_namespace: String::new(),
+                    name: "tx-failover-topic".into(),
+                }],
+                validate_message_type: false,
+                max_body_size: 4 * 1024 * 1024,
+            })),
+            ..Default::default()
+        })),
+    };
+
+    // Replica A (registered FIRST in listeners[0]) opens Telemetry.
+    let mut c_a = MessagingServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    let (tx_a, rx_a) = tokio::sync::mpsc::channel(4);
+    tx_a.send(make_settings()).await.unwrap();
+    let mut stream_a = c_a
+        .telemetry(signed_req(
+            tokio_stream::wrappers::ReceiverStream::new(rx_a),
+            "revoked-ak",
+            "revoked-sk",
+            "replica-a",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(stream_a.next().await.is_some());
+
+    // Replica B (healthy, registered SECOND) opens Telemetry.
+    let mut c_b = MessagingServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    let (tx_b, rx_b) = tokio::sync::mpsc::channel(4);
+    tx_b.send(make_settings()).await.unwrap();
+    let mut stream_b = c_b
+        .telemetry(signed_req(
+            tokio_stream::wrappers::ReceiverStream::new(rx_b),
+            "healthy-ak",
+            "healthy-sk",
+            "replica-b",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(stream_b.next().await.is_some());
+
+    // Revoke Replica A's credentials while its Telemetry stream stays open!
+    broker.delete_acl_account("revoked-ak").unwrap();
+
+    // Send a 2PC half transaction with immunity = 0 from an ephemeral crashed replica ("crashed-replica-c")
+    // so recovery must fall back to the topic-level Telemetry listener list!
+    let half = Message {
+        topic: Some(Resource {
+            resource_namespace: String::new(),
+            name: "tx-failover-topic".into(),
+        }),
+        user_properties: HashMap::new(),
+        system_properties: Some(SystemProperties {
+            message_id: "tx-failover-msg-1".into(),
+            message_type: MessageType::Transaction as i32,
+            orphaned_transaction_recovery_duration: Some(prost_types::Duration {
+                seconds: 0,
+                nanos: 0,
+            }),
+            ..Default::default()
+        }),
+        body: b"half-tx-body".to_vec(),
+    };
+    let send_resp = c_b
+        .send_message(signed_req(
+            SendMessageRequest {
+                messages: vec![half],
+            },
+            "healthy-ak",
+            "healthy-sk",
+            "crashed-replica-c",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(send_resp.status.unwrap().code, Code::Ok as i32);
+
+    // Healthy Replica B MUST receive RecoverOrphanedTransactionCommand (not blackholed by revoked Replica A!).
+    let cmd = tokio::time::timeout(Duration::from_secs(3), stream_b.next())
+        .await
+        .expect("healthy replica B must receive tx recovery check despite revoked replica A in listeners[0]")
+        .expect("stream B must stay open")
+        .unwrap();
+    assert!(matches!(
+        cmd.command,
+        Some(telemetry_command::Command::RecoverOrphanedTransactionCommand(_))
+    ));
+
+    drop(tx_a);
+    drop(tx_b);
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

@@ -263,6 +263,18 @@ impl PopCheckpointStore {
     }
 }
 
+struct TxCheckListenerEntry {
+    id: u64,
+    access_key: Option<String>,
+    tx: mpsc::UnboundedSender<TransactionCheckEvent>,
+}
+
+struct ClientPushChannelEntry {
+    id: u64,
+    access_key: Option<String>,
+    tx: mpsc::UnboundedSender<MessageExt>,
+}
+
 /// Core RocketMQ 4.x & 5.x broker engine backed by `StorageHub`.
 pub struct RocketMqBroker {
     cluster_name: String,
@@ -311,12 +323,13 @@ pub struct RocketMqBroker {
     /// Serializes `tx_half/` meta_kv updates (tx-check worker) against deletes (end_transaction)
     /// without holding a DashMap shard guard across blocking redb I/O.
     tx_kv_lock: Mutex<()>,
-    tx_check_listeners: DashMap<String, Vec<(u64, mpsc::UnboundedSender<TransactionCheckEvent>)>>,
+    tx_check_listeners: DashMap<String, Vec<TxCheckListenerEntry>>,
     tx_listener_seq: AtomicU64,
+    tx_check_rr: AtomicU64,
     tx_timeout_ms: AtomicU64,
     tx_check_interval_ms: AtomicU64,
 
-    client_push_channels: DashMap<String, Vec<(u64, mpsc::UnboundedSender<MessageExt>)>>,
+    client_push_channels: DashMap<String, Vec<ClientPushChannelEntry>>,
     client_push_seq: AtomicU64,
 
     meta_replication_hook: RwLock<Option<RocketMetaReplicationHook>>,
@@ -429,6 +442,7 @@ impl RocketMqBroker {
             tx_kv_lock: Mutex::new(()),
             tx_check_listeners: DashMap::new(),
             tx_listener_seq: AtomicU64::new(1),
+            tx_check_rr: AtomicU64::new(0),
             tx_timeout_ms: AtomicU64::new(DEFAULT_TRANSACTION_TIMEOUT_MS),
             tx_check_interval_ms: AtomicU64::new(DEFAULT_TRANSACTION_CHECK_INTERVAL_MS),
             client_push_channels: DashMap::new(),
@@ -847,6 +861,30 @@ impl RocketMqBroker {
         Ok(cred)
     }
 
+    /// Re-verifies live ACL permissions for an already-authenticated `access_key` (used by
+    /// server-initiated callbacks such as `CHECK_TRANSACTION_STATE` and `PUSH_REPLY_MESSAGE_TO_CLIENT`).
+    pub fn authorize_access_key(
+        &self,
+        access_key: Option<&str>,
+        topic: Option<&str>,
+        group: Option<&str>,
+        need_pub: bool,
+        need_sub: bool,
+    ) -> BrokerResult<()> {
+        if !self.acl_enabled() {
+            return Ok(());
+        }
+        let ak = access_key
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| BrokerError::AuthFailed("missing AccessKey".into()))?;
+        let cred = self
+            .acls
+            .get(ak)
+            .map(|c| c.value().clone())
+            .ok_or_else(|| BrokerError::AuthFailed(format!("unknown AccessKey '{ak}'")))?;
+        cred.check_permissions(topic, group, need_pub, need_sub)
+    }
+
     // -------------------------------------------------------------------------
     // Live Request-Reply Client Push Registry (`PUSH_REPLY_MESSAGE_TO_CLIENT`)
     // -------------------------------------------------------------------------
@@ -861,15 +899,47 @@ impl RocketMqBroker {
         self.client_push_channels
             .entry(client_id)
             .or_default()
-            .push((id, tx));
+            .push(ClientPushChannelEntry {
+                id,
+                access_key: None,
+                tx,
+            });
         id
+    }
+
+    /// Registers a live client push channel bound to an authenticated `access_key`.
+    /// When ACL is enabled, rejects hijacking a `client_id` already owned by a different non-admin key.
+    pub fn register_client_push_channel_with_key(
+        &self,
+        client_id: String,
+        access_key: Option<String>,
+        tx: mpsc::UnboundedSender<MessageExt>,
+    ) -> Option<u64> {
+        let id = self.client_push_seq.fetch_add(1, Ordering::Relaxed);
+        let mut entry = self.client_push_channels.entry(client_id).or_default();
+        entry.retain(|item| !item.tx.is_closed());
+        if self.acl_enabled() {
+            let caller_is_admin = access_key
+                .as_deref()
+                .and_then(|ak| self.acls.get(ak).map(|c| c.admin))
+                .unwrap_or(false);
+            if !caller_is_admin
+                && entry
+                    .iter()
+                    .any(|item| item.access_key.is_some() && item.access_key != access_key)
+            {
+                return None;
+            }
+        }
+        entry.push(ClientPushChannelEntry { id, access_key, tx });
+        Some(id)
     }
 
     /// Unregisters a client push channel when the client disconnects or unregisters.
     pub fn unregister_client_push_channel(&self, client_id: &str, listener_id: u64) {
         let mut should_remove = false;
         if let Some(mut list) = self.client_push_channels.get_mut(client_id) {
-            list.retain(|(id, _)| *id != listener_id);
+            list.retain(|item| item.id != listener_id);
             should_remove = list.is_empty();
         }
         if should_remove {
@@ -894,25 +964,42 @@ impl RocketMqBroker {
         {
             return;
         }
-        // Never push an outbound request back to its sender; only push reply messages.
-        if msg
+        // Strict whitelist: only explicit reply messages may trigger PUSH_REPLY_MESSAGE_TO_CLIENT.
+        if !msg
             .properties
             .get(PROPERTY_MESSAGE_TYPE)
-            .is_some_and(|t| {
-                t.eq_ignore_ascii_case(crate::constants::MESSAGE_TYPE_REQUEST)
-                    || t.eq_ignore_ascii_case("req")
-            })
+            .is_some_and(|t| t.eq_ignore_ascii_case(crate::constants::MESSAGE_TYPE_REPLY))
         {
             return;
         }
 
+        let acl_on = self.acl_enabled();
+        let mut should_remove = false;
         if let Some(mut list) = self.client_push_channels.get_mut(reply_to) {
-            list.retain(|(_, tx)| !tx.is_closed());
-            for (_, tx) in list.iter().rev() {
-                if tx.send(msg.clone()).is_ok() {
+            list.retain(|item| !item.tx.is_closed());
+            for item in list.iter().rev() {
+                if acl_on
+                    && self
+                        .authorize_access_key(
+                            item.access_key.as_deref(),
+                            Some(&msg.topic),
+                            None,
+                            false,
+                            true,
+                        )
+                        .is_err()
+                {
+                    continue;
+                }
+                if item.tx.send(msg.clone()).is_ok() {
                     return;
                 }
             }
+            should_remove = list.is_empty();
+        }
+        if should_remove {
+            self.client_push_channels
+                .remove_if(reply_to, |_, v| v.is_empty());
         }
     }
 
@@ -3117,12 +3204,21 @@ impl RocketMqBroker {
         &self,
         producer_group: &str,
     ) -> (u64, mpsc::UnboundedReceiver<TransactionCheckEvent>) {
+        self.register_tx_check_listener_with_key(producer_group, None)
+    }
+
+    /// Registers a live producer listener channel bound to an authenticated `access_key`.
+    pub fn register_tx_check_listener_with_key(
+        &self,
+        producer_group: &str,
+        access_key: Option<String>,
+    ) -> (u64, mpsc::UnboundedReceiver<TransactionCheckEvent>) {
         let id = self.tx_listener_seq.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         self.tx_check_listeners
             .entry(producer_group.to_string())
             .or_default()
-            .push((id, tx));
+            .push(TxCheckListenerEntry { id, access_key, tx });
         (id, rx)
     }
 
@@ -3130,7 +3226,7 @@ impl RocketMqBroker {
     pub fn unregister_tx_check_listener(&self, producer_group: &str, listener_id: u64) {
         let mut should_remove = false;
         if let Some(mut list) = self.tx_check_listeners.get_mut(producer_group) {
-            list.retain(|(id, _)| *id != listener_id);
+            list.retain(|item| item.id != listener_id);
             should_remove = list.is_empty();
         }
         if should_remove {
@@ -4650,39 +4746,53 @@ impl RocketMqBroker {
         }
     }
 
-    fn dispatch_tx_check_event(&self, event: TransactionCheckEvent) {
-        let mut pg_empty = false;
+    fn try_dispatch_tx_listeners(&self, key: &str, event: &TransactionCheckEvent) -> bool {
+        let acl_on = self.acl_enabled();
         let mut dispatched = false;
-        if let Some(mut listeners) = self.tx_check_listeners.get_mut(&event.producer_group) {
-            listeners.retain(|(_, tx)| !tx.is_closed());
-            if let Some((_, tx)) = listeners.first() {
-                let _ = tx.send(event.clone());
-                dispatched = true;
+        let mut is_empty = false;
+        if let Some(mut listeners) = self.tx_check_listeners.get_mut(key) {
+            listeners.retain(|item| !item.tx.is_closed());
+            let len = listeners.len();
+            if len > 0 {
+                let start = (self.tx_check_rr.fetch_add(1, Ordering::Relaxed) as usize) % len;
+                for offset in 0..len {
+                    let item = &listeners[(start + offset) % len];
+                    if acl_on
+                        && self
+                            .authorize_access_key(
+                                item.access_key.as_deref(),
+                                Some(&event.message.topic),
+                                None,
+                                true,
+                                false,
+                            )
+                            .is_err()
+                    {
+                        continue;
+                    }
+                    if item.tx.send(event.clone()).is_ok() {
+                        dispatched = true;
+                        break;
+                    }
+                }
             }
-            pg_empty = listeners.is_empty();
+            is_empty = listeners.is_empty();
         }
-        if pg_empty {
+        if is_empty {
             self.tx_check_listeners
-                .remove_if(&event.producer_group, |_, v| v.is_empty());
+                .remove_if(key, |_, v| v.is_empty());
         }
-        if dispatched {
+        dispatched
+    }
+
+    fn dispatch_tx_check_event(&self, event: TransactionCheckEvent) {
+        if self.try_dispatch_tx_listeners(&event.producer_group, &event) {
             return;
         }
         // Fallback: if producer registered under wildcard/topic group (5.x gRPC Telemetry),
         // also check listeners registered under topic name.
         let topic_key = event.message.topic.clone();
-        let mut topic_empty = false;
-        if let Some(mut listeners) = self.tx_check_listeners.get_mut(&topic_key) {
-            listeners.retain(|(_, tx)| !tx.is_closed());
-            if let Some((_, tx)) = listeners.first() {
-                let _ = tx.send(event);
-            }
-            topic_empty = listeners.is_empty();
-        }
-        if topic_empty {
-            self.tx_check_listeners
-                .remove_if(&topic_key, |_, v| v.is_empty());
-        }
+        let _ = self.try_dispatch_tx_listeners(&topic_key, &event);
     }
 
     async fn run_pop_revive_worker(self: &Arc<Self>, shutdown: &mut watch::Receiver<bool>) {

@@ -1385,3 +1385,190 @@ async fn broker_remoting_acl_fine_grained_and_access_config_variants() {
     broker.shutdown().await.unwrap();
     storage.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn remoting_blocks_cross_tenant_tx_and_reply_hijack_and_forged_reply_push() {
+    use rustmq_core_rocket::constants::{
+        PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS, PROPERTY_CORRELATION_ID,
+        PROPERTY_MESSAGE_REPLY_TO_CLIENT, PROPERTY_MESSAGE_TYPE,
+    };
+
+    let dir = tempdir().unwrap();
+    let mut cfg = make_cfg(dir.path());
+    cfg.rocketmq.acl_enabled = true;
+    cfg.rocketmq.acl_accounts = vec![
+        rustmq_config::RocketMqAclAccountConfig {
+            access_key: "victim-ak".into(),
+            secret_key: "victim-sk".into(),
+            admin: false,
+            default_topic_perm: "DENY".into(),
+            default_group_perm: "DENY".into(),
+            topic_perms: BTreeMap::from([
+                ("victim-topic".into(), "PUB|SUB".into()),
+                ("DefaultCluster_REPLY_TOPIC".into(), "PUB|SUB".into()),
+            ]),
+            group_perms: BTreeMap::from([("victim-pg".into(), "PUB|SUB".into())]),
+        },
+        rustmq_config::RocketMqAclAccountConfig {
+            access_key: "mallory-ak".into(),
+            secret_key: "mallory-sk".into(),
+            admin: false,
+            default_topic_perm: "DENY".into(),
+            default_group_perm: "DENY".into(),
+            topic_perms: BTreeMap::from([("mallory-topic".into(), "PUB".into())]),
+            group_perms: BTreeMap::new(),
+        },
+    ];
+    let storage = Arc::new(StorageHub::open(&cfg).unwrap());
+    let broker = RocketMqBroker::open(&cfg, Arc::clone(&storage)).unwrap();
+    broker
+        .upsert_topic(TopicConfig::new("victim-topic", 1, 1))
+        .unwrap();
+    broker
+        .upsert_topic(TopicConfig::new("mallory-topic", 1, 1))
+        .unwrap();
+    broker
+        .upsert_topic(TopicConfig::new("DefaultCluster_REPLY_TOPIC", 1, 1))
+        .unwrap();
+
+    let br_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let br_addr = br_listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let br_task = tokio::spawn(start_broker_remoting(
+        br_listener,
+        Arc::clone(&broker),
+        shutdown_rx,
+    ));
+
+    // 1. Mallory sends to mallory-topic pretending producerGroup="victim-pg" BEFORE victim connects.
+    let mut mallory = TcpStream::connect(br_addr).await.unwrap();
+    let hijack_send = sign_as(
+        "mallory-ak",
+        "mallory-sk",
+        RemotingCommand::new_request(request_code::SEND_MESSAGE_V2, 1, SerializeType::Json)
+            .with_ext("a", "victim-pg")
+            .with_ext("b", "mallory-topic")
+            .with_ext("e", "0")
+            .with_body(Bytes::from_static(b"bait")),
+    );
+    assert_eq!(rpc(&mut mallory, &hijack_send).await.code, response_code::SUCCESS);
+
+    // Victim connects, sends a 2PC half message on victim-topic under victim-pg with immunity=0.
+    let mut victim = TcpStream::connect(br_addr).await.unwrap();
+    let mut half_props = BTreeMap::new();
+    half_props.insert(PROPERTY_CHECK_IMMUNITY_TIME_IN_SECONDS.into(), "0".into());
+    let victim_half = sign_as(
+        "victim-ak",
+        "victim-sk",
+        RemotingCommand::new_request(request_code::SEND_MESSAGE_V2, 2, SerializeType::Json)
+            .with_ext("a", "victim-pg")
+            .with_ext("b", "victim-topic")
+            .with_ext("e", "0")
+            .with_ext("f", SYS_FLAG_TRANSACTION_PREPARED_TYPE.to_string())
+            .with_ext("i", rustmq_core_rocket::encode_properties(&half_props))
+            .with_body(Bytes::from_static(b"victim-secret-half-tx")),
+    );
+    assert_eq!(rpc(&mut victim, &victim_half).await.code, response_code::SUCCESS);
+
+    // Victim (NOT Mallory!) MUST receive CHECK_TRANSACTION_STATE.
+    let victim_check = tokio::time::timeout(Duration::from_secs(3), read_command(&mut victim))
+        .await
+        .expect("victim must receive CHECK_TRANSACTION_STATE instead of mallory hijacking it")
+        .unwrap()
+        .unwrap();
+    assert_eq!(victim_check.code, request_code::CHECK_TRANSACTION_STATE);
+    let mallory_got = tokio::time::timeout(Duration::from_millis(200), read_command(&mut mallory)).await;
+    assert!(
+        mallory_got.is_err(),
+        "mallory must NEVER receive victim's CHECK_TRANSACTION_STATE"
+    );
+
+    // 2. Victim registers clientID="victim-rpc-client" via HEART_BEAT.
+    let victim_hb = sign_as(
+        "victim-ak",
+        "victim-sk",
+        RemotingCommand::new_request(request_code::HEART_BEAT, 3, SerializeType::Json)
+            .with_body(
+                serde_json::to_vec(&serde_json::json!({
+                    "clientID": "victim-rpc-client",
+                    "producerDataSet": [{"groupName": "victim-pg"}],
+                    "consumerDataSet": []
+                }))
+                .unwrap(),
+            ),
+    );
+    assert_eq!(rpc(&mut victim, &victim_hb).await.code, response_code::SUCCESS);
+
+    // Mallory tries to hijack "victim-rpc-client" with an empty HEART_BEAT.
+    let mallory_hb = sign_as(
+        "mallory-ak",
+        "mallory-sk",
+        RemotingCommand::new_request(request_code::HEART_BEAT, 4, SerializeType::Json)
+            .with_body(
+                serde_json::to_vec(&serde_json::json!({
+                    "clientID": "victim-rpc-client",
+                    "producerDataSet": [],
+                    "consumerDataSet": []
+                }))
+                .unwrap(),
+            ),
+    );
+    let _ = rpc(&mut mallory, &mallory_hb).await;
+
+    // 3. Mallory tries to forge a PUSH_REPLY_MESSAGE_TO_CLIENT via normal SEND_MESSAGE with custom MSG_TYPE.
+    let mut forged_props = BTreeMap::new();
+    forged_props.insert(PROPERTY_MESSAGE_REPLY_TO_CLIENT.into(), "victim-rpc-client".into());
+    forged_props.insert(PROPERTY_CORRELATION_ID.into(), "forged-corr".into());
+    forged_props.insert(PROPERTY_MESSAGE_TYPE.into(), "custom-bypass".into());
+    let forged_send = sign_as(
+        "mallory-ak",
+        "mallory-sk",
+        RemotingCommand::new_request(request_code::SEND_MESSAGE_V2, 5, SerializeType::Json)
+            .with_ext("a", "mallory-pg")
+            .with_ext("b", "mallory-topic")
+            .with_ext("e", "0")
+            .with_ext("i", rustmq_core_rocket::encode_properties(&forged_props))
+            .with_body(Bytes::from_static(b"forged-reply")),
+    );
+    assert_eq!(rpc(&mut mallory, &forged_send).await.code, response_code::SUCCESS);
+    let victim_forged = tokio::time::timeout(Duration::from_millis(200), read_command(&mut victim)).await;
+    assert!(
+        victim_forged.is_err(),
+        "normal SEND_MESSAGE with custom MSG_TYPE must NOT inject PUSH_REPLY_MESSAGE_TO_CLIENT"
+    );
+
+    // 4. Legitimate SEND_REPLY_MESSAGE must deliver to victim (NOT mallory).
+    let mut reply_props = BTreeMap::new();
+    reply_props.insert(PROPERTY_MESSAGE_REPLY_TO_CLIENT.into(), "victim-rpc-client".into());
+    reply_props.insert(PROPERTY_CORRELATION_ID.into(), "real-corr".into());
+    let mut responder = TcpStream::connect(br_addr).await.unwrap();
+    let real_reply = sign_as(
+        "victim-ak",
+        "victim-sk",
+        RemotingCommand::new_request(request_code::SEND_REPLY_MESSAGE, 6, SerializeType::Json)
+            .with_ext("producerGroup", "victim-pg")
+            .with_ext("topic", "DefaultCluster_REPLY_TOPIC")
+            .with_ext("queueId", "0")
+            .with_ext("properties", rustmq_core_rocket::encode_properties(&reply_props))
+            .with_body(Bytes::from_static(b"real-reply-secret")),
+    );
+    assert_eq!(rpc(&mut responder, &real_reply).await.code, response_code::SUCCESS);
+    let victim_reply = tokio::time::timeout(Duration::from_secs(2), read_command(&mut victim))
+        .await
+        .expect("victim must receive legitimate reply push (not stolen by mallory)")
+        .unwrap()
+        .unwrap();
+    assert_eq!(victim_reply.code, request_code::PUSH_REPLY_MESSAGE_TO_CLIENT);
+    assert_eq!(victim_reply.body, Bytes::from_static(b"real-reply-secret"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), read_command(&mut mallory))
+            .await
+            .is_err(),
+        "mallory must NEVER intercept victim's reply push"
+    );
+
+    let _ = shutdown_tx.send(true);
+    br_task.await.unwrap().unwrap();
+    broker.shutdown().await.unwrap();
+    storage.shutdown().await.unwrap();
+}

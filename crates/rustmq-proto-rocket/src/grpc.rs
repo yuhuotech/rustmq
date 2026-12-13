@@ -1252,10 +1252,11 @@ fn register_grpc_tx_forwarder(
     {
         return;
     }
-    let (id, mut rx) = broker.register_tx_check_listener(key);
+    let access_key = acl_creds.as_ref().map(|(ak, _, _)| ak.clone());
+    let (id, mut rx) = broker.register_tx_check_listener_with_key(key, access_key);
     let tx = outbound_tx.clone();
     let broker_ref = Arc::clone(broker);
-    let ns_isolated = broker.namespace_isolation();
+    let key_owned = key.to_string();
     let handle = tokio::spawn(async move {
         while let Some(ev) = rx.recv().await {
             match &acl_creds {
@@ -1272,15 +1273,18 @@ fn register_grpc_tx_forwarder(
                         )
                         .is_err()
                     {
-                        continue;
+                        broker_ref.unregister_tx_check_listener(&key_owned, id);
+                        break;
                     }
                 }
                 None => {
                     if broker_ref.acl_enabled() {
-                        continue;
+                        broker_ref.unregister_tx_check_listener(&key_owned, id);
+                        break;
                     }
                 }
             }
+            let ns_isolated = broker_ref.namespace_isolation();
             let proto_msg = message_ext_to_proto(&ev.message, None, None, ns_isolated);
             let cmd = TelemetryCommand {
                 status: Some(ok_status()),
