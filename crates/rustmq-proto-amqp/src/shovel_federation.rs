@@ -221,6 +221,7 @@ struct PartialDelivery {
 enum ClientEvent {
     Delivery(Box<RemoteDelivery>),
     Heartbeat,
+    QueueUnbindOk,
     ConnectionClosed(String),
     ChannelClosed(u16, String),
     ConsumerCancelled {
@@ -246,6 +247,7 @@ struct AmqpClient {
     last_inbound_at: Instant,
     server_cluster_name: Option<String>,
     pending_delivery: Option<PartialDelivery>,
+    buffered_events: std::collections::VecDeque<ClientEvent>,
     confirm_seq: u64,
 }
 
@@ -419,6 +421,7 @@ impl AmqpClient {
             last_inbound_at: Instant::now(),
             server_cluster_name,
             pending_delivery: None,
+            buffered_events: std::collections::VecDeque::new(),
             confirm_seq: 0,
         })
     }
@@ -556,21 +559,45 @@ impl AmqpClient {
             },
         )
         .await?;
-        let ok = Self::read_method_frame(
-            &mut self.reader,
-            &mut self.writer,
-            &mut self.read_buf,
-            self.frame_max,
-            LINK_CHANNEL_ID,
-        )
-        .await?;
-        self.last_inbound_at = Instant::now();
-        if !matches!(ok, AmqpMethod::QueueUnbindOk) {
-            return Err(RustMqError::Protocol(format!(
-                "expected Queue.UnbindOk, got {ok:?}"
-            )));
+        // Read through the delivery-aware state machine so interleaved Basic.Deliver frames
+        // (including any in-progress multi-frame `pending_delivery`) are preserved in
+        // `buffered_events` instead of corrupting framing or tearing down the federation link.
+        loop {
+            match self.next_event_raw().await? {
+                ClientEvent::QueueUnbindOk => return Ok(()),
+                ClientEvent::Heartbeat => {
+                    let _ = Self::write_frame_timed(&mut self.writer, &RawFrame::heartbeat()).await;
+                    let _ = Self::flush_timed(&mut self.writer).await;
+                }
+                ClientEvent::ConnectionClosed(reply_text) => {
+                    let _ =
+                        Self::send_method(&mut self.writer, 0, &AmqpMethod::ConnectionCloseOk)
+                            .await;
+                    return Err(RustMqError::Protocol(format!(
+                        "remote broker closed connection during Queue.Unbind: {reply_text}"
+                    )));
+                }
+                ClientEvent::ChannelClosed(channel, reply_text) => {
+                    let _ = Self::send_method(
+                        &mut self.writer,
+                        channel,
+                        &AmqpMethod::ChannelCloseOk,
+                    )
+                    .await;
+                    return Err(RustMqError::Protocol(format!(
+                        "remote broker closed channel {channel} during Queue.Unbind: {reply_text}"
+                    )));
+                }
+                ClientEvent::Eof => {
+                    return Err(RustMqError::Protocol(
+                        "remote AMQP broker closed socket during Queue.Unbind".into(),
+                    ));
+                }
+                other @ (ClientEvent::Delivery(_) | ClientEvent::ConsumerCancelled { .. }) => {
+                    self.buffered_events.push_back(other);
+                }
+            }
         }
-        Ok(())
     }
 
     async fn basic_qos(&mut self, prefetch_count: u16) -> Result<()> {
@@ -790,6 +817,13 @@ impl AmqpClient {
     /// Never performs writes and preserves partial frame / multi-frame delivery state in
     /// `self.read_buf` and `self.pending_delivery` across cancellations.
     async fn next_event(&mut self) -> Result<ClientEvent> {
+        if let Some(buffered) = self.buffered_events.pop_front() {
+            return Ok(buffered);
+        }
+        self.next_event_raw().await
+    }
+
+    async fn next_event_raw(&mut self) -> Result<ClientEvent> {
         loop {
             let frame = match read_frame_buffered(&mut self.reader, &mut self.read_buf, self.frame_max)
                 .await
@@ -915,6 +949,9 @@ impl AmqpClient {
                         nowait,
                     });
                 }
+                AmqpMethod::QueueUnbindOk => {
+                    return Ok(ClientEvent::QueueUnbindOk);
+                }
                 _ => {}
             }
         }
@@ -923,6 +960,7 @@ impl AmqpClient {
     async fn resolve_event(&mut self, event: ClientEvent) -> Result<DeliveryStep> {
         match event {
             ClientEvent::Delivery(msg) => Ok(DeliveryStep::Delivery(msg)),
+            ClientEvent::QueueUnbindOk => Ok(DeliveryStep::Continue),
             ClientEvent::Heartbeat => {
                 let _ = Self::write_frame_timed(&mut self.writer, &RawFrame::heartbeat()).await;
                 let _ = Self::flush_timed(&mut self.writer).await;
@@ -991,8 +1029,8 @@ impl AmqpClient {
                 Err(FrameReadError::Protocol(e)) => return Err(e.into_rustmq_error()),
             };
             if frame.frame_type == FRAME_HEARTBEAT {
-                let _ = write_frame(writer, &RawFrame::heartbeat()).await;
-                let _ = writer.flush().await;
+                let _ = Self::write_frame_timed(writer, &RawFrame::heartbeat()).await;
+                let _ = Self::flush_timed(writer).await;
                 continue;
             }
             if frame.frame_type != FRAME_METHOD {

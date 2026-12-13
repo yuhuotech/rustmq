@@ -1734,7 +1734,14 @@ async fn flush_pending_outgoing_frames<W: AsyncWrite + Unpin>(
     let (chunk, completed, broker_ch_id, pause_flow) = to_write;
     let frames_sent = chunk.len() as u32;
     for raw_frame in chunk {
-        writer.write_all(&raw_frame).await?;
+        tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(&raw_frame))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "AMQP 1.0 delivery frame write timed out",
+                )
+            })??;
     }
 
     if let Some(session) = conn.sessions.get_mut(&remote_channel) {

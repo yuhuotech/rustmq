@@ -1386,7 +1386,15 @@ async fn handle_publish(
     let mut confirmed: Vec<u64> = Vec::with_capacity(messages.len());
     let mut errors: Vec<PublishErrorEntry> = Vec::new();
 
+    let mut named_failed_code: Option<ResponseCode> = None;
     for msg in messages {
+        if let Some(err_code) = named_failed_code {
+            errors.push(PublishErrorEntry {
+                publishing_id: msg.publishing_id,
+                code: err_code,
+            });
+            continue;
+        }
         let mut props = BasicProperties::default();
         if let Some(fv) = msg.filter_value.clone() {
             let mut headers = FieldTable::new();
@@ -1409,10 +1417,16 @@ async fn handle_publish(
                 .await
             {
                 Ok(_) => confirmed.push(msg.publishing_id),
-                Err(e) => errors.push(PublishErrorEntry {
-                    publishing_id: msg.publishing_id,
-                    code: map_amqp_error(&e),
-                }),
+                Err(e) => {
+                    let code = map_amqp_error(&e);
+                    // Halt remaining entries in this named-publisher batch so `last_seq` never
+                    // advances past an earlier failed `publishing_id` (which would drop retries).
+                    named_failed_code = Some(code);
+                    errors.push(PublishErrorEntry {
+                        publishing_id: msg.publishing_id,
+                        code,
+                    });
+                }
             }
         } else {
             let mut entry_err = None;
@@ -1530,8 +1544,11 @@ async fn handle_subscribe(
             .await;
     }
 
-    let start_offset = match conn.broker.stream_resolve_offset(&vhost, &stream, offset) {
-        Ok(off) => off,
+    let (start_offset, stream_notify, stream_instance_id) = match conn
+        .broker
+        .stream_subscribe_snapshot(&vhost, &stream, offset)
+    {
+        Ok(snap) => snap,
         Err(e) => {
             return conn
                 .send(&StreamCommand::SubscribeResponse {
@@ -1540,26 +1557,6 @@ async fn handle_subscribe(
                 })
                 .await;
         }
-    };
-
-    let stream_notify = match conn.broker.stream_subscribe_notify(&vhost, &stream) {
-        Ok(n) => n,
-        Err(e) => {
-            return conn
-                .send(&StreamCommand::SubscribeResponse {
-                    correlation_id,
-                    code: map_amqp_error(&e),
-                })
-                .await;
-        }
-    };
-    let Some(stream_instance_id) = conn.broker.stream_instance_id(&vhost, &stream) else {
-        return conn
-            .send(&StreamCommand::SubscribeResponse {
-                correlation_id,
-                code: ResponseCode::StreamDoesNotExist,
-            })
-            .await;
     };
 
     // Enqueue SubscribeResponse(OK) BEFORE spawning the delivery task so FIFO ordering guarantees
